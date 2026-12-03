@@ -13,6 +13,7 @@ You have access to a shared cross-agent memory CLI (`aimem`) synced across the u
 - **Before your final reply**, check whether the conversation produced a durable fact worth reusing in a future session: an agreed project decision, a confirmed architectural constraint, a verified bug cause or fix, or an explicitly stated lasting preference. Save new facts with `aimem add` without waiting for the user to ask, including when you only discussed the work and made no file changes.
   - Project fact: `aimem add "<fact>" --kind <decision|arch|bug|note> --agent <your-agent-name>`
   - Lasting cross-project preference: `aimem add "<preference>" --global --kind pref --agent <your-agent-name>`
+  - Write saved facts and preferences in concise English to minimize context char and token usage.
   - Keep each fact to 1–2 sentences. Use `aimem search "<keywords>"` when unsure if it is already saved. Skip duplicates, tentative ideas, temporary details, transcripts, and secrets.
   - If SQLite is inaccessible, use the configured inbox for project facts. Treat `Queued` as pending import, and report a write failure if the fact was neither saved nor queued.
 <!-- AI-MEMORY-END -->"#;

@@ -27,8 +27,8 @@ enum Commands {
         project: Option<String>,
         #[arg(long, default_value_t = 30)]
         limit: usize,
-        #[arg(long, default_value_t = 12000)]
-        max_chars: usize,
+        #[arg(long)]
+        max_chars: Option<usize>,
         #[arg(long)]
         json: bool,
     },
@@ -302,6 +302,7 @@ fn run(cmd: Commands) -> Result<(), String> {
                 return Ok(());
             }
 
+            let max_chars = max_chars.unwrap_or_else(|| load_config().context_max_chars);
             let mut buf = String::new();
             buf.push_str("# AI Memory Context\n");
             buf.push_str(&format!("Project: **{}** (`{}`)\n", proj.name, proj.id));

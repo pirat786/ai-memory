@@ -3,18 +3,33 @@
 mod inbox;
 
 use aimem_core::db::{
-    data_dir, load_config, mark_compacted, save_config, should_auto_compact, Database, Memory,
+    data_dir, load_config, mark_compacted, save_config, should_auto_compact, CompactReport,
+    ContextPreview, Database, DuplicateGroup, Memory, MemoryAnalytics,
 };
 use aimem_core::importer::{import_all, ImportReport};
-use aimem_core::rules::{ensure_aimem_in_path, install_global_rules};
+use aimem_core::inbox::{InboxSettings, MIRROR_FILENAME};
+use aimem_core::rules::{ensure_aimem_in_path, home_dir, install_global_rules};
 use aimem_core::sync::{
     authenticate_google, default_device_name, resolve_client_creds, sync_with_drive, SyncReport,
 };
 use serde::Serialize;
+use std::sync::Mutex;
 use std::time::Duration;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, WindowEvent};
+
+static LAST_SYNC_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+fn set_last_sync_error(err: Option<String>) {
+    if let Ok(mut guard) = LAST_SYNC_ERROR.lock() {
+        *guard = err;
+    }
+}
+
+fn get_last_sync_error() -> Option<String> {
+    LAST_SYNC_ERROR.lock().ok().and_then(|g| g.clone())
+}
 
 #[derive(Serialize)]
 struct ProjectWithCount {
@@ -38,6 +53,15 @@ struct StatusDto {
     device_name: String,
     auto_sync: bool,
     scan_dirs: Vec<String>,
+    last_sync_error: Option<String>,
+    context_max_chars: usize,
+}
+
+#[derive(Serialize)]
+struct DoctorCheckDto {
+    status: String,
+    name: String,
+    detail: String,
 }
 
 #[tauri::command]
@@ -58,7 +82,163 @@ fn get_status() -> Result<StatusDto, String> {
         device_name: cfg.device_name.unwrap_or_else(default_device_name),
         auto_sync: cfg.auto_sync,
         scan_dirs: cfg.scan_dirs,
+        last_sync_error: get_last_sync_error(),
+        context_max_chars: cfg.context_max_chars,
     })
+}
+
+#[tauri::command]
+fn get_analytics(project_id: Option<String>) -> Result<MemoryAnalytics, String> {
+    let db_path = data_dir().join("memory.db");
+    let cfg = load_config();
+    let db = Database::open_default().map_err(|e| e.to_string())?;
+    db.get_analytics(project_id.as_deref(), &db_path, cfg.context_max_chars)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn preview_context(project_id: Option<String>) -> Result<ContextPreview, String> {
+    let cfg = load_config();
+    let db = Database::open_default().map_err(|e| e.to_string())?;
+    let pid = project_id
+        .filter(|s| !s.is_empty() && s != "all")
+        .unwrap_or_else(|| "global".to_string());
+    db.build_context_preview(&pid, cfg.context_max_chars)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn bulk_delete_memories(ids: Vec<String>) -> Result<usize, String> {
+    let mut db = Database::open_default().map_err(|e| e.to_string())?;
+    db.bulk_soft_delete(&ids).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn bulk_update_memories(
+    ids: Vec<String>,
+    kind: Option<String>,
+    project_id: Option<String>,
+) -> Result<usize, String> {
+    let mut db = Database::open_default().map_err(|e| e.to_string())?;
+    db.bulk_update(&ids, kind.as_deref(), project_id.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn find_duplicates(project_id: Option<String>) -> Result<Vec<DuplicateGroup>, String> {
+    let db = Database::open_default().map_err(|e| e.to_string())?;
+    db.find_duplicates(project_id.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn run_doctor() -> Result<Vec<DoctorCheckDto>, String> {
+    let mut checks = Vec::new();
+    let db_path = data_dir().join("memory.db");
+
+    match Database::open_default() {
+        Ok(db) => {
+            let count = db.count_memories().unwrap_or(0);
+            let size = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+            checks.push(DoctorCheckDto {
+                status: "ok".into(),
+                name: "SQLite DB".into(),
+                detail: format!("{} ({} KB, {} active)", db_path.display(), size / 1024, count),
+            });
+        }
+        Err(e) => checks.push(DoctorCheckDto {
+            status: "err".into(),
+            name: "SQLite DB".into(),
+            detail: e.to_string(),
+        }),
+    }
+
+    let aimem_in_path = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).any(|d| d.join("aimem.exe").is_file() || d.join("aimem").is_file()))
+        .unwrap_or(false);
+    checks.push(DoctorCheckDto {
+        status: if aimem_in_path { "ok" } else { "warn" }.into(),
+        name: "aimem CLI in PATH".into(),
+        detail: if aimem_in_path { "aimem found in PATH".into() } else { "aimem not found in current PATH".into() },
+    });
+
+    let home = home_dir();
+    let rule_targets = [
+        ("Antigravity", home.join(".gemini/GEMINI.md")),
+        ("Claude Code", home.join(".claude/CLAUDE.md")),
+        ("Codex", home.join(".codex/AGENTS.md")),
+    ];
+    let mut rules_ok = 0usize;
+    for (_, path) in &rule_targets {
+        if std::fs::read_to_string(path).is_ok_and(|c| c.contains("AI-MEMORY-START")) {
+            rules_ok += 1;
+        }
+    }
+    checks.push(DoctorCheckDto {
+        status: if rules_ok > 0 { "ok" } else { "warn" }.into(),
+        name: "Global Agent Rules".into(),
+        detail: format!("{rules_ok}/{} global rule files configured", rule_targets.len()),
+    });
+
+    let cfg = load_config();
+    let sync_err = get_last_sync_error();
+    checks.push(DoctorCheckDto {
+        status: if sync_err.is_some() {
+            "err"
+        } else if cfg.google_refresh_token.is_some() {
+            "ok"
+        } else {
+            "warn"
+        }
+        .into(),
+        name: "Google Drive Sync".into(),
+        detail: match sync_err {
+            Some(e) => format!("Error: {e}"),
+            None if cfg.google_refresh_token.is_some() => format!(
+                "Connected (auto_sync={}, last={})",
+                cfg.auto_sync,
+                cfg.last_sync_at.as_deref().unwrap_or("never")
+            ),
+            None => "Not connected".into(),
+        },
+    });
+
+    let inbox = InboxSettings::load().ok();
+    let inbox_detail = match inbox.as_ref().and_then(|s| s.directory.as_ref()) {
+        Some(dir) if dir.is_dir() => {
+            let mirror = dir.join(MIRROR_FILENAME).is_file();
+            format!("{} (mirror={mirror})", dir.display())
+        }
+        Some(dir) => format!("Missing directory: {}", dir.display()),
+        None => "Not configured".into(),
+    };
+    let inbox_status = match inbox.as_ref().and_then(|s| s.directory.as_ref()) {
+        Some(dir) if dir.is_dir() => "ok",
+        Some(_) => "err",
+        None => "warn",
+    };
+    checks.push(DoctorCheckDto {
+        status: inbox_status.into(),
+        name: "Agent Inbox".into(),
+        detail: inbox_detail,
+    });
+
+    Ok(checks)
+}
+
+#[tauri::command]
+async fn compact_db() -> Result<CompactReport, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let db_path = data_dir().join("memory.db");
+        let mut db = Database::open_default().map_err(|e| e.to_string())?;
+        let report = db.compact(&db_path, Some(90)).map_err(|e| e.to_string())?;
+        let mut cfg = load_config();
+        mark_compacted(&mut cfg);
+        let _ = save_config(&cfg);
+        Ok(report)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -88,6 +268,7 @@ fn list_memories(
     query: Option<String>,
     kind: Option<String>,
     agent: Option<String>,
+    sort: Option<String>,
     limit: Option<usize>,
     offset: Option<usize>,
 ) -> Result<Vec<Memory>, String> {
@@ -106,10 +287,22 @@ fn list_memories(
         if let Some(a) = agent.as_deref().filter(|s| !s.is_empty() && *s != "all") {
             items.retain(|m| m.source_agent == a);
         }
+        if sort.as_deref() == Some("largest") {
+            items.sort_by(|a, b| b.content.len().cmp(&a.content.len()));
+        } else if sort.as_deref() == Some("oldest") {
+            items.sort_by(|a, b| a.updated_at.cmp(&b.updated_at));
+        }
         Ok(items.into_iter().skip(off).take(lim).collect())
     } else {
-        db.list_memories_filtered(pid.as_deref(), kind.as_deref(), agent.as_deref(), lim, off)
-            .map_err(|e| e.to_string())
+        db.list_memories_filtered(
+            pid.as_deref(),
+            kind.as_deref(),
+            agent.as_deref(),
+            sort.as_deref(),
+            lim,
+            off,
+        )
+        .map_err(|e| e.to_string())
     }
 }
 
@@ -163,6 +356,7 @@ fn save_settings(
     google_client_secret: Option<String>,
     auto_sync: Option<bool>,
     scan_dirs: Option<Vec<String>>,
+    context_max_chars: Option<usize>,
 ) -> Result<(), String> {
     let mut cfg = load_config();
     if let Some(d) = device_name {
@@ -194,6 +388,9 @@ fn save_settings(
             .filter(|s| !s.is_empty())
             .collect();
     }
+    if let Some(limit) = context_max_chars {
+        cfg.context_max_chars = limit.clamp(2_000, 100_000);
+    }
     save_config(&cfg).map_err(|e| e.to_string())
 }
 
@@ -212,7 +409,17 @@ async fn sync_now() -> Result<SyncReport, String> {
     tauri::async_runtime::spawn_blocking(|| {
         let mut db = Database::open_default().map_err(|e| e.to_string())?;
         let mut cfg = load_config();
-        sync_with_drive(&mut db, &mut cfg).map_err(|e| e.to_string())
+        match sync_with_drive(&mut db, &mut cfg) {
+            Ok(report) => {
+                set_last_sync_error(None);
+                Ok(report)
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                set_last_sync_error(Some(msg.clone()));
+                Err(msg)
+            }
+        }
     })
     .await
     .map_err(|e| e.to_string())?
@@ -299,6 +506,13 @@ fn main() {
         ))
         .invoke_handler(tauri::generate_handler![
             get_status,
+            get_analytics,
+            preview_context,
+            bulk_delete_memories,
+            bulk_update_memories,
+            find_duplicates,
+            run_doctor,
+            compact_db,
             list_projects,
             list_memories,
             add_memory,
@@ -398,9 +612,19 @@ fn main() {
                 loop {
                     let mut cfg = load_config();
                     if cfg.google_refresh_token.is_some() && cfg.auto_sync {
-                        if let Ok(mut db) = Database::open_default() {
-                            if sync_with_drive(&mut db, &mut cfg).is_ok() {
-                                let _ = handle.emit("memory-synced", ());
+                        match Database::open_default() {
+                            Ok(mut db) => match sync_with_drive(&mut db, &mut cfg) {
+                                Ok(_) => {
+                                    set_last_sync_error(None);
+                                    let _ = handle.emit("memory-synced", ());
+                                }
+                                Err(err) => {
+                                    set_last_sync_error(Some(err.to_string()));
+                                    let _ = handle.emit("memory-synced", ());
+                                }
+                            },
+                            Err(err) => {
+                                set_last_sync_error(Some(err.to_string()));
                             }
                         }
                     }

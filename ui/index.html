@@ -48,12 +48,58 @@
         <option value="cursor">cursor</option>
         <option value="project">project</option>
       </select>
+      <select id="sortSelect" onchange="resetAndLoadMemories()" style="max-width:145px;">
+        <option value="newest">Сначала новые</option>
+        <option value="largest">Самые тяжёлые</option>
+        <option value="oldest">Сначала старые</option>
+      </select>
+      <button id="compactToggleBtn" onclick="toggleCompactCards()" title="Компактный режим">Компактно</button>
       <button id="importBtn" onclick="importMemories()">Импорт памяти</button>
       <button id="updateBtn" class="primary" style="display:none;" onclick="installUpdate()">Обновить</button>
       <button id="newBtn" class="primary" onclick="document.getElementById('newContent').focus()">+ Новая запись</button>
     </header>
 
     <div class="content">
+      <section class="analytics-card" id="analyticsPanel">
+        <div class="analytics-header">
+          <div>
+            <div class="analytics-title-row">
+              <h2 id="analyticsTitle">Контекст и память</h2>
+              <span class="badge" id="analyticsDbBadge"></span>
+            </div>
+            <p class="analytics-sub" id="analyticsSub">Использование бюджета aimem context</p>
+          </div>
+          <div class="analytics-actions">
+            <button id="previewContextBtn" class="btn-sm" onclick="openContextPreview()">Что видит агент</button>
+            <button id="findDuplicatesBtn" class="btn-sm" onclick="openDuplicatesFinder()">Найти дубли</button>
+            <button id="compactDbBtn" class="btn-sm" onclick="compactDatabase()">Сжать БД</button>
+            <button id="analyticsCollapseBtn" class="btn-sm" onclick="toggleAnalyticsCollapse()">Свернуть</button>
+          </div>
+        </div>
+        <div id="analyticsBody" class="analytics-body">
+          <div class="meter-block">
+            <div class="meter-head">
+              <span id="budgetMeterLabel">Бюджет aimem context</span>
+              <span id="budgetMeterValue" class="meter-val">0 / 12 000</span>
+            </div>
+            <div class="meter-track" id="budgetMeterTrack"></div>
+            <div id="budgetOmittedWarn" class="analytics-warn" style="display:none;"></div>
+          </div>
+          <div class="meter-block">
+            <div class="meter-head">
+              <span id="typesMeterLabel">Типы записей</span>
+              <span id="typesMeterValue" class="meter-val">0</span>
+            </div>
+            <div class="meter-track" id="typesMeterTrack"></div>
+          </div>
+          <div class="analytics-legend-row">
+            <div class="analytics-legend" id="analyticsLegend"></div>
+            <button id="toggleBreakdownBtn" class="link-btn" onclick="toggleBreakdowns()">Показать детали</button>
+          </div>
+          <div id="analyticsBreakdown" class="analytics-breakdown" style="display:none;"></div>
+        </div>
+      </section>
+
       <div class="composer">
         <textarea id="newContent" placeholder="Записать решение, архитектуру, баг или правило..."></textarea>
         <div class="composer-row">
@@ -70,50 +116,164 @@
         </div>
       </div>
 
+      <div id="bulkBar" class="bulk-bar" style="display:none;">
+        <span id="bulkCount" class="bulk-count">Выбрано: 0</span>
+        <select id="bulkKindSelect" class="btn-sm"></select>
+        <button id="bulkKindBtn" class="btn-sm" onclick="bulkChangeKind()">Сменить тип</button>
+        <select id="bulkProjectSelect" class="btn-sm" style="max-width:160px;"></select>
+        <button id="bulkMoveBtn" class="btn-sm" onclick="bulkMoveProject()">Перенести</button>
+        <button id="bulkDeleteBtn" class="btn-sm danger" onclick="bulkDeleteSelected()">Удалить выбранные</button>
+        <button id="bulkClearBtn" class="btn-sm" onclick="clearSelection()">Снять выделение</button>
+      </div>
+
       <div id="memoriesList" style="display:flex;flex-direction:column;gap:10px;"></div>
       <button id="loadMoreBtn" style="display:none;align-self:center;margin-top:10px;" onclick="loadMoreMemories()">Загрузить ещё</button>
     </div>
   </main>
 
-  <div class="modal-backdrop" id="settingsModal">
-    <div class="modal">
-      <h2 id="settingsTitle">Настройки устройства</h2>
-      <div class="field">
-        <label id="cfgDeviceLabel">Имя этого ПК</label>
-        <input id="cfgDevice" placeholder="DESKTOP-WORK" />
-      </div>
-      <div class="field">
-        <label id="cfgScanDirsLabel">Папки проектов для импорта (по одной на строке)</label>
-        <textarea id="cfgScanDirs" rows="2" placeholder="C:\Projects" style="min-height:52px;"></textarea>
-      </div>
-      <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;margin-top:4px;">
-        <input id="cfgAutoSync" type="checkbox" style="width:auto;" />
-        <span id="cfgAutoSyncLabel">Автосинхронизация каждые 5 мин</span>
-      </label>
-      <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;margin-top:4px;">
-        <input id="cfgAutostart" type="checkbox" style="width:auto;" />
-        <span id="cfgAutostartLabel">Запускать вместе с Windows</span>
-      </label>
-      <details class="inbox-settings">
-        <summary id="inboxTitle">Очередь записей агентов</summary>
-        <p id="inboxHelp">Приложение импортирует записи из выбранной папки, пока работает.</p>
-        <div class="field">
-          <label id="inboxDirectoryLabel" for="inboxDirectory">Папка очереди</label>
-          <input id="inboxDirectory" autocomplete="off" placeholder="C:\Projects\aimem-inbox" />
+  <div class="modal-backdrop" id="settingsModal" onclick="if(event.target===this) closeSettings()">
+    <div class="modal modal-settings">
+      <div class="settings-nav">
+        <div class="settings-nav-header">
+          <h2 id="settingsTitle">Настройки</h2>
         </div>
-        <div class="field">
-          <label id="inboxProjectsLabel" for="inboxProjects">Разрешённые ID проектов</label>
-          <textarea id="inboxProjects" rows="2" placeholder="local/my-project"></textarea>
+        <button type="button" class="settings-tab active" data-tab="general" onclick="switchSettingsTab('general')" id="tabNavGeneral">Общие</button>
+        <button type="button" class="settings-tab" data-tab="sync" onclick="switchSettingsTab('sync')" id="tabNavSync">Синхронизация</button>
+        <button type="button" class="settings-tab" data-tab="inbox" onclick="switchSettingsTab('inbox')" id="tabNavInbox">Очередь агентов</button>
+        <button type="button" class="settings-tab" data-tab="appearance" onclick="switchSettingsTab('appearance')" id="tabNavAppearance">Графика и вид</button>
+      </div>
+      <div class="settings-main">
+        <div class="settings-body">
+          <div class="settings-pane active" data-pane="general">
+            <div class="settings-section">
+              <div class="field">
+                <label id="cfgDeviceLabel" for="cfgDevice">Имя этого ПК</label>
+                <input id="cfgDevice" placeholder="DESKTOP-WORK" />
+              </div>
+              <div class="field">
+                <label id="cfgScanDirsLabel" for="cfgScanDirs">Папки проектов для импорта (по одной на строке)</label>
+                <textarea id="cfgScanDirs" rows="3" placeholder="C:\Projects"></textarea>
+              </div>
+              <label class="toggle-row">
+                <span id="cfgAutostartLabel">Запускать вместе с Windows</span>
+                <input id="cfgAutostart" type="checkbox" class="toggle-input" />
+              </label>
+              <div class="composer-row" style="justify-content:space-between;">
+                <button type="button" id="runDoctorBtn" onclick="runDoctorCheck()">Диагностика (Doctor)</button>
+              </div>
+              <div id="doctorResults" class="doctor-list" style="display:none;"></div>
+            </div>
+          </div>
+
+          <div class="settings-pane" data-pane="sync">
+            <div class="settings-section">
+              <div class="sync-status-card">
+                <div class="status-line" style="font-size:13px;color:var(--text);">
+                  <span class="dot" id="modalSyncDot"></span>
+                  <span id="modalSyncStatus">Google Drive</span>
+                </div>
+                <div class="sync-meta-row">
+                  <span id="modalSyncLastLabel">Последний синк:</span>
+                  <span id="modalSyncLastVal">—</span>
+                </div>
+                <div id="modalSyncError" class="analytics-warn" style="display:none;"></div>
+              </div>
+              <label class="toggle-row">
+                <span id="cfgAutoSyncLabel">Автосинхронизация каждые 5 мин</span>
+                <input id="cfgAutoSync" type="checkbox" class="toggle-input" />
+              </label>
+              <div class="composer-row" style="margin-top:4px;">
+                <button type="button" id="modalSyncNowBtn" class="primary" onclick="syncNow()">Синхронизировать сейчас</button>
+                <button type="button" id="reauthBtn" onclick="authGoogle()">Переподключить Google</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="settings-pane" data-pane="inbox">
+            <div class="settings-section">
+              <h3 id="inboxTitle" style="margin:0;font-size:14px;">Очередь записей агентов</h3>
+              <p id="inboxHelp" class="settings-help">Приложение импортирует записи из выбранной папки, пока работает.</p>
+              <div class="field">
+                <label id="inboxDirectoryLabel" for="inboxDirectory">Папка очереди</label>
+                <input id="inboxDirectory" autocomplete="off" placeholder="C:\Projects\aimem-inbox" />
+              </div>
+              <div class="field">
+                <label id="inboxProjectsLabel" for="inboxProjects">Разрешённые ID проектов (по одному на строке)</label>
+                <textarea id="inboxProjects" rows="5" placeholder="local/my-project"></textarea>
+              </div>
+              <div>
+                <button id="importInboxBtn" type="button" onclick="importInbox()">Импортировать сохранённую очередь</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="settings-pane" data-pane="appearance">
+            <div class="settings-section">
+              <h3 id="appearanceTitle" style="margin:0;font-size:14px;">Оформление и графика</h3>
+              <label class="toggle-row">
+                <span id="optShowAnalyticsLabel">Показывать панель аналитики и бюджета</span>
+                <input id="optShowAnalytics" type="checkbox" class="toggle-input" />
+              </label>
+              <label class="toggle-row">
+                <span id="optCompactCardsLabel">Компактный вид карточек в ленте</span>
+                <input id="optCompactCards" type="checkbox" class="toggle-input" />
+              </label>
+              <label class="toggle-row">
+                <span id="optRenderMarkdownLabel">Рендерить Markdown в карточках</span>
+                <input id="optRenderMarkdown" type="checkbox" class="toggle-input" />
+              </label>
+              <div class="field">
+                <label id="cfgContextLimitLabel" for="cfgContextMaxChars">Бюджет aimem context (символов)</label>
+                <input id="cfgContextMaxChars" type="number" min="2000" max="100000" step="1000" value="12000" />
+              </div>
+              <div class="settings-grid-2">
+                <div class="field">
+                  <label id="optBudgetWarnLabel" for="optBudgetWarn">Порог предупреждения бюджета</label>
+                  <select id="optBudgetWarn">
+                    <option value="60">60%</option>
+                    <option value="80">80%</option>
+                    <option value="90">90%</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label id="optDensityLabel" for="optDensity">Размер и плотность интерфейса</label>
+                  <select id="optDensity">
+                    <option value="compact">Компактный</option>
+                    <option value="normal">Обычный</option>
+                    <option value="large">Крупный</option>
+                  </select>
+                </div>
+              </div>
+              <div class="field">
+                <label id="optAccentLabel">Цветовой акцент</label>
+                <div class="accent-swatches" id="accentSwatches">
+                  <button type="button" class="swatch" data-accent="blue" style="--sw:#58a6ff;" onclick="selectAccentPreset('blue')"></button>
+                  <button type="button" class="swatch" data-accent="purple" style="--sw:#bc8cff;" onclick="selectAccentPreset('purple')"></button>
+                  <button type="button" class="swatch" data-accent="green" style="--sw:#3fb950;" onclick="selectAccentPreset('green')"></button>
+                  <button type="button" class="swatch" data-accent="amber" style="--sw:#d29922;" onclick="selectAccentPreset('amber')"></button>
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
-        <button id="importInboxBtn" type="button" onclick="importInbox()">Импортировать сохранённую очередь</button>
-      </details>
-      <div class="composer-row" style="justify-content:space-between;margin-top:6px;">
-        <button id="reauthBtn" onclick="authGoogle()">Переподключить Google</button>
+        <div class="settings-footer">
+          <button id="closeModalBtn" type="button" onclick="closeSettings()">Закрыть</button>
+          <button id="saveCfgBtn" type="button" class="primary" onclick="saveSettings()">Сохранить</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="toolModal" onclick="if(event.target===this) closeToolModal()">
+    <div class="modal modal-wide">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+        <h2 id="toolModalTitle">Предпросмотр</h2>
         <div style="display:flex;gap:8px;">
-          <button id="closeModalBtn" onclick="closeSettings()">Закрыть</button>
-          <button id="saveCfgBtn" class="primary" onclick="saveSettings()">Сохранить</button>
+          <button id="toolModalCopyBtn" class="btn-sm" style="display:none;" onclick="copyToolModalText()">Копировать</button>
+          <button id="toolModalCloseBtn" class="btn-sm" onclick="closeToolModal()">Закрыть</button>
         </div>
       </div>
+      <div id="toolModalBody" class="tool-modal-body"></div>
     </div>
   </div>
 

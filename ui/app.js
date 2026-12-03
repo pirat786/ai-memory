@@ -8,6 +8,82 @@ let lang = localStorage.getItem('aimem_lang') || 'ru';
 const PAGE_SIZE = 100;
 let currentOffset = 0;
 const loadedMemoriesMap = new Map();
+const selectedIds = new Set();
+let breakdownOpen = false;
+let toolModalCopyPayload = '';
+
+const ACCENT_PRESETS = {
+  blue: { accent: '#58a6ff', soft: 'rgba(88, 166, 255, 0.14)' },
+  purple: { accent: '#bc8cff', soft: 'rgba(188, 140, 255, 0.14)' },
+  green: { accent: '#3fb950', soft: 'rgba(63, 185, 80, 0.14)' },
+  amber: { accent: '#d29922', soft: 'rgba(210, 153, 34, 0.14)' },
+};
+
+const KIND_COLORS = {
+  decision: 'var(--accent)',
+  arch: 'var(--purple)',
+  bug: 'var(--red)',
+  pref: 'var(--green)',
+  note: 'var(--amber)',
+};
+
+function loadUiPrefs() {
+  try {
+    const raw = JSON.parse(localStorage.getItem('aimem_ui_prefs') || '{}');
+    return {
+      showAnalytics: raw.showAnalytics !== false,
+      compactCards: !!raw.compactCards,
+      budgetWarnPct: Number(raw.budgetWarnPct) || 80,
+      density: ['compact', 'normal', 'large'].includes(raw.density) ? raw.density : 'normal',
+      accent: ACCENT_PRESETS[raw.accent] ? raw.accent : 'blue',
+      analyticsCollapsed: !!raw.analyticsCollapsed,
+      renderMarkdown: raw.renderMarkdown !== false,
+    };
+  } catch {
+    return {
+      showAnalytics: true,
+      compactCards: false,
+      budgetWarnPct: 80,
+      density: 'normal',
+      accent: 'blue',
+      analyticsCollapsed: false,
+      renderMarkdown: true,
+    };
+  }
+}
+
+let uiPrefs = loadUiPrefs();
+
+function saveUiPrefs() {
+  localStorage.setItem('aimem_ui_prefs', JSON.stringify(uiPrefs));
+}
+
+function applyUiPrefs() {
+  const preset = ACCENT_PRESETS[uiPrefs.accent] || ACCENT_PRESETS.blue;
+  document.documentElement.style.setProperty('--accent', preset.accent);
+  document.documentElement.style.setProperty('--accent-soft', preset.soft);
+
+  document.body.classList.toggle('cards-compact', uiPrefs.compactCards);
+  document.body.classList.remove('density-compact', 'density-normal', 'density-large');
+  document.body.classList.add(`density-${uiPrefs.density}`);
+
+  const compactBtn = document.getElementById('compactToggleBtn');
+  if (compactBtn) compactBtn.classList.toggle('active-pill', uiPrefs.compactCards);
+
+  const panel = document.getElementById('analyticsPanel');
+  if (panel) panel.style.display = uiPrefs.showAnalytics ? 'flex' : 'none';
+
+  const body = document.getElementById('analyticsBody');
+  const collapseBtn = document.getElementById('analyticsCollapseBtn');
+  if (body && collapseBtn) {
+    body.style.display = uiPrefs.analyticsCollapsed ? 'none' : 'flex';
+    collapseBtn.textContent = t(uiPrefs.analyticsCollapsed ? 'expand' : 'collapse');
+  }
+
+  document.querySelectorAll('#accentSwatches .swatch').forEach((el) => {
+    el.classList.toggle('active', el.dataset.accent === uiPrefs.accent);
+  });
+}
 
 function t(key) {
   const dict = (window.AIMEM_I18N && window.AIMEM_I18N[lang]) || window.AIMEM_I18N.ru;
@@ -48,6 +124,57 @@ function applyTranslations() {
   document.getElementById('saveCfgBtn').textContent = t('save');
   document.getElementById('loadMoreBtn').textContent = t('loadMore');
 
+  document.getElementById('compactToggleBtn').textContent = t('compactModeBtn');
+  document.getElementById('analyticsTitle').textContent = t('analyticsTitle');
+  document.getElementById('compactDbBtn').textContent = t('compactDb');
+  document.getElementById('analyticsCollapseBtn').textContent = t(uiPrefs.analyticsCollapsed ? 'expand' : 'collapse');
+  document.getElementById('typesMeterLabel').textContent = t('typesBreakdownLabel');
+  document.getElementById('toggleBreakdownBtn').textContent = t(breakdownOpen ? 'hideBreakdowns' : 'showBreakdowns');
+  document.getElementById('tabNavGeneral').textContent = t('navGeneral');
+  document.getElementById('tabNavSync').textContent = t('navSync');
+  document.getElementById('tabNavInbox').textContent = t('navInbox');
+  document.getElementById('tabNavAppearance').textContent = t('navAppearance');
+  document.getElementById('appearanceTitle').textContent = t('appearanceTitle');
+  document.getElementById('optShowAnalyticsLabel').textContent = t('showAnalyticsLabel');
+  document.getElementById('optCompactCardsLabel').textContent = t('compactCardsLabel');
+  document.getElementById('optBudgetWarnLabel').textContent = t('budgetWarnLabel');
+  document.getElementById('optDensityLabel').textContent = t('uiDensityLabel');
+  document.getElementById('optAccentLabel').textContent = t('accentColorLabel');
+  document.getElementById('modalSyncNowBtn').textContent = t('syncNowBtn');
+  document.getElementById('modalSyncLastLabel').textContent = t('syncLastLabel') + ':';
+  document.getElementById('previewContextBtn').textContent = t('previewContextBtn');
+  document.getElementById('findDuplicatesBtn').textContent = t('findDuplicatesBtn');
+  document.getElementById('optRenderMarkdownLabel').textContent = t('renderMarkdownLabel');
+  document.getElementById('cfgContextLimitLabel').textContent = t('contextLimitLabel');
+  document.getElementById('runDoctorBtn').textContent = t('runDoctorBtn');
+  document.getElementById('bulkKindBtn').textContent = t('bulkChangeKind');
+  document.getElementById('bulkMoveBtn').textContent = t('bulkMoveProject');
+  document.getElementById('bulkDeleteBtn').textContent = t('bulkDelete');
+  document.getElementById('bulkClearBtn').textContent = t('bulkClear');
+  document.getElementById('toolModalCopyBtn').textContent = t('copyBtn');
+  document.getElementById('toolModalCloseBtn').textContent = t('close');
+
+  const sortSel = document.getElementById('sortSelect');
+  if (sortSel && sortSel.options.length === 3) {
+    sortSel.options[0].textContent = t('sortNewest');
+    sortSel.options[1].textContent = t('sortLargest');
+    sortSel.options[2].textContent = t('sortOldest');
+  }
+
+  const bulkKindSel = document.getElementById('bulkKindSelect');
+  if (bulkKindSel) {
+    const prevBulkKind = bulkKindSel.value;
+    bulkKindSel.innerHTML = t('kinds').map(([v]) => `<option value="${v}">${v}</option>`).join('');
+    if (prevBulkKind) bulkKindSel.value = prevBulkKind;
+  }
+
+  const densitySel = document.getElementById('optDensity');
+  if (densitySel && densitySel.options.length === 3) {
+    densitySel.options[0].textContent = t('densityCompact');
+    densitySel.options[1].textContent = t('densityNormal');
+    densitySel.options[2].textContent = t('densityLarge');
+  }
+
   const kindSel = document.getElementById('newKind');
   const prevKind = kindSel.value;
   kindSel.innerHTML = t('kinds')
@@ -73,6 +200,7 @@ async function toggleLang() {
   applyTranslations();
   await loadStatus();
   await loadProjects();
+  await loadAnalytics();
   await loadMemories();
 }
 
@@ -83,18 +211,39 @@ async function loadStatus() {
   const txt = document.getElementById('syncStatusText');
   const btn = document.getElementById('googleActionBtn');
   const logoutBtn = document.getElementById('googleLogoutBtn');
+  const modalDot = document.getElementById('modalSyncDot');
+  const modalStatus = document.getElementById('modalSyncStatus');
+  const modalLastVal = document.getElementById('modalSyncLastVal');
+  const modalErr = document.getElementById('modalSyncError');
+
+  dot.classList.remove('ok', 'err');
+  modalDot.classList.remove('ok', 'err');
 
   if (isGoogleConnected) {
-    dot.classList.add('ok');
-    txt.textContent = st.last_sync_at
-      ? t('syncPrefix') + new Date(st.last_sync_at).toLocaleString()
-      : t('googleConnected');
+    if (st.last_sync_error) {
+      dot.classList.add('err');
+      modalDot.classList.add('err');
+      txt.textContent = t('syncErrorPrefix') + st.last_sync_error;
+      modalErr.textContent = st.last_sync_error;
+      modalErr.style.display = 'block';
+    } else {
+      dot.classList.add('ok');
+      modalDot.classList.add('ok');
+      txt.textContent = st.last_sync_at
+        ? t('syncPrefix') + new Date(st.last_sync_at).toLocaleString()
+        : t('googleConnected');
+      modalErr.style.display = 'none';
+    }
+    modalStatus.textContent = `${t('googleConnected')} (${st.auto_sync !== false ? t('autoSyncActive') : t('autoSyncPaused')})`;
+    modalLastVal.textContent = st.last_sync_at ? new Date(st.last_sync_at).toLocaleString() : t('syncNever');
     btn.textContent = t('syncNow');
     btn.classList.remove('primary');
     logoutBtn.style.display = 'inline-flex';
   } else {
-    dot.classList.remove('ok');
     txt.textContent = t('googleDisconnected');
+    modalStatus.textContent = t('googleDisconnected');
+    modalLastVal.textContent = t('syncNever');
+    modalErr.style.display = 'none';
     btn.textContent = t('connectGoogle');
     btn.classList.add('primary');
     logoutBtn.style.display = 'none';
@@ -105,6 +254,7 @@ async function loadStatus() {
   document.getElementById('cfgDevice').value = st.device_name || '';
   document.getElementById('cfgAutoSync').checked = st.auto_sync !== false;
   document.getElementById('cfgScanDirs').value = (st.scan_dirs || []).join('\n');
+  document.getElementById('cfgContextMaxChars').value = st.context_max_chars || 12000;
 }
 
 async function handleGoogleAction() {
@@ -126,6 +276,7 @@ async function loadProjects() {
   allEl.onclick = () => {
     currentProjectId = 'all';
     loadProjects();
+    loadAnalytics();
     resetAndLoadMemories();
   };
   list.appendChild(allEl);
@@ -143,9 +294,185 @@ async function loadProjects() {
     el.onclick = () => {
       currentProjectId = p.id;
       loadProjects();
+      loadAnalytics();
       resetAndLoadMemories();
     };
     list.appendChild(el);
+  }
+
+  const bulkProjSel = document.getElementById('bulkProjectSelect');
+  if (bulkProjSel) {
+    const prev = bulkProjSel.value;
+    const ids = new Set(['global', ...projects.map((p) => p.id)]);
+    bulkProjSel.innerHTML = [...ids].map((id) => `<option value="${escapeHtml(id)}">${escapeHtml(id)}</option>`).join('');
+    if (prev && ids.has(prev)) bulkProjSel.value = prev;
+  }
+}
+
+function formatBytes(bytes) {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${bytes} B`;
+}
+
+function approxTokens(chars) {
+  return Math.max(1, Math.round(chars / 3.5));
+}
+
+function toggleCompactCards() {
+  uiPrefs.compactCards = !uiPrefs.compactCards;
+  saveUiPrefs();
+  applyUiPrefs();
+}
+
+function toggleAnalyticsCollapse() {
+  uiPrefs.analyticsCollapsed = !uiPrefs.analyticsCollapsed;
+  saveUiPrefs();
+  applyUiPrefs();
+}
+
+function toggleBreakdowns() {
+  breakdownOpen = !breakdownOpen;
+  document.getElementById('analyticsBreakdown').style.display = breakdownOpen ? 'grid' : 'none';
+  document.getElementById('toggleBreakdownBtn').textContent = t(breakdownOpen ? 'hideBreakdowns' : 'showBreakdowns');
+}
+
+function selectAccentPreset(accent) {
+  uiPrefs.accent = accent;
+  applyUiPrefs();
+}
+
+function switchSettingsTab(tab) {
+  document.querySelectorAll('.settings-tab').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.tab === tab);
+  });
+  document.querySelectorAll('.settings-pane').forEach((pane) => {
+    pane.classList.toggle('active', pane.dataset.pane === tab);
+  });
+}
+
+function filterByKindFromAnalytics(kind) {
+  const sel = document.getElementById('filterKind');
+  sel.value = sel.value === kind ? 'all' : kind;
+  resetAndLoadMemories();
+}
+
+function filterByAgentFromAnalytics(agent) {
+  const sel = document.getElementById('filterAgent');
+  if ([...sel.options].some((o) => o.value === agent)) {
+    sel.value = sel.value === agent ? 'all' : agent;
+    resetAndLoadMemories();
+  }
+}
+
+async function compactDatabase() {
+  const btn = document.getElementById('compactDbBtn');
+  btn.disabled = true;
+  try {
+    const rep = await invoke('compact_db');
+    toast(`${t('compactDone')}: ${formatBytes(rep.size_before)} -> ${formatBytes(rep.size_after)}`);
+    await loadAnalytics();
+  } catch (e) {
+    toast(String(e));
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function loadAnalytics() {
+  if (!uiPrefs.showAnalytics) return;
+  try {
+    const a = await invoke('get_analytics', {
+      projectId: currentProjectId === 'all' ? null : currentProjectId,
+    });
+    const isAll = currentProjectId === 'all';
+    document.getElementById('analyticsSub').textContent = t(isAll ? 'analyticsSubAll' : 'analyticsSubProj');
+    document.getElementById('analyticsDbBadge').textContent =
+      `${a.active_count} ${t('entriesShort')} · ${formatBytes(a.db_size_bytes)} · ${a.deleted_count} ${t('tombstonesShort')}`;
+
+    const budgetLabel = document.getElementById('budgetMeterLabel');
+    const budgetValue = document.getElementById('budgetMeterValue');
+    const budgetTrack = document.getElementById('budgetMeterTrack');
+    const warnEl = document.getElementById('budgetOmittedWarn');
+
+    if (isAll) {
+      budgetLabel.textContent = t('allStorageLabel');
+      budgetValue.textContent = `${a.total_chars.toLocaleString()} ${t('charsShort')} (~${approxTokens(a.total_chars).toLocaleString()} ${t('tokensApprox')})`;
+      budgetTrack.innerHTML = `<div class="meter-seg" style="width:100%;background:var(--accent);"></div>`;
+      warnEl.style.display = 'none';
+    } else {
+      budgetLabel.textContent = t('contextBudgetLabel');
+      const used = a.global_context_chars + a.project_context_chars;
+      const limit = a.context_limit_chars || 12000;
+      const pct = Math.min(100, (used / limit) * 100);
+      const gPct = Math.min(100, (a.global_context_chars / limit) * 100);
+      const pPct = Math.min(100 - gPct, (a.project_context_chars / limit) * 100);
+      budgetValue.textContent = `${used.toLocaleString()} / ${limit.toLocaleString()} ${t('charsShort')} (~${approxTokens(used).toLocaleString()} ${t('tokensApprox')}) · ${pct.toFixed(1)}%`;
+      budgetTrack.innerHTML = `
+        <div class="meter-seg" style="width:${gPct}%;background:var(--green);" title="Global: ${a.global_context_chars} ${t('charsShort')}"></div>
+        <div class="meter-seg" style="width:${pPct}%;background:var(--accent);" title="Project: ${a.project_context_chars} ${t('charsShort')}"></div>
+      `;
+      if (a.context_omitted > 0 || pct >= uiPrefs.budgetWarnPct) {
+        warnEl.style.display = 'block';
+        warnEl.className = pct >= 95 || a.context_omitted > 0 ? 'analytics-warn danger' : 'analytics-warn';
+        warnEl.textContent = a.context_omitted > 0
+          ? `${t('omittedWarn')}${a.context_omitted}`
+          : `${pct.toFixed(0)}% >= ${uiPrefs.budgetWarnPct}%`;
+      } else {
+        warnEl.style.display = 'none';
+      }
+    }
+
+    const totalChars = Math.max(1, a.total_chars);
+    document.getElementById('typesMeterValue').textContent =
+      `${a.active_count} ${t('entriesShort')} · ${a.total_chars.toLocaleString()} ${t('charsShort')}`;
+
+    const trackEl = document.getElementById('typesMeterTrack');
+    const legendEl = document.getElementById('analyticsLegend');
+    trackEl.innerHTML = a.by_kind
+      .map((item) => {
+        const pct = (item.chars / totalChars) * 100;
+        const color = KIND_COLORS[item.key] || 'var(--muted)';
+        return `<div class="meter-seg" style="width:${pct}%;background:${color};" title="${escapeHtml(item.key)}: ${item.count} (${pct.toFixed(1)}%)" onclick="filterByKindFromAnalytics('${escapeHtml(item.key)}')"></div>`;
+      })
+      .join('');
+
+    legendEl.innerHTML = a.by_kind
+      .map((item) => {
+        const pct = ((item.chars / totalChars) * 100).toFixed(1);
+        const color = KIND_COLORS[item.key] || 'var(--muted)';
+        return `<span class="legend-item" onclick="filterByKindFromAnalytics('${escapeHtml(item.key)}')"><span class="dot" style="background:${color};"></span><strong>${escapeHtml(item.key)}</strong> ${item.count} (${pct}%)</span>`;
+      })
+      .join('');
+
+    const bdEl = document.getElementById('analyticsBreakdown');
+    let bdHtml = `
+      <div class="breakdown-col">
+        <h4>${escapeHtml(t('agentsBreakdownLabel'))}</h4>
+        ${a.by_agent.map((item) => `
+          <div class="breakdown-row" onclick="filterByAgentFromAnalytics('${escapeHtml(item.key)}')">
+            <span>@${escapeHtml(item.key)}</span>
+            <span>${item.count} ${escapeHtml(t('entriesShort'))} · ${item.chars.toLocaleString()}</span>
+          </div>
+        `).join('')}
+      </div>
+    `;
+    if (isAll && a.top_projects.length) {
+      bdHtml += `
+        <div class="breakdown-col">
+          <h4>${escapeHtml(t('topProjectsLabel'))}</h4>
+          ${a.top_projects.map((item) => `
+            <div class="breakdown-row" onclick="currentProjectId='${escapeHtml(item.key)}';loadProjects();loadAnalytics();resetAndLoadMemories();">
+              <span>${escapeHtml(item.key)}</span>
+              <span>${item.count} ${escapeHtml(t('entriesShort'))} · ${item.chars.toLocaleString()}</span>
+            </div>
+          `).join('')}
+        </div>
+      `;
+    }
+    bdEl.innerHTML = bdHtml;
+  } catch (e) {
+    console.error('analytics error', e);
   }
 }
 
@@ -164,6 +491,253 @@ async function loadMoreMemories() {
   await loadMemories(true);
 }
 
+function renderMarkdownSafe(raw) {
+  if (!uiPrefs.renderMarkdown) {
+    return escapeHtml(raw);
+  }
+  const codeBlocks = [];
+  let text = String(raw).replace(/```([a-zA-Z0-9_-]*)\n?([\s\S]*?)```/g, (_, _lang, code) => {
+    const idx = codeBlocks.length;
+    codeBlocks.push(`<pre><code>${escapeHtml(code.trimEnd())}</code></pre>`);
+    return `\u0000CODEBLOCK${idx}\u0000`;
+  });
+
+  const lines = text.split(/\r?\n/);
+  const out = [];
+  let inList = false;
+  for (const line of lines) {
+    if (line.includes('\u0000CODEBLOCK')) {
+      if (inList) {
+        out.push('</ul>');
+        inList = false;
+      }
+      out.push(line);
+      continue;
+    }
+    const trimmed = line.trim();
+    const hMatch = /^(#{1,3})\s+(.+)$/.exec(trimmed);
+    if (hMatch) {
+      if (inList) {
+        out.push('</ul>');
+        inList = false;
+      }
+      const lvl = hMatch[1].length;
+      out.push(`<h${lvl}>${formatInlineMd(hMatch[2])}</h${lvl}>`);
+      continue;
+    }
+    const liMatch = /^[-*]\s+(.+)$/.exec(trimmed);
+    if (liMatch) {
+      if (!inList) {
+        out.push('<ul>');
+        inList = true;
+      }
+      out.push(`<li>${formatInlineMd(liMatch[1])}</li>`);
+      continue;
+    }
+    if (inList) {
+      out.push('</ul>');
+      inList = false;
+    }
+    if (trimmed === '') {
+      out.push('');
+    } else {
+      out.push(`<p>${formatInlineMd(line)}</p>`);
+    }
+  }
+  if (inList) out.push('</ul>');
+
+  let html = out.join('');
+  codeBlocks.forEach((block, i) => {
+    html = html.replace(`\u0000CODEBLOCK${i}\u0000`, block);
+  });
+  return html;
+}
+
+function formatInlineMd(s) {
+  return escapeHtml(s)
+    .replace(/`([^`]+)`/g, '<code>$1</code>')
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/\*([^*]+)\*/g, '<em>$1</em>');
+}
+
+function updateBulkBar() {
+  const bar = document.getElementById('bulkBar');
+  if (!bar) return;
+  if (selectedIds.size > 0) {
+    bar.style.display = 'flex';
+    document.getElementById('bulkCount').textContent = t('selectedCount') + selectedIds.size;
+  } else {
+    bar.style.display = 'none';
+  }
+}
+
+function toggleSelectMemory(id, checked) {
+  if (checked) selectedIds.add(id);
+  else selectedIds.delete(id);
+  updateBulkBar();
+}
+
+function clearSelection() {
+  selectedIds.clear();
+  document.querySelectorAll('.card-select-cb').forEach((cb) => {
+    cb.checked = false;
+  });
+  updateBulkBar();
+}
+
+async function bulkDeleteSelected() {
+  if (!selectedIds.size) return;
+  try {
+    const n = await invoke('bulk_delete_memories', { ids: [...selectedIds] });
+    toast(`${t('deleted')}: ${n}`);
+    selectedIds.clear();
+    updateBulkBar();
+    await loadProjects();
+    await loadAnalytics();
+    await loadMemories();
+  } catch (e) {
+    toast(String(e));
+  }
+}
+
+async function bulkChangeKind() {
+  if (!selectedIds.size) return;
+  const kind = document.getElementById('bulkKindSelect').value;
+  try {
+    const n = await invoke('bulk_update_memories', { ids: [...selectedIds], kind, projectId: null });
+    toast(`${t('saved')}: ${n}`);
+    clearSelection();
+    await loadAnalytics();
+    await loadMemories();
+  } catch (e) {
+    toast(String(e));
+  }
+}
+
+async function bulkMoveProject() {
+  if (!selectedIds.size) return;
+  const projectId = document.getElementById('bulkProjectSelect').value;
+  try {
+    const n = await invoke('bulk_update_memories', { ids: [...selectedIds], kind: null, projectId });
+    toast(`${t('saved')}: ${n}`);
+    clearSelection();
+    await loadProjects();
+    await loadAnalytics();
+    await loadMemories();
+  } catch (e) {
+    toast(String(e));
+  }
+}
+
+function closeToolModal() {
+  document.getElementById('toolModal').classList.remove('open');
+}
+
+async function copyToolModalText() {
+  if (!toolModalCopyPayload) return;
+  try {
+    await navigator.clipboard.writeText(toolModalCopyPayload);
+    toast(t('copied'));
+  } catch (e) {
+    toast(String(e));
+  }
+}
+
+async function openContextPreview() {
+  try {
+    const res = await invoke('preview_context', {
+      projectId: currentProjectId === 'all' ? null : currentProjectId,
+    });
+    toolModalCopyPayload = res.rendered;
+    document.getElementById('toolModalTitle').textContent = t('previewContextBtn');
+    document.getElementById('toolModalCopyBtn').style.display = 'inline-flex';
+    const pct = ((res.used_chars / Math.max(1, res.limit_chars)) * 100).toFixed(1);
+    const itemsHtml = res.entries
+      .filter((e) => e.truncated || e.omitted)
+      .map((e) => `
+        <div class="preview-item-row ${e.omitted ? 'omitted' : 'truncated'}">
+          <strong>[${escapeHtml(e.kind)}] ${escapeHtml(e.project_id)}</strong> · ${e.omitted ? escapeHtml(t('previewOmitted')) : escapeHtml(t('previewTruncated'))} (${e.chars} ${escapeHtml(t('charsShort'))})
+          <div style="color:var(--muted);margin-top:3px;">${escapeHtml(e.snippet.slice(0, 180))}</div>
+        </div>
+      `).join('');
+    document.getElementById('toolModalBody').innerHTML = `
+      <div class="status-line" style="font-size:12px;">
+        <span>${escapeHtml(t('previewSummary'))}: <strong>${res.used_chars.toLocaleString()} / ${res.limit_chars.toLocaleString()}</strong> ${escapeHtml(t('charsShort'))} (${pct}%) · Global: ${res.global_used_chars} · Project: ${res.project_used_chars} · ${escapeHtml(t('previewTruncated'))}: ${res.truncated_count} · ${escapeHtml(t('previewOmitted'))}: ${res.omitted_count}</span>
+      </div>
+      ${itemsHtml}
+      <pre class="context-pre">${escapeHtml(res.rendered)}</pre>
+    `;
+    document.getElementById('toolModal').classList.add('open');
+  } catch (e) {
+    toast(String(e));
+  }
+}
+
+async function openDuplicatesFinder() {
+  try {
+    const groups = await invoke('find_duplicates', {
+      projectId: currentProjectId === 'all' ? null : currentProjectId,
+    });
+    toolModalCopyPayload = '';
+    document.getElementById('toolModalTitle').textContent = t('findDuplicatesBtn');
+    document.getElementById('toolModalCopyBtn').style.display = 'none';
+    if (!groups.length) {
+      document.getElementById('toolModalBody').innerHTML = `<div style="color:var(--muted);font-size:13px;">${escapeHtml(t('noDuplicates'))}</div>`;
+    } else {
+      document.getElementById('toolModalBody').innerHTML = groups.map((g) => `
+        <div class="dup-group-card">
+          <div style="display:flex;justify-content:space-between;margin-bottom:6px;">
+            <span class="badge">${escapeHtml(g.reason === 'exact' ? t('dupExact') : t('dupSimilar'))}</span>
+            <span class="memory-time">${g.memories.length} ${escapeHtml(t('entriesShort'))}</span>
+          </div>
+          ${g.memories.map((m) => `
+            <div class="preview-item-row" style="margin-top:6px;display:flex;justify-content:space-between;gap:10px;align-items:flex-start;">
+              <div style="min-width:0;flex:1;">
+                <div><span class="pill kind-${escapeHtml(m.kind)}">${escapeHtml(m.kind)}</span> <span class="badge">${escapeHtml(m.project_id)}</span> <span class="memory-time">${new Date(m.updated_at).toLocaleString()}</span></div>
+                <div style="margin-top:4px;white-space:pre-wrap;">${escapeHtml(m.content)}</div>
+              </div>
+              <button class="btn-sm danger" onclick="deleteDuplicateItem('${escapeHtml(m.id)}')">${escapeHtml(t('delete'))}</button>
+            </div>
+          `).join('')}
+        </div>
+      `).join('');
+    }
+    document.getElementById('toolModal').classList.add('open');
+  } catch (e) {
+    toast(String(e));
+  }
+}
+
+async function deleteDuplicateItem(id) {
+  await deleteMemory(id);
+  await openDuplicatesFinder();
+}
+
+async function runDoctorCheck() {
+  const box = document.getElementById('doctorResults');
+  box.style.display = 'flex';
+  try {
+    const checks = await invoke('run_doctor');
+    box.innerHTML = checks.map((c) => `
+      <div class="doctor-row">
+        <div class="status-line" style="font-size:12px;color:var(--text);">
+          <span class="dot ${c.status === 'ok' ? 'ok' : c.status === 'warn' ? 'warn' : 'err'}"></span>
+          <strong>${escapeHtml(c.name)}</strong>
+        </div>
+        <span style="color:var(--muted);font-size:12px;text-align:right;">${escapeHtml(c.detail)}</span>
+      </div>
+    `).join('');
+  } catch (e) {
+    toast(String(e));
+  }
+}
+
+function filterByTag(tag) {
+  const inp = document.getElementById('searchInput');
+  inp.value = inp.value.trim() === tag ? '' : tag;
+  resetAndLoadMemories();
+}
+
 function renderMemoryCard(m) {
   const card = document.createElement('div');
   card.className = 'memory-card';
@@ -173,12 +747,15 @@ function renderMemoryCard(m) {
         .split(',')
         .map((x) => x.trim())
         .filter(Boolean)
-        .map((x) => `<span class="badge">#${escapeHtml(x)}</span>`)
+        .map((x) => `<span class="badge tag-btn" data-tag="${escapeHtml(x)}">#${escapeHtml(x)}</span>`)
         .join('')
     : '';
+  const bodyClass = uiPrefs.renderMarkdown ? 'memory-body md-body' : 'memory-body';
+  const checked = selectedIds.has(m.id) ? 'checked' : '';
   card.innerHTML = `
     <div class="memory-meta">
       <div class="pills">
+        <input type="checkbox" class="card-select-cb" data-select-id="${escapeHtml(m.id)}" ${checked} />
         <span class="pill kind-${escapeHtml(m.kind)}">${escapeHtml(m.kind)}</span>
         <span class="badge">${escapeHtml(m.project_id)}</span>
         <span class="badge">@${escapeHtml(m.source_agent)}</span>
@@ -190,7 +767,7 @@ function renderMemoryCard(m) {
         <button class="danger" style="padding:3px 8px;font-size:11px;" data-delete-id="${escapeHtml(m.id)}">${escapeHtml(t('delete'))}</button>
       </div>
     </div>
-    <div class="memory-body">${escapeHtml(m.content)}</div>
+    <div class="${bodyClass}">${renderMarkdownSafe(m.content)}</div>
   `;
   return card;
 }
@@ -240,11 +817,13 @@ async function loadMemories(append = false) {
   const q = document.getElementById('searchInput').value.trim();
   const kind = document.getElementById('filterKind').value;
   const agent = document.getElementById('filterAgent').value;
+  const sort = document.getElementById('sortSelect').value;
   const items = await invoke('list_memories', {
     projectId: currentProjectId === 'all' ? null : currentProjectId,
     query: q || null,
     kind: kind === 'all' ? null : kind,
     agent: agent === 'all' ? null : agent,
+    sort: sort || null,
     limit: PAGE_SIZE,
     offset: currentOffset,
   });
@@ -283,6 +862,7 @@ async function addMemory() {
     document.getElementById('newTags').value = '';
     toast(t('saved'));
     await loadProjects();
+    await loadAnalytics();
     await loadMemories();
   } catch (e) {
     toast(String(e));
@@ -294,6 +874,7 @@ async function deleteMemory(id) {
     await invoke('delete_memory', { id });
     toast(t('deleted'));
     await loadProjects();
+    await loadAnalytics();
     await loadMemories();
   } catch (e) {
     toast(String(e));
@@ -305,6 +886,7 @@ async function importMemories() {
     const res = await invoke('import_memories', { projectsDir: null });
     toast(`+${res.memories_imported} (${res.projects_touched} projects)`);
     await loadProjects();
+    await loadAnalytics();
     await loadMemories();
   } catch (e) {
     toast(String(e));
@@ -321,9 +903,11 @@ async function syncNow() {
     toast(`+${res.merged.memories_added} / ~${res.merged.memories_updated}`);
     await loadStatus();
     await loadProjects();
+    await loadAnalytics();
     await loadMemories();
   } catch (e) {
     toast(String(e));
+    await loadStatus();
   } finally {
     btn.disabled = false;
     if (btn.textContent === t('syncing')) btn.textContent = prev;
@@ -334,8 +918,15 @@ async function openSettings() {
   try {
     const [autostart, inbox] = await Promise.all([invoke('get_autostart'), invoke('get_inbox_settings')]);
     document.getElementById('cfgAutostart').checked = autostart;
-    document.getElementById('inboxDirectory').value = inbox.directory || '';
+    document.getElementById('inboxDirectory').value = (inbox.directory || '').replace(/^\\\\\?\\/, '');
     document.getElementById('inboxProjects').value = inbox.projects.join('\n');
+    document.getElementById('optShowAnalytics').checked = uiPrefs.showAnalytics;
+    document.getElementById('optCompactCards').checked = uiPrefs.compactCards;
+    document.getElementById('optRenderMarkdown').checked = uiPrefs.renderMarkdown;
+    document.getElementById('optBudgetWarn').value = String(uiPrefs.budgetWarnPct);
+    document.getElementById('optDensity').value = uiPrefs.density;
+    document.getElementById('doctorResults').style.display = 'none';
+    applyUiPrefs();
     document.getElementById('settingsModal').classList.add('open');
   } catch (err) {
     toast(String(err));
@@ -395,13 +986,26 @@ async function saveSettings() {
       googleClientSecret: null,
       autoSync: document.getElementById('cfgAutoSync').checked,
       scanDirs,
+      contextMaxChars: Number(document.getElementById('cfgContextMaxChars').value) || 12000,
     });
     await invoke('set_autostart', {
       enabled: document.getElementById('cfgAutostart').checked,
     });
+
+    uiPrefs.showAnalytics = document.getElementById('optShowAnalytics').checked;
+    uiPrefs.compactCards = document.getElementById('optCompactCards').checked;
+    const mdChanged = uiPrefs.renderMarkdown !== document.getElementById('optRenderMarkdown').checked;
+    uiPrefs.renderMarkdown = document.getElementById('optRenderMarkdown').checked;
+    uiPrefs.budgetWarnPct = Number(document.getElementById('optBudgetWarn').value) || 80;
+    uiPrefs.density = document.getElementById('optDensity').value || 'normal';
+    saveUiPrefs();
+    applyUiPrefs();
+
     toast(t('settingsSaved'));
     closeSettings();
     await loadStatus();
+    await loadAnalytics();
+    if (mdChanged) await loadMemories();
   } catch (err) {
     toast(String(err));
   } finally {
@@ -451,7 +1055,13 @@ function escapeHtml(str) {
 }
 
 (async () => {
+  document.getElementById('memoriesList').addEventListener('change', (e) => {
+    const cb = e.target.closest('[data-select-id]');
+    if (cb) toggleSelectMemory(cb.dataset.selectId, cb.checked);
+  });
   document.getElementById('memoriesList').addEventListener('click', (e) => {
+    const tagEl = e.target.closest('[data-tag]');
+    if (tagEl) return filterByTag(tagEl.dataset.tag);
     const delBtn = e.target.closest('[data-delete-id]');
     if (delBtn) return deleteMemory(delBtn.dataset.deleteId);
     const editBtn = e.target.closest('[data-edit-id]');
@@ -465,13 +1075,41 @@ function escapeHtml(str) {
       if (m && card) card.replaceWith(renderMemoryCard(m));
     }
   });
+  document.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'k' || e.key.toLowerCase() === 'f')) {
+      e.preventDefault();
+      document.getElementById('searchInput').focus();
+      document.getElementById('searchInput').select();
+    } else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      const active = document.activeElement;
+      if (active && active.id === 'newContent') {
+        e.preventDefault();
+        addMemory();
+      } else if (active && active.classList.contains('edit-content')) {
+        const card = active.closest('[data-card-id]');
+        if (card) {
+          e.preventDefault();
+          saveInlineEdit(card.dataset.cardId);
+        }
+      }
+    } else if (e.key === 'Escape') {
+      if (document.getElementById('toolModal').classList.contains('open')) {
+        closeToolModal();
+      } else if (document.getElementById('settingsModal').classList.contains('open')) {
+        closeSettings();
+      }
+    }
+  });
   applyTranslations();
+  applyUiPrefs();
   await loadStatus();
   await loadProjects();
+  await loadAnalytics();
   await loadMemories();
   await listen('memory-synced', async () => {
     await loadStatus();
     await loadProjects();
+    await loadAnalytics();
     await loadMemories();
   });
   await listen('update-available', (e) => {
