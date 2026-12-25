@@ -71,3 +71,70 @@
 #storagePanel progress {width:100%;height:8px;accent-color:var(--accent)}
 #storagePanel .graph-bar {margin:0;flex-wrap:wrap}
 #cacheLimit {max-width:95px}
+
+/* Global Project Tree + Architecture Overview */
+.graph-layout {display:grid;grid-template-columns:minmax(250px,310px) minmax(0,1fr);gap:16px;align-items:start;margin-top:8px}
+.graph-tree-pane {background:var(--panel);border:1px solid var(--border);border-radius:12px;display:flex;flex-direction:column;max-height:calc(100vh - 205px);min-height:360px;overflow:hidden;position:sticky;top:0}
+.tree-head {display:flex;align-items:center;justify-content:space-between;padding:10px 12px 6px;font-size:13px}
+.tree-head b {font-size:13px}
+.btn-link {background:none;border:0;color:var(--accent);font-size:11px;padding:2px 4px;cursor:pointer}
+.btn-link:hover {text-decoration:underline}
+.tree-filter {margin:0 10px 8px;padding:6px 9px;font-size:12px;border-radius:7px}
+.tree-hubs {border-top:1px solid var(--border);border-bottom:1px solid var(--border);padding:4px 8px 6px;background:var(--panel-2)}
+.tree-hubs summary {display:flex;align-items:center;justify-content:space-between;padding:4px;font-size:11px;font-weight:600;color:var(--muted)}
+.tree-hub-list {display:flex;flex-direction:column;gap:2px;max-height:160px;overflow:auto}
+.tree-hub {display:flex;align-items:center;gap:6px;width:100%;border:0;background:none;padding:4px 6px;border-radius:6px;font-size:11px;text-align:left;color:var(--text);cursor:pointer;min-width:0}
+.tree-hub:hover,.tree-row:hover {background:var(--accent-soft)}
+.tree-hub.active,.tree-row.active {background:var(--accent-soft);color:var(--accent)}
+.tree-scroll {flex:1;overflow:auto;padding:6px 4px 10px}
+.tree-row {display:flex;align-items:center;gap:5px;width:100%;border:0;background:none;padding:4px 8px;border-radius:6px;font-size:12px;text-align:left;color:var(--text);cursor:pointer;min-width:0}
+.tree-dir {font-weight:600}
+.tree-file {font-family:Consolas,monospace;font-size:11.5px}
+.tree-sym {font-family:Consolas,monospace;font-size:11px;color:var(--text)}
+.tree-caret {width:10px;text-align:center;color:var(--muted);flex-shrink:0;font-size:10px}
+.tree-label {flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tree-meta {color:var(--muted);font-size:10.5px;font-variant-numeric:tabular-nums;flex-shrink:0}
+.tree-line {color:var(--muted);font-size:10.5px;flex-shrink:0}
+.tree-counts {display:flex;gap:4px;font-size:10px;flex-shrink:0;font-variant-numeric:tabular-nums}
+.tree-counts em {font-style:normal;color:var(--green)}
+.tree-counts i {font-style:normal;color:var(--purple)}
+.tree-empty {padding:8px 12px;font-size:11.5px;color:var(--muted)}
+.kind-badge {font:600 9.5px/1 Consolas,monospace;padding:2px 4px;border-radius:4px;flex-shrink:0;text-transform:lowercase;border:1px solid transparent}
+.kind-badge.k-fn {color:#58a6ff;background:rgba(88,166,255,.12);border-color:rgba(88,166,255,.25)}
+.kind-badge.k-method {color:#bc8cff;background:rgba(188,140,255,.12);border-color:rgba(188,140,255,.25)}
+.kind-badge.k-class,.kind-badge.k-struct {color:#d29922;background:rgba(210,153,34,.12);border-color:rgba(210,153,34,.25)}
+.kind-badge.k-iface {color:#3fb950;background:rgba(63,185,80,.12);border-color:rgba(63,185,80,.25)}
+.kind-badge.k-enum,.kind-badge.k-type {color:#f0883e;background:rgba(240,136,62,.12);border-color:rgba(240,136,62,.25)}
+.kind-badge.k-mod,.kind-badge.k-other {color:var(--muted);background:var(--panel-2);border-color:var(--border)}
+
+.graph-stage {min-width:0}
+.graph-overview,.file-overview {display:flex;flex-direction:column;gap:14px}
+.overview-metrics {margin:0}
+.overview-section h3 {margin:0 0 8px;font-size:13px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.03em}
+.overview-modules {display:grid;grid-template-columns:repeat(auto-fill,minmax(175px,1fr));gap:8px}
+.module-card {display:flex;flex-direction:column;gap:4px;text-align:left;padding:10px 12px;border-radius:9px;background:var(--panel);border:1px solid var(--border);cursor:pointer;min-width:0}
+.module-card:hover {border-color:var(--accent);background:var(--panel-2)}
+.module-card b {font-family:Consolas,monospace;font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.module-card small {font-size:11px;color:var(--muted)}
+.overview-edges {display:flex;flex-wrap:wrap;gap:6px}
+.edge-pill {display:inline-flex;align-items:center;gap:5px;padding:4px 8px;background:var(--panel);border:1px solid var(--border);border-radius:8px;font-size:11.5px}
+.edge-mod {background:none;border:0;padding:0;font-family:Consolas,monospace;font-size:11.5px;color:var(--text);cursor:pointer}
+.edge-mod:hover {color:var(--accent);text-decoration:underline}
+.edge-arrow {color:var(--purple);font-weight:700}
+.edge-count {font:600 10.5px Consolas,monospace;padding:1px 5px;border-radius:5px;background:var(--panel-2);color:var(--muted)}
+.overview-hubs {display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:8px}
+.hub-card {display:flex;flex-direction:column;gap:5px;text-align:left;padding:10px 12px;border-radius:9px;background:var(--panel);border:1px solid var(--border);cursor:pointer;min-width:0}
+.hub-card:hover {border-color:var(--accent);background:var(--panel-2)}
+.hub-top {display:flex;align-items:center;gap:6px;min-width:0}
+.hub-top b {font-family:Consolas,monospace;font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hub-card small {font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hub-stats {display:flex;gap:6px;margin-top:2px}
+.in-pill,.out-pill {font:600 10.5px Consolas,monospace;padding:2px 6px;border-radius:5px}
+.in-pill {color:var(--green);background:rgba(63,185,80,.12)}
+.out-pill {color:var(--purple);background:rgba(188,140,255,.12)}
+.file-title {display:block;font-family:Consolas,monospace;font-size:14px;overflow-wrap:anywhere;margin-top:2px}
+
+@container (max-width:780px) {
+  .graph-layout {grid-template-columns:minmax(0,1fr)}
+  .graph-tree-pane {position:static;max-height:280px;min-height:180px}
+}

@@ -113,10 +113,16 @@ Both versions used the same symbol for each language. Times are medians of seven
 
 ## Local project graph and disk usage
 
-The diagram starts with an example from the current project when available. Choose a card to highlight an edge and inspect its file and lines. Follow the node to explore further. Repeated calls in one file are grouped before pagination. Use `aimem code show SYMBOL --grouped` for the diagram JSON. Plain `aimem context` omits ID and author labels and suppresses identical entries within the same project, kind and tags. `--full` restores those labels and records. JSON and the underlying memory database are unchanged.
+The Code Graph tab opens with a **Global Project Tree** (folders → files → symbols with incoming/outgoing call counts) and an **Architecture Overview** (modules, cross-module call links, and most connected symbols). Click any file to inspect its symbols, or click any symbol to open its 3-column call diagram. Use `aimem code tree` in the CLI for a compact module/hub summary. Plain `aimem context` omits ID and author labels and suppresses identical entries within the same project, kind and tags. `--full` restores those labels and records. JSON and the underlying memory database are unchanged.
+
+### Built-in parser & optional fallback
+
+- Local code graph indexing uses a **built-in native Rust `tree-sitter` parser** — **no Node.js, npm, Docker, MCP, or Spanner server is required** for Rust, Python, TypeScript/TSX, JavaScript/JSX, Vue, Svelte, Go, C/C++, Java, C#, Ruby, and PHP.
+- For Swift, Kotlin, Dart, Scala, or Lua, you can optionally install Node.js and `@google-cloud/spannercg` globally (`npm install -g @google-cloud/spannercg`) with the global npm directory on `PATH` as a fallback.
 
 ```powershell
 aimem code index
+aimem code tree
 aimem code find Component
 aimem code callers get_logger --limit 6
 aimem code callees setAppUnsavedChanges
@@ -137,7 +143,7 @@ Select a project in **Code graph**, enter its absolute Git folder and build the 
 
 Each indexed project has a separate local SQLite file in `graphs/`. Source bodies are excluded. Indexes are never sent to Drive or the agent inbox. **Settings → Storage** shows memory, SQLite sidecars, backups and local indexes. The default 256 MiB budget applies to all graph files together (16–8192 MiB). Older refreshed indexes are evicted first. Clearing an index leaves the original files and project memories intact. Space for memory, backups and temporary journals is separate.
 
-The parser uses Node.js and the installed `@google-cloud/spannercg` extraction modules (tested with 0.1.19). No Docker, MCP, Spanner server or remote indexing is needed. Git enumerates tracked and non-ignored untracked source files. Minified bundles, dependencies and files over 1 MiB are skipped. A first live lookup without an index parses up to 80 matching files, 8 MiB total. If the parser is unavailable Git returns matching paths. `--repo owner/repo` selects a matching local sibling checkout. `context --code` defaults to five records per section and 3,600 characters for text. Use `--limit 0` for code alone. A small offline vocabulary expands Russian memory queries. `impact` and `tests` approximate dependencies up to three levels with bounded traversal.
+The parser uses the built-in native Rust `tree-sitter` grammars for the main languages and optionally falls back to `@google-cloud/spannercg` (tested with 0.1.19) for Swift, Kotlin, Dart, Scala, and Lua. No Docker, MCP, Spanner server or remote indexing is needed. Git enumerates tracked and non-ignored untracked source files. Minified bundles, dependencies and files over 1 MiB are skipped. A first live lookup without an index parses up to 80 matching files, 8 MiB total. If the parser is unavailable Git returns matching paths. `--repo owner/repo` selects a matching local sibling checkout. `context --code` defaults to five records per section and 3,600 characters for text. Use `--limit 0` for code alone. A small offline vocabulary expands Russian memory queries. `impact` and `tests` approximate dependencies up to three levels with bounded traversal.
 
 Pin, set priority (1–5), or change status in the editor. These controls use tags such as `pinned, importance:5, status:resolved`. Resolved, archived, obsolete, expired (`expires:YYYY-MM-DD`, through that UTC date), and superseded (`superseded_by:ID`) entries stay searchable. JSON context returns full selected records without the text budget.
 

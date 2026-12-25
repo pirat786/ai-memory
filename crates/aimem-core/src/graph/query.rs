@@ -1,5 +1,5 @@
 use super::*;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 #[derive(Serialize, Debug, Clone)]
 pub struct Item {
@@ -88,7 +88,7 @@ pub(super) fn query_db(c: &Connection, q: &str, limit: usize, offset: usize) -> 
             c,
             "SELECT name,label,kind,path,line FROM nodes JOIN files ON files.id=nodes.file
              WHERE instr(lower(path),lower(?1))>0
-             ORDER BY kind IN ('function','method','class','interface') DESC,path,line
+             ORDER BY kind IN ('function','method','class','struct','interface','trait','enum') DESC,path,line
              LIMIT ?2 OFFSET ?3",
             &key,
             n,
@@ -117,7 +117,7 @@ pub(super) fn query_db(c: &Connection, q: &str, limit: usize, offset: usize) -> 
             "SELECT name,label,kind,path,line FROM nodes JOIN files ON files.id=nodes.file
              WHERE instr(lower(name),lower(?1))>0
              ORDER BY lower(name)=lower(?1) DESC, lower(name) LIKE lower(?1)||'%' DESC,
-                      kind IN ('function','method','class','interface') DESC, length(name), name, path, line
+                      kind IN ('function','method','class','struct','interface','trait','enum') DESC, length(name), name, path, line
              LIMIT ?2 OFFSET ?3",
             &key,
             200,
@@ -353,7 +353,7 @@ fn render(v: &View, indexed: bool) -> String {
     }
     let mode = if indexed { "index" } else { "live" };
     format!(
-        "\n## SpannerCG ({mode}, links by name)\n- {}\n",
+        "\n## Code Graph ({mode}, links by name)\n- {}\n",
         lines.join("\n- ")
     )
 }
@@ -446,6 +446,314 @@ pub fn lookup(
             .collect::<Vec<_>>()
             .join("\n- ")
     ))
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct TreeSymbol {
+    pub name: String,
+    pub label: String,
+    pub kind: String,
+    pub line: u32,
+    pub incoming: usize,
+    pub outgoing: usize,
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct TreeFile {
+    pub path: String,
+    pub symbol_count: usize,
+    pub call_count: usize,
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct TreeHub {
+    pub name: String,
+    pub label: String,
+    pub kind: String,
+    pub file: String,
+    pub line: u32,
+    pub incoming: usize,
+    pub outgoing: usize,
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct ModuleEdge {
+    pub from: String,
+    pub to: String,
+    pub count: usize,
+}
+
+#[derive(Serialize, Debug)]
+pub struct ProjectTree {
+    pub total_files: usize,
+    pub total_symbols: usize,
+    pub total_calls: usize,
+    pub hubs: Vec<TreeHub>,
+    pub module_edges: Vec<ModuleEdge>,
+    pub files: Vec<TreeFile>,
+}
+
+fn is_test_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.contains("/test")
+        || lower.contains("/tests/")
+        || lower.contains("__tests__")
+        || lower.contains("_test.")
+        || lower.contains(".test.")
+        || lower.contains(".spec.")
+        || lower.starts_with("test_")
+        || lower.starts_with("tests/")
+}
+
+fn module_key(path: &str) -> String {
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() <= 1 {
+        return "(root)".to_string();
+    }
+    let first = parts[0];
+    if matches!(first, "crates" | "packages" | "apps" | "services" | "src") && parts.len() >= 3 {
+        format!("{first}/{}", parts[1])
+    } else {
+        first.to_string()
+    }
+}
+
+fn kind_priority(kind: &str) -> u8 {
+    match kind {
+        "function" | "method" => 3,
+        "class" | "struct" | "interface" | "trait" | "enum" => 2,
+        _ => 1,
+    }
+}
+
+pub fn tree(id: &str) -> Result<ProjectTree> {
+    let c = read(&storage::path(id))?;
+    let tx = c.unchecked_transaction()?;
+    build_tree(&tx)
+}
+
+pub(super) fn build_tree(c: &Connection) -> Result<ProjectTree> {
+    let mut incoming_map: HashMap<String, usize> = HashMap::new();
+    {
+        let mut stmt = c.prepare("SELECT lower(dst), count(*) FROM calls GROUP BY lower(dst)")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, usize>(1)?)))?;
+        for r in rows {
+            let (k, v) = r?;
+            incoming_map.insert(k, v);
+        }
+    }
+    let mut outgoing_map: HashMap<String, usize> = HashMap::new();
+    {
+        let mut stmt = c.prepare("SELECT lower(src), count(*) FROM calls GROUP BY lower(src)")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, usize>(1)?)))?;
+        for r in rows {
+            let (k, v) = r?;
+            outgoing_map.insert(k, v);
+        }
+    }
+
+    let mut files = Vec::new();
+    let mut total_symbols = 0usize;
+    let mut total_calls = 0usize;
+    {
+        let mut stmt = c.prepare(
+            "SELECT f.path,
+                    (SELECT count(*) FROM nodes n WHERE n.file=f.id),
+                    (SELECT count(*) FROM calls c WHERE c.file=f.id)
+             FROM files f ORDER BY f.path",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(TreeFile {
+                path: r.get(0)?,
+                symbol_count: r.get(1)?,
+                call_count: r.get(2)?,
+            })
+        })?;
+        for r in rows {
+            let f = r?;
+            total_symbols += f.symbol_count;
+            total_calls += f.call_count;
+            files.push(f);
+        }
+    }
+    let total_files = files.len();
+
+    // Collect symbol definitions for hubs and symbol -> module mapping
+    let mut best_hub: HashMap<String, (u8, bool, TreeHub)> = HashMap::new();
+    let mut sym_modules: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut sym_preferred_module: HashMap<String, (bool, String)> = HashMap::new();
+    {
+        let mut stmt = c.prepare(
+            "SELECT n.name, n.label, n.kind, f.path, n.line
+             FROM nodes n JOIN files f ON f.id=n.file",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, u32>(4)?,
+            ))
+        })?;
+        for r in rows {
+            let (name, label, kind, file, line) = r?;
+            if name == "<module>" {
+                continue;
+            }
+            let key = name.to_lowercase();
+            let test = is_test_path(&file);
+            let mod_name = module_key(&file);
+            sym_modules
+                .entry(key.clone())
+                .or_default()
+                .insert(mod_name.clone());
+            sym_preferred_module
+                .entry(key.clone())
+                .and_modify(|(prev_test, prev_mod)| {
+                    if *prev_test && !test {
+                        *prev_test = false;
+                        *prev_mod = mod_name.clone();
+                    }
+                })
+                .or_insert((test, mod_name));
+
+            if name.len() < 3 || test {
+                continue;
+            }
+            let incoming = incoming_map.get(&key).copied().unwrap_or(0);
+            let outgoing = outgoing_map.get(&key).copied().unwrap_or(0);
+            if incoming + outgoing == 0 {
+                continue;
+            }
+            let prio = kind_priority(&kind);
+            let hub = TreeHub {
+                name,
+                label,
+                kind,
+                file,
+                line,
+                incoming,
+                outgoing,
+            };
+            match best_hub.get(&key) {
+                Some((prev_prio, prev_test, _))
+                    if (*prev_test == test && *prev_prio > prio) || (!*prev_test && test) => {}
+                _ => {
+                    best_hub.insert(key, (prio, test, hub));
+                }
+            }
+        }
+    }
+
+    let mut hubs: Vec<TreeHub> = best_hub.into_values().map(|(_, _, h)| h).collect();
+    hubs.sort_by(|a, b| {
+        (b.incoming + b.outgoing)
+            .cmp(&(a.incoming + a.outgoing))
+            .then_with(|| b.incoming.cmp(&a.incoming))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    hubs.truncate(12);
+
+    // Cross-module call aggregation (skip ambiguous symbols defined in >3 modules)
+    let mut edge_counts: HashMap<(String, String), usize> = HashMap::new();
+    {
+        let mut stmt = c.prepare(
+            "SELECT f.path, lower(c.dst), count(*)
+             FROM calls c JOIN files f ON f.id=c.file
+             GROUP BY f.path, lower(c.dst)",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, usize>(2)?,
+            ))
+        })?;
+        for r in rows {
+            let (src_path, dst_key, cnt) = r?;
+            if let Some(mods) = sym_modules.get(&dst_key) {
+                if mods.len() > 3 {
+                    continue;
+                }
+            } else {
+                continue;
+            }
+            let Some((_, dst_mod)) = sym_preferred_module.get(&dst_key) else {
+                continue;
+            };
+            let src_mod = module_key(&src_path);
+            if src_mod != *dst_mod {
+                *edge_counts.entry((src_mod, dst_mod.clone())).or_insert(0) += cnt;
+            }
+        }
+    }
+    let mut module_edges: Vec<ModuleEdge> = edge_counts
+        .into_iter()
+        .map(|((from, to), count)| ModuleEdge { from, to, count })
+        .collect();
+    module_edges.sort_by(|a, b| {
+        b.count
+            .cmp(&a.count)
+            .then_with(|| a.from.cmp(&b.from))
+            .then_with(|| a.to.cmp(&b.to))
+    });
+    module_edges.truncate(20);
+
+    Ok(ProjectTree {
+        total_files,
+        total_symbols,
+        total_calls,
+        hubs,
+        module_edges,
+        files,
+    })
+}
+
+pub fn file_symbols(id: &str, file_path: &str) -> Result<Vec<TreeSymbol>> {
+    let c = read(&storage::path(id))?;
+    let tx = c.unchecked_transaction()?;
+    build_file_symbols(&tx, file_path)
+}
+
+pub(super) fn build_file_symbols(c: &Connection, file_path: &str) -> Result<Vec<TreeSymbol>> {
+    use rusqlite::OptionalExtension;
+    let file_id: Option<i64> = c
+        .query_row("SELECT id FROM files WHERE path=?1", [file_path], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    let Some(file_id) = file_id else {
+        return Ok(Vec::new());
+    };
+    let mut stmt = c.prepare(
+        "SELECT name, label, kind, line FROM nodes WHERE file=?1 ORDER BY line ASC, name ASC",
+    )?;
+    let mut inc_stmt = c.prepare_cached("SELECT count(*) FROM calls WHERE dst=?1")?;
+    let mut out_stmt = c.prepare_cached("SELECT count(*) FROM calls WHERE src=?1")?;
+    let rows = stmt.query_map([file_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, u32>(3)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        let (name, label, kind, line) = r?;
+        let incoming: usize = inc_stmt.query_row([&name], |r| r.get(0))?;
+        let outgoing: usize = out_stmt.query_row([&name], |r| r.get(0))?;
+        out.push(TreeSymbol {
+            name,
+            label,
+            kind,
+            line,
+            incoming,
+            outgoing,
+        });
+    }
+    Ok(out)
 }
 
 pub fn impact(id: &str, q: &str, tests: bool, limit: usize) -> Result<Vec<String>> {

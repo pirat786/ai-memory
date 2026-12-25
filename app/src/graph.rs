@@ -1,4 +1,4 @@
-use aimem_core::graph::{self, Diagram, Report, Stats, Storage};
+use aimem_core::graph::{self, Diagram, ProjectTree, Report, Stats, Storage, TreeSymbol};
 use std::path::PathBuf;
 
 async fn background<T: Send + 'static>(
@@ -46,4 +46,14 @@ pub async fn graph_clear(project_id: String) -> Result<(), String> {
 #[tauri::command]
 pub async fn graph_limit(mib: u64) -> Result<Vec<String>, String> {
     background(move || graph::set_limit(mib)).await
+}
+
+#[tauri::command]
+pub async fn graph_tree(project_id: String) -> Result<ProjectTree, String> {
+    background(move || graph::tree(&project_id)).await
+}
+
+#[tauri::command]
+pub async fn graph_file(project_id: String, path: String) -> Result<Vec<TreeSymbol>, String> {
+    background(move || graph::file_symbols(&project_id, &path)).await
 }

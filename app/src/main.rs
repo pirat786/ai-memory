@@ -544,6 +544,8 @@ fn main() {
             graph::graph_storage,
             graph::graph_clear,
             graph::graph_limit,
+            graph::graph_tree,
+            graph::graph_file,
             get_analytics,
             preview_context,
             memory_health,

@@ -10,6 +10,11 @@ pub enum Action {
     },
     /// Show file and graph statistics
     Status,
+    /// Show global project tree summary (modules, cross-module links, hubs)
+    Tree {
+        #[arg(long)]
+        json: bool,
+    },
     /// Inspect a saved graph as JSON, including both directions
     Show {
         #[arg(default_value = "")]
@@ -94,6 +99,37 @@ pub fn run(action: Action, cwd: Option<&std::path::Path>) -> aimem_core::db::Res
         }
         Action::Storage => print_json(&graph::storage()?),
         Action::Status => print_json(&graph::status(id)?),
+        Action::Tree { json } => {
+            if graph::status(id)?.is_none() {
+                return Err(aimem_core::db::DbError::InvalidInput(
+                    "No graph yet. Run aimem code index in this checkout.".into(),
+                ));
+            }
+            let t = graph::tree(id)?;
+            if *json {
+                print_json(&t);
+            } else {
+                println!(
+                    "Project tree: {} files, {} symbols, {} call sites",
+                    t.total_files, t.total_symbols, t.total_calls
+                );
+                if !t.module_edges.is_empty() {
+                    println!("\nCross-module calls:");
+                    for e in t.module_edges.iter().take(12) {
+                        println!("  {} -> {} ({})", e.from, e.to, e.count);
+                    }
+                }
+                if !t.hubs.is_empty() {
+                    println!("\nKey symbols:");
+                    for h in &t.hubs {
+                        println!(
+                            "  {} {}  {}:{}  (in {}, out {})",
+                            h.kind, h.label, h.file, h.line, h.incoming, h.outgoing
+                        );
+                    }
+                }
+            }
+        }
         Action::Clear { yes: true } => graph::clear(id)?,
         Action::Clear { yes: false } => {
             return Err(aimem_core::db::DbError::InvalidInput(

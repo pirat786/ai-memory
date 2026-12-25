@@ -67,7 +67,7 @@ enum Commands {
         /// Filter by tag substring
         #[arg(long)]
         tag: Option<String>,
-        /// Analyze symbols and calls locally with the SpannerCG parser or Git
+        /// Analyze symbols and calls locally with the built-in Tree-sitter parser or Git
         #[arg(long)]
         code: bool,
         /// Local sibling checkout name or owner/name for cross-project queries

@@ -142,12 +142,34 @@ pub(super) struct Parsed {
 }
 
 pub(super) fn parse(root: &Path, files: &[String]) -> Result<Vec<Parsed>> {
-    let mut cmd =
-        extractor().ok_or_else(|| fail("Local SpannerCG and Node.js are required for indexing"))?;
-    cmd.current_dir(root);
-    let raw = capture(cmd, Some(serde_json::to_vec(files)?))
-        .ok_or_else(|| fail("SpannerCG parser failed or timed out"))?;
-    Ok(serde_json::from_str(&raw)?)
+    let mut native = Vec::new();
+    let mut fallback = Vec::new();
+    for f in files {
+        if super::parser::supports(f) {
+            native.push(f.clone());
+        } else {
+            fallback.push(f.clone());
+        }
+    }
+    let mut out = if native.is_empty() {
+        Vec::new()
+    } else {
+        super::parser::parse_files(root, &native)
+    };
+    if !fallback.is_empty() {
+        if let Some(mut cmd) = extractor() {
+            cmd.current_dir(root);
+            let raw = capture(cmd, Some(serde_json::to_vec(&fallback)?))
+                .ok_or_else(|| fail("SpannerCG parser failed or timed out"))?;
+            let extra: Vec<Parsed> = serde_json::from_str(&raw)?;
+            out.extend(extra);
+        } else if native.is_empty() {
+            return Err(fail(
+                "No built-in parser for these file types; optional SpannerCG and Node.js are required for Swift/Kotlin/Dart/Scala/Lua",
+            ));
+        }
+    }
+    Ok(out)
 }
 
 pub(super) fn eligible(path: &str) -> bool {

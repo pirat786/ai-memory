@@ -1,8 +1,12 @@
 mod engine;
+mod parser;
 mod query;
 mod storage;
 use crate::db::{data_dir, DbError, Result};
-pub use query::{diagram, impact, lookup, view, Diagram, View};
+pub use query::{
+    diagram, file_symbols, impact, lookup, tree, view, Diagram, ModuleEdge, ProjectTree, TreeFile,
+    TreeHub, TreeSymbol, View,
+};
 use rusqlite::{params, Connection, OpenFlags};
 use serde::Serialize;
 use std::{
@@ -106,7 +110,7 @@ pub fn resolve_refs(
          JOIN files ON files.id = nodes.file
          WHERE lower(nodes.name) = lower(?1) OR lower(nodes.label) = lower(?1)
          ORDER BY lower(nodes.name) = lower(?1) DESC,
-                  nodes.kind IN ('function','method','class','interface') DESC,
+                  nodes.kind IN ('function','method','class','struct','interface','trait','enum') DESC,
                   nodes.line ASC
          LIMIT 1",
     )?;

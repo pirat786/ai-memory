@@ -64,14 +64,14 @@ async function openGraph() {
     if (['all','global'].includes(id)) {
       const storage = await invoke('graph_storage');
       if (version !== graphState.version) return;
-      panel.innerHTML = `<h2>SpannerCG</h2><p>${t('gChoose')}</p>${graphSizeList(storage.indexes, false)}`;
+      panel.innerHTML = `<h2>${t('gGraph')}</h2><p>${t('gChoose')}</p>${graphSizeList(storage.indexes, false)}`;
       return;
     }
     const stats = await invoke('graph_status', {projectId:id});
     if (version !== graphState.version) return;
     const root = cleanRoot(stats?.root);
     panel.innerHTML = `
-      <div class="graph-title"><h2>${escapeHtml(graphName(id))}</h2><span class="badge">SpannerCG · ${t('gLocal')}</span></div>
+      <div class="graph-title"><h2>${escapeHtml(graphName(id))}</h2><span class="badge">Tree-sitter · ${t('gLocal')}</span></div>
       ${stats ? `<details class="graph-options"><summary>${t('gIndex')} · ${formatBytes(stats.bytes)}</summary><div class="graph-metrics">${[['files','gFiles'],['symbols','gSymbols'],['calls','gCalls']].map(([key,title]) =>
         `<div><b>${stats[key].toLocaleString()}</b><small>${t(title)}</small></div>`).join('')}
         <div><b>${formatBytes(stats.bytes)}</b><small>SQLite</small></div></div>` : `<p>${t('gFolderHelp')}</p>`}
@@ -82,8 +82,13 @@ async function openGraph() {
       <small id="graphNote">${stats ? new Date(stats.updated).toLocaleString() + ' · ' + t('gNotice') : ''}${stats?.skipped ? ' · '+t('gSkipped')+' '+stats.skipped : ''}</small>
       ${stats ? `</details><div class="graph-bar">
         <button id="graphBack" disabled>← ${t('gBack')}</button>
+        <button id="graphOverviewBtn" type="button" data-overview="1">${t('gOverview')}</button>
         <input id="graphQuery" type="search" aria-label="${t('gSearch')}" placeholder="${t('gSearch')}" autocomplete="off">
-      </div><div id="graphBody"></div>` : ''}`;
+      </div>
+      <div class="graph-layout">
+        <div class="graph-tree-pane" id="graphTreePane"></div>
+        <div class="graph-stage" id="graphBody"></div>
+      </div>` : ''}`;
     graphEl('graphIndex').onsubmit = event => {
       event.preventDefault();
       buildGraph(id, graphEl('graphRoot').value.trim());
@@ -93,10 +98,22 @@ async function openGraph() {
         clearTimeout(graphTimer);
         graphState.version++;
         const value = event.target.value.trim();
-        graphTimer = setTimeout(() => graphSearch(value), 200);
+        graphTimer = setTimeout(() => {
+          if (!value) renderProjectOverview(graphEl('graphBody'));
+          else graphSearch(value);
+        }, 200);
       };
-      graphEl('graphBack').onclick = () => graphSearch(graphState.history.pop() || '');
-      graphSearch(graphState.current || '');
+      graphEl('graphBack').onclick = () => {
+        const prev = graphState.history.pop() || '';
+        if (!prev) renderProjectOverview(graphEl('graphBody'));
+        else graphSearch(prev);
+      };
+      const treeData = await invoke('graph_tree', {projectId:id});
+      if (version !== graphState.version) return;
+      setGraphTreeData(id, treeData);
+      renderGlobalTreePane();
+      if (graphState.current) graphSearch(graphState.current);
+      else renderProjectOverview(graphEl('graphBody'));
     }
   } catch (e) { if (version === graphState.version) panel.textContent = String(e); }
 }
@@ -218,7 +235,8 @@ function renderDiagram(target,result) {
   }
   target.innerHTML = `<div class="graph-summary">
       <div><small>${title}</small></div>
-      <small>${header}</small></div>
+      <small>${header}</small>
+      <button type="button" class="btn-sm" data-overview="1">← ${t('gOverview')}</button></div>
     ${result.matches > 1 || (!result.exact && result.matches) ? `<details class="other-symbols"><summary>${t('gDefs')} · ${result.matches}</summary>${results}</details>` : ''}
     <div class="diagram-frame">
       <div class="graph-map">
@@ -231,6 +249,9 @@ function renderDiagram(target,result) {
     <small class="graph-help">${t('gGuide')}</small>`;
   graphObserver.observe(target.querySelector('.graph-map'));
   graphInspect(target.querySelector('[data-side]'));
+  if (typeof revealSymbolInTree === 'function') {
+    revealSymbolInTree(def ? def.file : null, selected);
+  }
 }
 
 async function graphSearch(value,section,offset=0) {
@@ -289,8 +310,17 @@ async function loadStorage() {
 document.addEventListener('click',async event => {
   const button = event.target.closest('#codeGraph button, #storagePanel button');
   if (!button) return;
-  const {symbol,page,section,choose,clear} = button.dataset;
+  const {symbol,page,section,choose,clear,dir,file,treeToggle,overview,focusDir} = button.dataset;
   if (choose) graphSelect(choose);
+  if (overview) {
+    const previous = graphEl('graphQuery')?.value || '';
+    if (previous) graphState.history.push(previous);
+    renderProjectOverview(graphEl('graphBody'));
+  }
+  if (dir) handleTreeDirClick(dir);
+  if (file) handleTreeFileClick(file);
+  if (treeToggle) handleTreeToggleAll();
+  if (focusDir) focusDirInTree(focusDir);
   if (button.dataset.side) graphInspect(button);
   if (symbol) {
     const previous = graphEl('graphQuery').value;
