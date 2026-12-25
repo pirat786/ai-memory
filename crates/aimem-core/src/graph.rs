@@ -85,6 +85,46 @@ pub fn status(id: &str) -> Result<Option<Stats>> {
     stats(&path).map(Some)
 }
 
+pub fn resolve_refs(
+    project_id: &str,
+    refs: &[(String, String)],
+) -> Result<Option<Vec<(String, String, Option<(String, u32)>)>>> {
+    let path = storage::path(project_id);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let c = read(&path)?;
+    let mut out = Vec::with_capacity(refs.len());
+    let mut stmt_file = c.prepare_cached(
+        "SELECT path FROM files
+         WHERE lower(replace(path, '\\', '/')) = lower(?1)
+            OR lower(replace(path, '\\', '/')) LIKE ('%/' || lower(?1))
+         ORDER BY length(path) ASC LIMIT 1",
+    )?;
+    let mut stmt_sym = c.prepare_cached(
+        "SELECT files.path, nodes.line FROM nodes
+         JOIN files ON files.id = nodes.file
+         WHERE lower(nodes.name) = lower(?1) OR lower(nodes.label) = lower(?1)
+         ORDER BY lower(nodes.name) = lower(?1) DESC,
+                  nodes.kind IN ('function','method','class','interface') DESC,
+                  nodes.line ASC
+         LIMIT 1",
+    )?;
+    for (kind, key) in refs {
+        let resolved = if kind == "file" {
+            let norm = key.replace('\\', "/");
+            let mut rows = stmt_file.query([&norm])?;
+            rows.next()?.map(|r| (r.get::<_, String>(0).unwrap_or_default(), 1u32))
+        } else {
+            let mut rows = stmt_sym.query([key])?;
+            rows.next()?
+                .map(|r| (r.get::<_, String>(0).unwrap_or_default(), r.get::<_, u32>(1).unwrap_or(1)))
+        };
+        out.push((kind.clone(), key.clone(), resolved));
+    }
+    Ok(Some(out))
+}
+
 fn insert(c: &Connection, p: engine::Parsed, stamp: &str) -> Result<()> {
     c.execute("DELETE FROM files WHERE path=?1", [&p.file])?;
     c.execute(

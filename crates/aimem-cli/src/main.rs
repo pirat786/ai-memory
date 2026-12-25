@@ -912,6 +912,18 @@ fn run(cmd: Commands) -> Result<(), String> {
                 }
                 println!("  Inactive/superseded items: {}", packet.inactive_items.len());
                 println!(
+                    "  Stale code links (deleted/renamed symbols/files): {}",
+                    packet.stale_code_links.len()
+                );
+                for l in &packet.stale_code_links {
+                    println!(
+                        "    [#{}] missing {}:{}",
+                        short_id(&l.memory_id),
+                        l.target_kind,
+                        l.target_key
+                    );
+                }
+                println!(
                     "\nActions: merge duplicates via 'aimem merge <target> <src...>', resolve fixed bugs via 'aimem resolve <id>', replace outdated facts via 'aimem add --supersedes <id>', set summary via 'aimem project-summary --set \"...\"'."
                 );
             }

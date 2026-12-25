@@ -143,9 +143,11 @@ pub struct DuplicateGroup {
 mod config;
 pub use config::*;
 mod analytics;
+mod links;
 mod maintenance;
 mod search;
 mod snapshot;
+pub use links::{LinkSyncReport, MemoryLink};
 pub use maintenance::{ConsolidationPacket, Health};
 pub use search::{SearchOptions, SearchResult};
 
@@ -195,7 +197,7 @@ impl Database {
         let version = |conn: &Connection| {
             conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
         };
-        if version(&self.conn)? >= 2 {
+        if version(&self.conn)? >= 3 {
             return Ok(());
         }
         let tx = self
@@ -208,6 +210,24 @@ impl Database {
         if current < 2 {
             tx.execute_batch("CREATE TABLE IF NOT EXISTS inbox_receipts (id TEXT PRIMARY KEY);")?;
             tx.pragma_update(None, "user_version", 2)?;
+        }
+        if current < 3 {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS memory_links (
+                    memory_id TEXT NOT NULL,
+                    project_id TEXT NOT NULL,
+                    target_kind TEXT NOT NULL,
+                    target_key TEXT NOT NULL,
+                    resolved_file TEXT NOT NULL DEFAULT '',
+                    resolved_line INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'ok',
+                    verified_at TEXT NOT NULL,
+                    PRIMARY KEY (memory_id, target_kind, target_key)
+                );
+                CREATE INDEX IF NOT EXISTS idx_memory_links_project ON memory_links(project_id, status);
+                CREATE INDEX IF NOT EXISTS idx_memory_links_target ON memory_links(project_id, target_key);",
+            )?;
+            tx.pragma_update(None, "user_version", 3)?;
         }
         tx.commit()?;
         Ok(())

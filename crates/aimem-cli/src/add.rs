@@ -165,6 +165,7 @@ pub fn run(args: AddArgs) -> Result<()> {
 
     match save(&entry, &name, remote.as_deref(), &args.supersedes) {
         Ok((db, memory, created, superseded)) => {
+            let _ = db.sync_memory_links(&memory);
             crate::refresh_mirror_if_configured(&db);
             let verb = if created { "Saved" } else { "Already saved" };
             let short = memory.id.get(..8).unwrap_or(&memory.id);

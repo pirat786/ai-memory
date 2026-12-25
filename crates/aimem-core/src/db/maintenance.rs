@@ -11,6 +11,7 @@ pub struct Health {
     pub missing_summary: usize,
     pub duplicate_groups: usize,
     pub stale_bugs: usize,
+    pub stale_code_links: usize,
     pub over_budget_projects: Vec<(String, usize)>,
     pub candidates: Vec<(String, String)>,
     pub links: HashMap<String, String>,
@@ -43,6 +44,7 @@ pub struct ConsolidationPacket {
     pub oversized: Vec<ConsolidationItem>,
     pub stale_bugs: Vec<ConsolidationItem>,
     pub inactive_items: Vec<ConsolidationItem>,
+    pub stale_code_links: Vec<MemoryLink>,
 }
 
 impl Database {
@@ -88,6 +90,7 @@ impl Database {
                 .count(),
             duplicate_groups: self.find_duplicates(None)?.len(),
             stale_bugs,
+            stale_code_links: self.stale_links(None)?.len(),
             over_budget_projects: over_budget,
             links: load_config().context_links,
             ..Default::default()
@@ -212,6 +215,7 @@ impl Database {
             oversized,
             stale_bugs,
             inactive_items,
+            stale_code_links: self.stale_links(Some(project_id))?,
         })
     }
 

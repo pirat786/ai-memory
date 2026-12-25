@@ -60,7 +60,25 @@ pub fn run(action: Action, cwd: Option<&std::path::Path>) -> aimem_core::db::Res
     let project = detect_project(cwd);
     let id = &project.id;
     match &action {
-        Action::Index { rebuild } => print_json(&graph::index(&project.root_path, id, *rebuild)?),
+        Action::Index { rebuild } => {
+            let report = graph::index(&project.root_path, id, *rebuild)?;
+            let mut val = serde_json::to_value(&report).unwrap();
+            if let Ok(db) = aimem_core::db::Database::open_default() {
+                if let Ok(link_rep) = db.verify_project_links(id) {
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("links_ok".into(), serde_json::json!(link_rep.links_ok));
+                        obj.insert("links_stale".into(), serde_json::json!(link_rep.links_stale));
+                    }
+                    if link_rep.links_stale > 0 {
+                        eprintln!(
+                            "Warning: {} linked memories reference deleted/renamed symbols or files (run `aimem consolidate`).",
+                            link_rep.links_stale
+                        );
+                    }
+                }
+            }
+            print_json(&val);
+        }
         Action::Show {
             symbol,
             project,
@@ -131,8 +149,36 @@ pub fn run(action: Action, cwd: Option<&std::path::Path>) -> aimem_core::db::Res
                 Action::Callees(_) => (view.callees, view.outgoing, "callees"),
                 _ => (view.definitions.clone(), view.matches, "definitions"),
             };
+            let linked = if let Ok(db) = aimem_core::db::Database::open_read_only_default() {
+                let mut files: Vec<String> = rows.iter().map(|r| r.file.clone()).collect();
+                for d in &view.definitions {
+                    if !files.contains(&d.file) {
+                        files.push(d.file.clone());
+                    }
+                }
+                db.memories_for_code(id, &view.symbol, &files, 5)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             if q.json {
-                print_json(&serde_json::json!({"symbol":view.symbol,"total":total,"items":rows}));
+                let mem_json: Vec<_> = linked
+                    .iter()
+                    .map(|(m, reason)| {
+                        serde_json::json!({
+                            "id": m.id.get(..8).unwrap_or(&m.id),
+                            "kind": m.kind,
+                            "via": reason,
+                            "content": m.content
+                        })
+                    })
+                    .collect();
+                let mut payload =
+                    serde_json::json!({"symbol":view.symbol,"total":total,"items":rows});
+                if !mem_json.is_empty() {
+                    payload["memories"] = serde_json::Value::Array(mem_json);
+                }
+                print_json(&payload);
             } else if rows.is_empty() {
                 println!("0 {label} for '{}'.", q.symbol);
                 if !matches!(action, Action::Find(_)) && !view.definitions.is_empty() {
@@ -148,6 +194,17 @@ pub fn run(action: Action, cwd: Option<&std::path::Path>) -> aimem_core::db::Res
                 let next = rows.len() + q.offset;
                 if next < total {
                     println!("{total} matches. Next: --offset {next}");
+                }
+                if !linked.is_empty() {
+                    println!("\nLinked memories ({}):", linked.len());
+                    for (m, reason) in &linked {
+                        let sid = m.id.get(..8).unwrap_or(&m.id);
+                        let mut snip: String = m.content.chars().take(140).collect();
+                        if snip.chars().count() < m.content.chars().count() {
+                            snip.push('…');
+                        }
+                        println!("  - [{}#{}] ({}) {}", m.kind, sid, reason, snip);
+                    }
                 }
             }
         }
