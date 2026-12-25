@@ -98,6 +98,7 @@ function toast(msg) {
 }
 
 function applyTranslations() {
+  graphLabels();
   document.documentElement.lang = lang;
   document.getElementById('langBtn').textContent = t('langBtn');
   document.getElementById('agentsReadyText').textContent = t('agentsReady');
@@ -142,6 +143,8 @@ function applyTranslations() {
   document.getElementById('optAccentLabel').textContent = t('accentColorLabel');
   document.getElementById('modalSyncNowBtn').textContent = t('syncNowBtn');
   document.getElementById('modalSyncLastLabel').textContent = t('syncLastLabel') + ':';
+  document.getElementById('healthBtn').textContent = t('health');
+  document.getElementById('newTags').title = t('policyHelp');
   document.getElementById('previewContextBtn').textContent = t('previewContextBtn');
   document.getElementById('findDuplicatesBtn').textContent = t('findDuplicatesBtn');
   document.getElementById('optRenderMarkdownLabel').textContent = t('renderMarkdownLabel');
@@ -267,6 +270,7 @@ async function handleGoogleAction() {
 
 async function loadProjects() {
   const projects = await invoke('list_projects');
+  graphProjectChanged(projects);
   const list = document.getElementById('projectList');
   list.innerHTML = '';
 
@@ -310,8 +314,8 @@ async function loadProjects() {
 }
 
 function formatBytes(bytes) {
-  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
   return `${bytes} B`;
 }
 
@@ -343,6 +347,7 @@ function selectAccentPreset(accent) {
 }
 
 function switchSettingsTab(tab) {
+  if (tab === 'storage') loadStorage();
   document.querySelectorAll('.settings-tab').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.tab === tab);
   });
@@ -402,7 +407,7 @@ async function loadAnalytics() {
       warnEl.style.display = 'none';
     } else {
       budgetLabel.textContent = t('contextBudgetLabel');
-      const used = a.global_context_chars + a.project_context_chars;
+      const used = a.used_chars;
       const limit = a.context_limit_chars || 12000;
       const pct = Math.min(100, (used / limit) * 100);
       const gPct = Math.min(100, (a.global_context_chars / limit) * 100);
@@ -412,15 +417,13 @@ async function loadAnalytics() {
         <div class="meter-seg" style="width:${gPct}%;background:var(--green);" title="Global: ${a.global_context_chars} ${t('charsShort')}"></div>
         <div class="meter-seg" style="width:${pPct}%;background:var(--accent);" title="Project: ${a.project_context_chars} ${t('charsShort')}"></div>
       `;
-      if (a.context_omitted > 0 || pct >= uiPrefs.budgetWarnPct) {
-        warnEl.style.display = 'block';
-        warnEl.className = pct >= 95 || a.context_omitted > 0 ? 'analytics-warn danger' : 'analytics-warn';
-        warnEl.textContent = a.context_omitted > 0
-          ? `${t('omittedWarn')}${a.context_omitted}`
-          : `${pct.toFixed(0)}% >= ${uiPrefs.budgetWarnPct}%`;
-      } else {
-        warnEl.style.display = 'none';
-      }
+      warnEl.style.display = 'block';
+      warnEl.className = pct >= uiPrefs.budgetWarnPct ? 'analytics-warn' : 'analytics-note';
+      warnEl.textContent = [
+        a.saved_chars ? t('savedChars') + a.saved_chars.toLocaleString() : '',
+        a.context_omitted ? t('omittedWarn') + a.context_omitted : '',
+      ].filter(Boolean).join(' · ');
+      if (!warnEl.textContent) warnEl.style.display = 'none';
     }
 
     const totalChars = Math.max(1, a.total_chars);
@@ -643,36 +646,6 @@ async function copyToolModalText() {
   }
 }
 
-async function openContextPreview() {
-  try {
-    const res = await invoke('preview_context', {
-      projectId: currentProjectId === 'all' ? null : currentProjectId,
-    });
-    toolModalCopyPayload = res.rendered;
-    document.getElementById('toolModalTitle').textContent = t('previewContextBtn');
-    document.getElementById('toolModalCopyBtn').style.display = 'inline-flex';
-    const pct = ((res.used_chars / Math.max(1, res.limit_chars)) * 100).toFixed(1);
-    const itemsHtml = res.entries
-      .filter((e) => e.truncated || e.omitted)
-      .map((e) => `
-        <div class="preview-item-row ${e.omitted ? 'omitted' : 'truncated'}">
-          <strong>[${escapeHtml(e.kind)}] ${escapeHtml(e.project_id)}</strong> · ${e.omitted ? escapeHtml(t('previewOmitted')) : escapeHtml(t('previewTruncated'))} (${e.chars} ${escapeHtml(t('charsShort'))})
-          <div style="color:var(--muted);margin-top:3px;">${escapeHtml(e.snippet.slice(0, 180))}</div>
-        </div>
-      `).join('');
-    document.getElementById('toolModalBody').innerHTML = `
-      <div class="status-line" style="font-size:12px;">
-        <span>${escapeHtml(t('previewSummary'))}: <strong>${res.used_chars.toLocaleString()} / ${res.limit_chars.toLocaleString()}</strong> ${escapeHtml(t('charsShort'))} (${pct}%) · Global: ${res.global_used_chars} · Project: ${res.project_used_chars} · ${escapeHtml(t('previewTruncated'))}: ${res.truncated_count} · ${escapeHtml(t('previewOmitted'))}: ${res.omitted_count}</span>
-      </div>
-      ${itemsHtml}
-      <pre class="context-pre">${escapeHtml(res.rendered)}</pre>
-    `;
-    document.getElementById('toolModal').classList.add('open');
-  } catch (e) {
-    toast(String(e));
-  }
-}
-
 async function openDuplicatesFinder() {
   try {
     const groups = await invoke('find_duplicates', {
@@ -781,10 +754,11 @@ function openInlineEdit(id) {
     .join('');
   card.innerHTML = `
     <div style="display:flex;flex-direction:column;gap:8px;">
+      ${policyFields(m.tags || '')}
       <textarea class="edit-content" style="min-height:80px;">${escapeHtml(m.content)}</textarea>
       <div class="composer-row">
         <select class="edit-kind">${kindOptions}</select>
-        <input class="edit-tags" value="${escapeHtml(m.tags || '')}" placeholder="${escapeHtml(t('tagsPh'))}" style="flex:1;" />
+        <input class="edit-tags" value="${escapeHtml(regularTags(m.tags || ''))}" placeholder="${escapeHtml(t('tagsPh'))}" style="flex:1;" />
         <button data-cancel-edit="${escapeHtml(m.id)}">${escapeHtml(t('cancel'))}</button>
         <button class="primary" data-save-edit="${escapeHtml(m.id)}">${escapeHtml(t('save'))}</button>
       </div>
@@ -798,12 +772,20 @@ async function saveInlineEdit(id) {
   const content = card.querySelector('.edit-content').value.trim();
   if (!content) return toast(t('enterText'));
   const kind = card.querySelector('.edit-kind').value;
-  const tags = card.querySelector('.edit-tags').value;
+  const status = card.querySelector('.edit-status').value;
+  const priority = card.querySelector('.edit-priority').value;
+  const tags = [
+    card.querySelector('.edit-tags').value.trim(),
+    card.querySelector('.edit-pin').checked ? 'pinned' : '',
+    status === 'active' ? '' : 'status:' + status,
+    priority === '3' ? '' : 'importance:' + priority,
+  ].filter(Boolean).join(', ');
   try {
     const updated = await invoke('update_memory', { id, kind, content, tags });
     if (updated) {
       loadedMemoriesMap.set(id, updated);
       card.replaceWith(renderMemoryCard(updated));
+      await loadAnalytics();
     } else {
       await resetAndLoadMemories();
     }
@@ -928,6 +910,7 @@ async function openSettings() {
     document.getElementById('doctorResults').style.display = 'none';
     applyUiPrefs();
     document.getElementById('settingsModal').classList.add('open');
+    if (document.getElementById('tabNavStorage').classList.contains('active')) loadStorage();
   } catch (err) {
     toast(String(err));
   }
@@ -1078,8 +1061,9 @@ function escapeHtml(str) {
   document.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'k' || e.key.toLowerCase() === 'f')) {
       e.preventDefault();
-      document.getElementById('searchInput').focus();
-      document.getElementById('searchInput').select();
+      const search = document.getElementById('graphQuery') || document.getElementById('searchInput');
+      search.focus();
+      search.select();
     } else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
       const active = document.activeElement;
       if (active && active.id === 'newContent') {

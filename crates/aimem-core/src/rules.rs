@@ -2,13 +2,15 @@ use std::path::{Path, PathBuf};
 
 const START_MARKER: &str = "<!-- AI-MEMORY-START -->";
 const END_MARKER: &str = "<!-- AI-MEMORY-END -->";
-const CURSOR_FRONTMATTER: &str = "---\ndescription: Unified cross-agent AI memory (aimem)\nalwaysApply: true\n---";
+const CURSOR_FRONTMATTER: &str =
+    "---\ndescription: Unified cross-agent AI memory (aimem)\nalwaysApply: true\n---";
 
 const RULE_BLOCK: &str = r#"<!-- AI-MEMORY-START -->
 ## Unified AI Memory (`aimem`)
 
 You have access to a shared cross-agent memory CLI (`aimem`) synced across the user's machines.
 - **At the start of a task** in any project, run `aimem context` to load global user preferences and project-specific memory.
+- After loading context, use `aimem code find <symbol>`, `aimem code callers <symbol>` or `aimem code callees <symbol>` for compact local results. Run `aimem code index` after edits to refresh a project index. Without an index use `aimem context --query <symbol> --code --limit 0`. Calls are inferred by name. Do not load full project documents again unless needed for the task or required by project rules.
 - **When searching past decisions or bugs**, run `aimem search "<query>"`.
 - **Before your final reply**, check whether the conversation produced a durable fact worth reusing in a future session: an agreed project decision, a confirmed architectural constraint, a verified bug cause or fix, or an explicitly stated lasting preference. Save new facts with `aimem add` without waiting for the user to ask, including when you only discussed the work and made no file changes.
   - Project fact: `aimem add "<fact>" --kind <decision|arch|bug|note> --agent <your-agent-name>`
@@ -63,9 +65,12 @@ pub fn upsert_claude_settings(path: &Path) -> std::io::Result<()> {
         _ => serde_json::json!({}),
     };
 
-    let obj = root
-        .as_object_mut()
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "settings.json root must be an object"))?;
+    let obj = root.as_object_mut().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "settings.json root must be an object",
+        )
+    })?;
 
     // 1. permissions.allow += "Bash(aimem:*)"
     let perms = obj
@@ -84,9 +89,7 @@ pub fn upsert_claude_settings(path: &Path) -> std::io::Result<()> {
     }
 
     // 2. hooks.SessionStart += { hooks: [{ type: "command", command: "aimem context" }] }
-    let hooks = obj
-        .entry("hooks")
-        .or_insert_with(|| serde_json::json!({}));
+    let hooks = obj.entry("hooks").or_insert_with(|| serde_json::json!({}));
     if let Some(hooks_obj) = hooks.as_object_mut() {
         let session_start = hooks_obj
             .entry("SessionStart")
@@ -204,7 +207,10 @@ pub fn ensure_aimem_in_path() -> bool {
                 let text = String::from_utf8_lossy(&o.stdout);
                 text.lines()
                     .find(|l| l.contains("REG_"))
-                    .and_then(|l| l.split_once("REG_EXPAND_SZ").or_else(|| l.split_once("REG_SZ")))
+                    .and_then(|l| {
+                        l.split_once("REG_EXPAND_SZ")
+                            .or_else(|| l.split_once("REG_SZ"))
+                    })
                     .map(|(_, val)| val.trim().to_string())
             })
             .unwrap_or_default();
@@ -234,7 +240,7 @@ pub fn ensure_aimem_in_path() -> bool {
                 "/f",
             ])
             .status();
-        return status.map(|s| s.success()).unwrap_or(false);
+        status.map(|s| s.success()).unwrap_or(false)
     }
     #[cfg(not(target_os = "windows"))]
     {

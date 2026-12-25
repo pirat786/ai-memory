@@ -36,15 +36,23 @@ pub fn run(args: AddArgs) -> Result<()> {
     };
     let entry = InboxEntry::new(id, args.kind, args.content, args.tags, args.agent);
     if args.queue {
-        return enqueue(entry, inbox_directory(args.inbox)?.ok_or_else(|| {
-            DbError::InvalidInput("No inbox is configured. Set it in AI Memory or pass --inbox.".into())
-        })?);
+        return enqueue(
+            entry,
+            inbox_directory(args.inbox)?.ok_or_else(|| {
+                DbError::InvalidInput(
+                    "No inbox is configured. Set it in AI Memory or pass --inbox.".into(),
+                )
+            })?,
+        );
     }
 
     match save(&entry, &name, remote.as_deref()) {
         Ok((memory, created)) => {
             let verb = if created { "Saved" } else { "Already saved" };
-            println!("{verb} [{}] {} -> {} ({})", memory.kind, memory.id, memory.project_id, memory.content);
+            println!(
+                "{verb} [{}] {} -> {} ({})",
+                memory.kind, memory.id, memory.project_id, memory.content
+            );
             Ok(())
         }
         Err(err) if err.is_access_failure() && entry.project_id != "global" => {
@@ -70,7 +78,9 @@ fn save(entry: &InboxEntry, name: &str, remote: Option<&str>) -> Result<(Memory,
 
 fn inbox_directory(explicit: Option<PathBuf>) -> Result<Option<PathBuf>> {
     let override_dir = explicit.or_else(|| {
-        std::env::var_os("AIMEM_INBOX_DIR").filter(|value| !value.is_empty()).map(PathBuf::from)
+        std::env::var_os("AIMEM_INBOX_DIR")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
     });
     match override_dir {
         Some(path) => Ok(Some(path)),
@@ -84,6 +94,9 @@ fn inbox_directory(explicit: Option<PathBuf>) -> Result<Option<PathBuf>> {
 
 fn enqueue(entry: InboxEntry, directory: PathBuf) -> Result<()> {
     entry.enqueue(&directory)?;
-    println!("Queued [{}] {} -> {}", entry.kind, entry.id, entry.project_id);
+    println!(
+        "Queued [{}] {} -> {}",
+        entry.kind, entry.id, entry.project_id
+    );
     Ok(())
 }

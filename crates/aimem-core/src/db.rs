@@ -1,6 +1,8 @@
-use chrono::{Duration as ChronoDuration, Utc};
 use crate::inbox::InboxEntry;
-use rusqlite::{params, Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
+use chrono::{Duration as ChronoDuration, Utc};
+use rusqlite::{
+    params, Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -95,6 +97,8 @@ pub struct MemoryAnalytics {
     pub total_chars: usize,
     pub db_size_bytes: u64,
     pub context_limit_chars: usize,
+    pub used_chars: usize,
+    pub saved_chars: usize,
     pub global_context_chars: usize,
     pub project_context_chars: usize,
     pub context_omitted: usize,
@@ -112,12 +116,14 @@ pub struct ContextPreviewEntry {
     pub truncated: bool,
     pub omitted: bool,
     pub snippet: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ContextPreview {
     pub rendered: String,
     pub used_chars: usize,
+    pub saved_chars: usize,
     pub limit_chars: usize,
     pub global_used_chars: usize,
     pub project_used_chars: usize,
@@ -132,119 +138,13 @@ pub struct DuplicateGroup {
     pub memories: Vec<Memory>,
 }
 
-fn default_true() -> bool {
-    true
-}
-
-fn default_context_max_chars() -> usize {
-    12_000
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct AppConfig {
-    pub google_client_id: Option<String>,
-    pub google_client_secret: Option<String>,
-    pub google_refresh_token: Option<String>,
-    pub google_access_token: Option<String>,
-    pub google_token_expires_at: Option<String>,
-    pub drive_file_id: Option<String>,
-    pub last_sync_at: Option<String>,
-    pub last_remote_md5: Option<String>,
-    pub last_synced_local_ts: Option<String>,
-    pub last_compact_at: Option<String>,
-    pub device_name: Option<String>,
-    #[serde(default = "default_true")]
-    pub auto_sync: bool,
-    pub auto_import_done: bool,
-    pub autostart_configured: bool,
-    pub scan_dirs: Vec<String>,
-    #[serde(default = "default_context_max_chars")]
-    pub context_max_chars: usize,
-}
-
-impl Default for AppConfig {
-    fn default() -> Self {
-        Self {
-            google_client_id: None,
-            google_client_secret: None,
-            google_refresh_token: None,
-            google_access_token: None,
-            google_token_expires_at: None,
-            drive_file_id: None,
-            last_sync_at: None,
-            last_remote_md5: None,
-            last_synced_local_ts: None,
-            last_compact_at: None,
-            device_name: None,
-            auto_sync: true,
-            auto_import_done: false,
-            autostart_configured: false,
-            scan_dirs: Vec::new(),
-            context_max_chars: default_context_max_chars(),
-        }
-    }
-}
-
-pub fn should_auto_compact(cfg: &AppConfig) -> bool {
-    let Some(ref ts) = cfg.last_compact_at else {
-        return true;
-    };
-    let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(ts) else {
-        return true;
-    };
-    Utc::now() - parsed.with_timezone(&Utc) >= ChronoDuration::hours(24)
-}
-
-pub fn mark_compacted(cfg: &mut AppConfig) {
-    cfg.last_compact_at = Some(Utc::now().to_rfc3339());
-}
-
-pub fn data_dir() -> PathBuf {
-    if let Ok(custom) = std::env::var("AIMEM_DATA_DIR") {
-        if !custom.trim().is_empty() {
-            return PathBuf::from(custom);
-        }
-    }
-    #[cfg(target_os = "windows")]
-    {
-        if let Ok(appdata) = std::env::var("APPDATA") {
-            return PathBuf::from(appdata).join("ai-memory");
-        }
-    }
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        return PathBuf::from(xdg).join("ai-memory");
-    }
-    let home = std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
-        .unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".ai-memory")
-}
-
-pub fn config_path() -> PathBuf {
-    data_dir().join("config.json")
-}
-
-pub fn load_config() -> AppConfig {
-    let path = config_path();
-    if let Ok(bytes) = std::fs::read(&path) {
-        if let Ok(cfg) = serde_json::from_slice::<AppConfig>(&bytes) {
-            return cfg;
-        }
-    }
-    AppConfig::default()
-}
-
-pub fn save_config(cfg: &AppConfig) -> Result<()> {
-    let dir = data_dir();
-    std::fs::create_dir_all(&dir)?;
-    let json = serde_json::to_string_pretty(cfg)?;
-    let target = config_path();
-    let tmp = dir.join(format!("config.json.tmp.{}", std::process::id()));
-    std::fs::write(&tmp, json)?;
-    std::fs::rename(&tmp, &target)?;
-    Ok(())
-}
+mod config;
+pub use config::*;
+mod analytics;
+mod maintenance;
+mod search;
+mod snapshot;
+pub use maintenance::Health;
 
 pub struct Database {
     conn: Connection,
@@ -277,6 +177,13 @@ impl Database {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         let mut db = Self { conn };
+        if db
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))?
+            == 1
+        {
+            db.backup("migration")?;
+        }
         db.migrate()?;
         Ok(db)
     }
@@ -288,15 +195,15 @@ impl Database {
         if version(&self.conn)? >= 2 {
             return Ok(());
         }
-        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = version(&tx)?;
         if current < 1 {
             Self::create_initial_schema(&tx)?;
         }
         if current < 2 {
-            tx.execute_batch(
-                "CREATE TABLE IF NOT EXISTS inbox_receipts (id TEXT PRIMARY KEY);",
-            )?;
+            tx.execute_batch("CREATE TABLE IF NOT EXISTS inbox_receipts (id TEXT PRIMARY KEY);")?;
             tx.pragma_update(None, "user_version", 2)?;
         }
         tx.commit()?;
@@ -367,10 +274,17 @@ impl Database {
         Ok(())
     }
 
-    pub fn ensure_project(&self, id: &str, name: &str, git_remote: Option<&str>) -> Result<Project> {
+    pub fn ensure_project(
+        &self,
+        id: &str,
+        name: &str,
+        git_remote: Option<&str>,
+    ) -> Result<Project> {
         let now = Utc::now().to_rfc3339();
         if let Some(existing) = self.get_project(id)? {
-            if existing.name != name || (git_remote.is_some() && existing.git_remote.as_deref() != git_remote) {
+            if existing.name != name
+                || (git_remote.is_some() && existing.git_remote.as_deref() != git_remote)
+            {
                 self.conn.execute(
                     "UPDATE projects SET name = ?1, git_remote = COALESCE(?2, git_remote), updated_at = ?3 WHERE id = ?4",
                     params![name, git_remote, now, id],
@@ -423,7 +337,8 @@ impl Database {
                 updated_at: row.get(5)?,
             })
         })?;
-        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(DbError::from)
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(DbError::from)
     }
 
     pub fn list_projects_with_counts(&self) -> Result<Vec<(Project, usize)>> {
@@ -449,7 +364,8 @@ impl Database {
                 count.max(0) as usize,
             ))
         })?;
-        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(DbError::from)
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(DbError::from)
     }
 
     pub fn count_memories(&self) -> Result<usize> {
@@ -462,12 +378,12 @@ impl Database {
     }
 
     pub fn max_updated_at(&self) -> Result<Option<String>> {
-        let mem_max: Option<String> = self
-            .conn
-            .query_row("SELECT MAX(updated_at) FROM memories", [], |row| row.get(0))?;
-        let proj_max: Option<String> = self
-            .conn
-            .query_row("SELECT MAX(updated_at) FROM projects", [], |row| row.get(0))?;
+        let mem_max: Option<String> =
+            self.conn
+                .query_row("SELECT MAX(updated_at) FROM memories", [], |row| row.get(0))?;
+        let proj_max: Option<String> =
+            self.conn
+                .query_row("SELECT MAX(updated_at) FROM projects", [], |row| row.get(0))?;
         Ok(match (mem_max, proj_max) {
             (Some(a), Some(b)) => Some(if a >= b { a } else { b }),
             (Some(a), None) => Some(a),
@@ -514,7 +430,8 @@ impl Database {
 
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(owned_params), row_to_memory)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(DbError::from)
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(DbError::from)
     }
 
     pub fn update_project_summary(&self, id: &str, summary: &str) -> Result<bool> {
@@ -535,7 +452,10 @@ impl Database {
         source_agent: &str,
     ) -> Result<Memory> {
         self.add_entry(&InboxEntry::new(
-            project_id.to_owned(), kind.to_owned(), content.to_owned(), tags.to_owned(),
+            project_id.to_owned(),
+            kind.to_owned(),
+            content.to_owned(),
+            tags.to_owned(),
             source_agent.to_owned(),
         ))
     }
@@ -555,11 +475,11 @@ impl Database {
     }
 
     pub fn add_entry_dedup(&self, entry: &InboxEntry) -> Result<(Memory, bool)> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         if let Some(existing) = self.find_active_duplicate(&entry.project_id, &entry.content)? {
             return Ok((existing, false));
         }
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        Self::insert_entry(&tx, entry)?;
+        let inserted = Self::insert_entry(&tx, entry)?;
         let memory = tx.query_row(
             "SELECT id, project_id, kind, content, tags, source_agent, created_at, updated_at, deleted_at
              FROM memories WHERE id = ?1",
@@ -567,7 +487,7 @@ impl Database {
             row_to_memory,
         )?;
         tx.commit()?;
-        Ok((memory, true))
+        Ok((memory, inserted))
     }
 
     pub fn add_entry(&self, entry: &InboxEntry) -> Result<Memory> {
@@ -576,7 +496,9 @@ impl Database {
     }
 
     pub(crate) fn import_inbox_entry(&mut self, entry: &InboxEntry) -> Result<bool> {
-        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let accepted = tx.execute(
             "INSERT INTO inbox_receipts (id) VALUES (?1) ON CONFLICT(id) DO NOTHING",
             [&entry.id],
@@ -585,7 +507,11 @@ impl Database {
             return Ok(false);
         }
 
-        let name = entry.project_id.rsplit('/').next().unwrap_or(&entry.project_id);
+        let name = entry
+            .project_id
+            .rsplit('/')
+            .next()
+            .unwrap_or(&entry.project_id);
         let now = Utc::now().to_rfc3339();
         tx.execute(
             "INSERT INTO projects (id, name, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)
@@ -635,17 +561,21 @@ impl Database {
         content: Option<&str>,
         tags: Option<&str>,
     ) -> Result<Option<Memory>> {
-        let Some(existing) = self.get_memory(id)? else {
-            return Ok(None);
-        };
-        let now = Utc::now().to_rfc3339();
-        let new_kind = kind.map(normalize_kind).unwrap_or(existing.kind);
-        let new_content = content.map(|s| s.trim().to_string()).unwrap_or(existing.content);
-        let new_tags = tags.map(|s| s.trim().to_string()).unwrap_or(existing.tags);
-        self.conn.execute(
-            "UPDATE memories SET kind = ?1, content = ?2, tags = ?3, updated_at = ?4 WHERE id = ?5",
-            params![new_kind, new_content, new_tags, now, id],
+        let normalized = kind.map(normalize_kind);
+        let affected = self.conn.execute(
+            "UPDATE memories SET kind=coalesce(?1,kind), content=coalesce(?2,content),
+             tags=coalesce(?3,tags), updated_at=?4 WHERE id=?5 AND deleted_at IS NULL",
+            params![
+                normalized,
+                content.map(str::trim),
+                tags.map(str::trim),
+                Utc::now().to_rfc3339(),
+                id
+            ],
         )?;
+        if affected == 0 {
+            return Ok(None);
+        }
         self.get_memory(id)
     }
 
@@ -720,27 +650,31 @@ impl Database {
     }
 
     pub fn gc_deleted(&self, older_than_days: i64) -> Result<usize> {
-        let cutoff = (Utc::now() - ChronoDuration::days(older_than_days.max(0))).to_rfc3339();
-        let removed = self.conn.execute(
-            "DELETE FROM memories WHERE deleted_at IS NOT NULL AND deleted_at < ?1",
-            params![cutoff],
-        )?;
-        Ok(removed)
+        let cutoff = Utc::now()
+            .checked_sub_signed(
+                ChronoDuration::try_days(older_than_days.max(0))
+                    .ok_or_else(|| DbError::InvalidInput("Invalid retention period".into()))?,
+            )
+            .ok_or_else(|| DbError::InvalidInput("Invalid retention period".into()))?;
+        // Offline replicas may still carry live records indefinitely.
+        Ok(self.conn.execute(
+            "UPDATE memories SET content='',tags='',updated_at=?2
+             WHERE deleted_at <= ?1 AND (content!='' OR tags!='')",
+            params![cutoff.to_rfc3339(), Utc::now().to_rfc3339()],
+        )?)
     }
 
     /// Scrubs payload from soft-deleted tombstones (preserving sync IDs/timestamps),
     /// rebuilds/optimizes FTS5, checkpoints WAL, and runs VACUUM.
-    pub fn compact(&mut self, db_path: &Path, purge_deleted_days: Option<i64>) -> Result<CompactReport> {
+    pub fn compact(
+        &mut self,
+        db_path: &Path,
+        purge_deleted_days: Option<i64>,
+    ) -> Result<CompactReport> {
+        self.backup("daily")?;
         let size_before = std::fs::metadata(db_path).map(|m| m.len()).unwrap_or(0);
-        let tombstones_purged = match purge_deleted_days {
-            Some(days) => self.gc_deleted(days)?,
-            None => 0,
-        };
-        let tombstones_scrubbed = self.conn.execute(
-            "UPDATE memories SET content = '', tags = ''
-             WHERE deleted_at IS NOT NULL AND (content != '' OR tags != '')",
-            [],
-        )?;
+        let tombstones_purged = 0;
+        let tombstones_scrubbed = self.gc_deleted(purge_deleted_days.unwrap_or(0))?;
         self.conn.execute_batch(
             "INSERT INTO memories_fts(memories_fts) VALUES('rebuild');
              INSERT INTO memories_fts(memories_fts) VALUES('optimize');
@@ -795,239 +729,12 @@ impl Database {
              ORDER BY updated_at DESC",
         )?;
         let rows = stmt.query_map([], row_to_memory)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(DbError::from)
-    }
-
-    pub fn get_analytics(
-        &self,
-        project_id: Option<&str>,
-        db_path: &Path,
-        context_limit_chars: usize,
-    ) -> Result<MemoryAnalytics> {
-        use std::collections::HashMap;
-        const CONTEXT_ENTRY_CAP: usize = 700;
-        const CONTEXT_SECTION_LIMIT: usize = 30;
-        let limit_chars = if context_limit_chars == 0 { 12_000 } else { context_limit_chars };
-
-        let pid = project_id.filter(|s| !s.is_empty() && *s != "all");
-        let deleted_count: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM memories WHERE deleted_at IS NOT NULL",
-            [],
-            |r| r.get(0),
-        )?;
-        let db_size_bytes = std::fs::metadata(db_path).map(|m| m.len()).unwrap_or(0);
-
-        let all = self.list_all_active_memories()?;
-        let mut active_count = 0usize;
-        let mut total_chars = 0usize;
-        let mut kind_map: HashMap<String, (usize, usize)> = HashMap::new();
-        let mut agent_map: HashMap<String, (usize, usize)> = HashMap::new();
-        let mut project_map: HashMap<String, (usize, usize)> = HashMap::new();
-
-        for m in &all {
-            let chars = m.content.chars().count();
-            let pe = project_map.entry(m.project_id.clone()).or_insert((0, 0));
-            pe.0 += 1;
-            pe.1 += chars;
-
-            if let Some(target) = pid {
-                if m.project_id != target {
-                    continue;
-                }
-            }
-            active_count += 1;
-            total_chars += chars;
-            let ke = kind_map.entry(m.kind.clone()).or_insert((0, 0));
-            ke.0 += 1;
-            ke.1 += chars;
-            let ae = agent_map.entry(m.source_agent.clone()).or_insert((0, 0));
-            ae.0 += 1;
-            ae.1 += chars;
-        }
-
-        let to_sorted = |map: HashMap<String, (usize, usize)>| -> Vec<CategoryStat> {
-            let mut v: Vec<CategoryStat> = map
-                .into_iter()
-                .map(|(key, (count, chars))| CategoryStat { key, count, chars })
-                .collect();
-            v.sort_by(|a, b| b.chars.cmp(&a.chars).then_with(|| b.count.cmp(&a.count)));
-            v
-        };
-
-        // Estimate `aimem context` budget usage for selected project (or global)
-        let global_budget = (limit_chars * 35) / 100;
-        let mut used_chars = 120usize; // header overhead
-        let mut global_context_chars = 0usize;
-        let mut project_context_chars = 0usize;
-        let mut context_omitted = 0usize;
-
-        for m in all.iter().filter(|m| m.project_id == "global").take(CONTEXT_SECTION_LIMIT) {
-            let entry_len = m.content.chars().count().min(CONTEXT_ENTRY_CAP) + 42;
-            if used_chars + entry_len > limit_chars || global_context_chars + entry_len > global_budget {
-                context_omitted += 1;
-                continue;
-            }
-            used_chars += entry_len;
-            global_context_chars += entry_len;
-        }
-
-        if let Some(target) = pid.filter(|p| *p != "global") {
-            for m in all.iter().filter(|m| m.project_id == target).take(CONTEXT_SECTION_LIMIT) {
-                let tags_len = if m.tags.is_empty() { 0 } else { m.tags.chars().count() + 9 };
-                let entry_len = m.content.chars().count().min(CONTEXT_ENTRY_CAP) + tags_len + 42;
-                if used_chars + entry_len > limit_chars {
-                    context_omitted += 1;
-                    continue;
-                }
-                used_chars += entry_len;
-                project_context_chars += entry_len;
-            }
-        }
-
-        let mut top_projects = to_sorted(project_map);
-        top_projects.truncate(6);
-
-        Ok(MemoryAnalytics {
-            active_count,
-            deleted_count: deleted_count as usize,
-            total_chars,
-            db_size_bytes,
-            context_limit_chars: limit_chars,
-            global_context_chars,
-            project_context_chars,
-            context_omitted,
-            by_kind: to_sorted(kind_map),
-            by_agent: to_sorted(agent_map),
-            top_projects,
-        })
-    }
-
-    pub fn build_context_preview(&self, project_id: &str, max_chars: usize) -> Result<ContextPreview> {
-        const CONTEXT_ENTRY_CAP: usize = 700;
-        const SECTION_LIMIT: usize = 30;
-        let limit_chars = if max_chars == 0 { 12_000 } else { max_chars };
-        let proj = self.get_project(project_id)?.unwrap_or(Project {
-            id: project_id.to_string(),
-            name: project_id.to_string(),
-            git_remote: None,
-            summary: String::new(),
-            created_at: String::new(),
-            updated_at: String::new(),
-        });
-
-        let global_items = self.list_memories(Some("global"), SECTION_LIMIT)?;
-        let project_items = if project_id == "global" || project_id == "all" {
-            Vec::new()
-        } else {
-            self.list_memories(Some(project_id), SECTION_LIMIT)?
-        };
-
-        let mut buf = String::new();
-        buf.push_str("# AI Memory Context\n");
-        buf.push_str(&format!("Project: **{}** (`{}`)\n", proj.name, proj.id));
-        if !proj.summary.is_empty() {
-            buf.push_str(&format!("Summary: {}\n", proj.summary));
-        }
-        buf.push('\n');
-
-        let mut used_chars = buf.chars().count();
-        let global_budget = (limit_chars * 35) / 100;
-        let mut global_used = 0usize;
-        let mut project_used = 0usize;
-        let mut omitted_count = 0usize;
-        let mut truncated_count = 0usize;
-        let mut entries = Vec::new();
-
-        if !global_items.is_empty() {
-            let header = "## Global Preferences & Rules\n";
-            buf.push_str(header);
-            used_chars += header.chars().count();
-            for m in &global_items {
-                let (snippet, truncated) = truncate_preview_chars(&m.content, CONTEXT_ENTRY_CAP);
-                let short_id: String = m.id.chars().take(8).collect();
-                let line = format!("- [{}] {} _(id: {}, by {})_\n", m.kind, snippet, short_id, m.source_agent);
-                let line_chars = line.chars().count();
-                let omitted = used_chars + line_chars > limit_chars || global_used + line_chars > global_budget;
-                if omitted {
-                    omitted_count += 1;
-                } else {
-                    if truncated {
-                        truncated_count += 1;
-                    }
-                    used_chars += line_chars;
-                    global_used += line_chars;
-                    buf.push_str(&line);
-                }
-                entries.push(ContextPreviewEntry {
-                    id: m.id.clone(),
-                    project_id: m.project_id.clone(),
-                    kind: m.kind.clone(),
-                    chars: line_chars,
-                    truncated,
-                    omitted,
-                    snippet,
-                });
-            }
-            buf.push('\n');
-            used_chars += 1;
-        }
-
-        if project_id != "global" && project_id != "all" {
-            let proj_header = "## Project Memory\n";
-            buf.push_str(proj_header);
-            used_chars += proj_header.chars().count();
-            if project_items.is_empty() {
-                buf.push_str("_(no project memories yet)_\n");
-            } else {
-                for m in &project_items {
-                    let tags = if m.tags.is_empty() { String::new() } else { format!(" [tags: {}]", m.tags) };
-                    let (snippet, truncated) = truncate_preview_chars(&m.content, CONTEXT_ENTRY_CAP);
-                    let short_id: String = m.id.chars().take(8).collect();
-                    let line = format!("- [{}] {}{} _(id: {}, by {})_\n", m.kind, snippet, tags, short_id, m.source_agent);
-                    let line_chars = line.chars().count();
-                    let omitted = used_chars + line_chars > limit_chars;
-                    if omitted {
-                        omitted_count += 1;
-                    } else {
-                        if truncated {
-                            truncated_count += 1;
-                        }
-                        used_chars += line_chars;
-                        project_used += line_chars;
-                        buf.push_str(&line);
-                    }
-                    entries.push(ContextPreviewEntry {
-                        id: m.id.clone(),
-                        project_id: m.project_id.clone(),
-                        kind: m.kind.clone(),
-                        chars: line_chars,
-                        truncated,
-                        omitted,
-                        snippet,
-                    });
-                }
-            }
-        }
-
-        if omitted_count > 0 {
-            buf.push_str(&format!(
-                "\n_({omitted_count} more entries omitted due to --max-chars={limit_chars}; use `aimem search \"<query>\"` for details)_\n"
-            ));
-        }
-
-        Ok(ContextPreview {
-            rendered: buf,
-            used_chars,
-            limit_chars,
-            global_used_chars: global_used,
-            project_used_chars: project_used,
-            omitted_count,
-            truncated_count,
-            entries,
-        })
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(DbError::from)
     }
 
     pub fn bulk_soft_delete(&mut self, ids: &[String]) -> Result<usize> {
+        self.backup("bulk")?;
         let now = Utc::now().to_rfc3339();
         let tx = self.conn.transaction()?;
         let mut count = 0usize;
@@ -1047,6 +754,7 @@ impl Database {
         kind: Option<&str>,
         project_id: Option<&str>,
     ) -> Result<usize> {
+        self.backup("bulk")?;
         let now = Utc::now().to_rfc3339();
         let norm_kind = kind.map(normalize_kind);
         if let Some(pid) = project_id {
@@ -1076,287 +784,17 @@ impl Database {
         tx.commit()?;
         Ok(count)
     }
-
-    pub fn find_duplicates(&self, project_id: Option<&str>) -> Result<Vec<DuplicateGroup>> {
-        use std::collections::{HashMap, HashSet};
-        let pid = project_id.filter(|s| !s.is_empty() && *s != "all");
-        let items: Vec<Memory> = self
-            .list_all_active_memories()?
-            .into_iter()
-            .filter(|m| pid.is_none_or(|p| m.project_id == p))
-            .collect();
-
-        let normalize = |s: &str| -> String {
-            s.split_whitespace()
-                .map(|w| w.to_lowercase())
-                .collect::<Vec<_>>()
-                .join(" ")
-        };
-
-        let mut exact_map: HashMap<(String, String), Vec<Memory>> = HashMap::new();
-        for m in &items {
-            let key = (m.project_id.clone(), normalize(&m.content));
-            exact_map.entry(key).or_default().push(m.clone());
-        }
-
-        let mut groups = Vec::new();
-        let mut grouped_ids: HashSet<String> = HashSet::new();
-
-        for (_, group) in exact_map {
-            if group.len() > 1 {
-                for m in &group {
-                    grouped_ids.insert(m.id.clone());
-                }
-                groups.push(DuplicateGroup {
-                    reason: "exact".to_string(),
-                    memories: group,
-                });
-            }
-        }
-
-        // Prefix / high token-overlap check within same project
-        let mut by_project: HashMap<String, Vec<(&Memory, HashSet<String>)>> = HashMap::new();
-        for m in &items {
-            if grouped_ids.contains(&m.id) {
-                continue;
-            }
-            let tokens: HashSet<String> = m
-                .content
-                .split(|c: char| !c.is_alphanumeric())
-                .map(|w| w.to_lowercase())
-                .filter(|w| w.chars().count() >= 3)
-                .collect();
-            if tokens.len() >= 4 {
-                by_project.entry(m.project_id.clone()).or_default().push((m, tokens));
-            }
-        }
-
-        for (_, list) in by_project {
-            let mut used: HashSet<usize> = HashSet::new();
-            for i in 0..list.len() {
-                if used.contains(&i) {
-                    continue;
-                }
-                let mut cluster = vec![list[i].0.clone()];
-                for j in (i + 1)..list.len() {
-                    if used.contains(&j) {
-                        continue;
-                    }
-                    let inter = list[i].1.intersection(&list[j].1).count();
-                    let union = list[i].1.union(&list[j].1).count();
-                    if union > 0 && (inter as f64 / union as f64) >= 0.72 {
-                        used.insert(j);
-                        cluster.push(list[j].0.clone());
-                    }
-                }
-                if cluster.len() > 1 {
-                    used.insert(i);
-                    groups.push(DuplicateGroup {
-                        reason: "similar".to_string(),
-                        memories: cluster,
-                    });
-                }
-            }
-        }
-
-        Ok(groups)
-    }
-
-    pub fn search_memories(&self, query: &str, project_id: Option<&str>, limit: usize) -> Result<Vec<Memory>> {
-        let trimmed = query.trim();
-        if trimmed.is_empty() {
-            return self.list_memories(project_id, limit);
-        }
-        let fts_query = build_fts_query(trimmed);
-        let limit_i = limit as i64;
-        let mut results = Vec::new();
-
-        if !fts_query.is_empty() {
-            if let Some(pid) = project_id {
-                let mut stmt = self.conn.prepare(
-                    "SELECT m.id, m.project_id, m.kind, m.content, m.tags, m.source_agent, m.created_at, m.updated_at, m.deleted_at
-                     FROM memories_fts f
-                     JOIN memories m ON m.rowid = f.rowid
-                     WHERE memories_fts MATCH ?1 AND m.deleted_at IS NULL AND (m.project_id = ?2 OR m.project_id = 'global')
-                     ORDER BY bm25(memories_fts), m.updated_at DESC
-                     LIMIT ?3",
-                )?;
-                let rows = stmt.query_map(params![fts_query, pid, limit_i], row_to_memory);
-                if let Ok(mapped) = rows {
-                    for r in mapped {
-                        results.push(r?);
-                    }
-                    return Ok(results);
-                }
-            } else {
-                let mut stmt = self.conn.prepare(
-                    "SELECT m.id, m.project_id, m.kind, m.content, m.tags, m.source_agent, m.created_at, m.updated_at, m.deleted_at
-                     FROM memories_fts f
-                     JOIN memories m ON m.rowid = f.rowid
-                     WHERE memories_fts MATCH ?1 AND m.deleted_at IS NULL
-                     ORDER BY bm25(memories_fts), m.updated_at DESC
-                     LIMIT ?2",
-                )?;
-                let rows = stmt.query_map(params![fts_query, limit_i], row_to_memory);
-                if let Ok(mapped) = rows {
-                    for r in mapped {
-                        results.push(r?);
-                    }
-                    return Ok(results);
-                }
-            }
-        }
-
-        // Fallback LIKE search when query has only special chars or FTS syntax failed
-        let like = format!("%{}%", escape_like(trimmed));
-        if let Some(pid) = project_id {
-            let mut stmt = self.conn.prepare(
-                "SELECT id, project_id, kind, content, tags, source_agent, created_at, updated_at, deleted_at
-                 FROM memories
-                 WHERE deleted_at IS NULL
-                   AND (project_id = ?2 OR project_id = 'global')
-                   AND (content LIKE ?1 ESCAPE '\\' OR tags LIKE ?1 ESCAPE '\\')
-                 ORDER BY updated_at DESC
-                 LIMIT ?3",
-            )?;
-            let rows = stmt.query_map(params![like, pid, limit_i], row_to_memory)?;
-            for r in rows {
-                results.push(r?);
-            }
-        } else {
-            let mut stmt = self.conn.prepare(
-                "SELECT id, project_id, kind, content, tags, source_agent, created_at, updated_at, deleted_at
-                 FROM memories
-                 WHERE deleted_at IS NULL
-                   AND (content LIKE ?1 ESCAPE '\\' OR tags LIKE ?1 ESCAPE '\\')
-                 ORDER BY updated_at DESC
-                 LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![like, limit_i], row_to_memory)?;
-            for r in rows {
-                results.push(r?);
-            }
-        }
-        Ok(results)
-    }
-
-    pub fn export_snapshot(&self, device_name: &str) -> Result<SyncSnapshot> {
-        let projects = self.list_projects()?;
-        let mut stmt = self.conn.prepare(
-            "SELECT id, project_id, kind, content, tags, source_agent, created_at, updated_at, deleted_at
-             FROM memories",
-        )?;
-        let memories = stmt
-            .query_map([], row_to_memory)?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-
-        Ok(SyncSnapshot {
-            version: 1,
-            exported_at: Utc::now().to_rfc3339(),
-            device_name: device_name.to_string(),
-            projects,
-            memories,
-        })
-    }
-
-    pub fn merge_snapshot(&mut self, snap: &SyncSnapshot) -> Result<MergeStats> {
-        let tx = self.conn.transaction()?;
-        let mut stats = MergeStats::default();
-
-        let existing_projects: HashMap<String, String> = {
-            let mut stmt = tx.prepare("SELECT id, updated_at FROM projects")?;
-            let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
-            rows.collect::<std::result::Result<HashMap<_, _>, _>>()?
-        };
-
-        {
-            let mut ins_proj = tx.prepare_cached(
-                "INSERT INTO projects (id, name, git_remote, summary, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            )?;
-            let mut upd_proj = tx.prepare_cached(
-                "UPDATE projects SET name = ?1, git_remote = COALESCE(?2, git_remote), summary = ?3, updated_at = ?4
-                 WHERE id = ?5",
-            )?;
-
-            for p in &snap.projects {
-                match existing_projects.get(&p.id) {
-                    None => {
-                        ins_proj.execute(params![p.id, p.name, p.git_remote, p.summary, p.created_at, p.updated_at])?;
-                        stats.projects_merged += 1;
-                    }
-                    Some(ts) if p.updated_at > *ts => {
-                        upd_proj.execute(params![p.name, p.git_remote, p.summary, p.updated_at, p.id])?;
-                        stats.projects_merged += 1;
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        let existing_memories: HashMap<String, String> = {
-            let mut stmt = tx.prepare("SELECT id, updated_at FROM memories")?;
-            let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
-            rows.collect::<std::result::Result<HashMap<_, _>, _>>()?
-        };
-
-        {
-            let mut ins_mem = tx.prepare_cached(
-                "INSERT INTO memories (id, project_id, kind, content, tags, source_agent, created_at, updated_at, deleted_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            )?;
-            let mut upd_mem = tx.prepare_cached(
-                "UPDATE memories
-                 SET project_id = ?1, kind = ?2, content = ?3, tags = ?4, source_agent = ?5, updated_at = ?6, deleted_at = ?7
-                 WHERE id = ?8",
-            )?;
-
-            for m in &snap.memories {
-                match existing_memories.get(&m.id) {
-                    None => {
-                        ins_mem.execute(params![
-                            m.id,
-                            m.project_id,
-                            m.kind,
-                            m.content,
-                            m.tags,
-                            m.source_agent,
-                            m.created_at,
-                            m.updated_at,
-                            m.deleted_at
-                        ])?;
-                        stats.memories_added += 1;
-                    }
-                    Some(ts) if m.updated_at > *ts => {
-                        upd_mem.execute(params![
-                            m.project_id,
-                            m.kind,
-                            m.content,
-                            m.tags,
-                            m.source_agent,
-                            m.updated_at,
-                            m.deleted_at,
-                            m.id
-                        ])?;
-                        stats.memories_updated += 1;
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        tx.commit()?;
-        Ok(stats)
-    }
 }
 
-fn truncate_preview_chars(s: &str, max_chars: usize) -> (String, bool) {
-    let total = s.chars().count();
-    if total <= max_chars {
-        return (s.to_string(), false);
+fn escape_like(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(c);
     }
-    let truncated: String = s.chars().take(max_chars.saturating_sub(1)).collect();
-    (format!("{truncated}…"), true)
+    out
 }
 
 fn row_to_memory(row: &rusqlite::Row<'_>) -> rusqlite::Result<Memory> {
@@ -1383,192 +821,8 @@ pub fn normalize_kind(kind: &str) -> String {
     }
 }
 
-fn escape_like(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for c in raw.chars() {
-        if matches!(c, '\\' | '%' | '_') {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out
-}
-
-fn build_fts_query(raw: &str) -> String {
-    raw.split_whitespace()
-        .map(|w| {
-            let clean: String = w.chars().filter(|c| c.is_alphanumeric() || *c == '_').collect();
-            if clean.is_empty() {
-                String::new()
-            } else {
-                format!("{clean}*")
-            }
-        })
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" AND ")
-}
+#[cfg(test)]
+mod reliability;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use uuid::Uuid;
-
-    #[test]
-    fn crud_search_and_merge() {
-        let dir = std::env::temp_dir().join(format!("aimem_test_{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let db1 = Database::open(&dir.join("db1.db")).unwrap();
-        let proj = db1
-            .ensure_project("github.com/user/demo", "demo", Some("https://github.com/user/demo.git"))
-            .unwrap();
-        let m1 = db1
-            .add_memory(&proj.id, "decision", "Use SQLite FTS5 for instant search", "sqlite,search", "antigravity")
-            .unwrap();
-        db1.add_memory("global", "pref", "Always write concise Rust tests", "rust", "claude")
-            .unwrap();
-
-        let found = db1.search_memories("FTS5", Some(&proj.id), 10).unwrap();
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].id, m1.id);
-
-        let snap = db1.export_snapshot("pc-1").unwrap();
-
-        let mut db2 = Database::open(&dir.join("db2.db")).unwrap();
-        let stats = db2.merge_snapshot(&snap).unwrap();
-        assert_eq!(stats.memories_added, 2);
-
-        db1.soft_delete_memory(&m1.id).unwrap();
-        let snap2 = db1.export_snapshot("pc-1").unwrap();
-        let stats2 = db2.merge_snapshot(&snap2).unwrap();
-        assert_eq!(stats2.memories_updated, 1);
-        assert_eq!(db2.list_memories(Some(&proj.id), 10).unwrap().len(), 0);
-
-        // Test count_memories, list_projects_with_counts, prefix delete, and LIKE fallback filter
-        let m2 = db1.add_memory(&proj.id, "note", "C++ & Rust % special", "", "user").unwrap();
-        let other = db1.ensure_project("local/other", "other", None).unwrap();
-        db1.add_memory(&other.id, "note", "C++ % other project", "", "user").unwrap();
-
-        assert_eq!(db1.count_memories().unwrap(), 3);
-        let with_counts = db1.list_projects_with_counts().unwrap();
-        assert_eq!(with_counts.iter().find(|(p, _)| p.id == proj.id).unwrap().1, 1);
-
-        let special_hits = db1.search_memories("%", Some(&proj.id), 10).unwrap();
-        assert_eq!(special_hits.len(), 1);
-        assert_eq!(special_hits[0].id, m2.id);
-
-        let prefix = &m2.id[..8];
-        assert_eq!(db1.soft_delete_memory_by_prefix(prefix).unwrap(), Some(m2.id));
-        assert_eq!(db1.count_memories().unwrap(), 2);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn read_only_dedup_and_compact() {
-        let dir = std::env::temp_dir().join(format!("aimem_compact_test_{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("memory.db");
-
-        let mut db = Database::open(&db_path).unwrap();
-        let proj = db.ensure_project("local/demo", "demo", None).unwrap();
-
-        let e1 = InboxEntry::new(
-            proj.id.clone(),
-            "decision".into(),
-            "Use WAL mode".into(),
-            "sqlite".into(),
-            "claude".into(),
-        );
-        let (m1, created1) = db.add_entry_dedup(&e1).unwrap();
-        assert!(created1);
-
-        let e2 = InboxEntry::new(
-            proj.id.clone(),
-            "decision".into(),
-            "  Use WAL mode  ".into(),
-            "sqlite".into(),
-            "codex".into(),
-        );
-        let (m2, created2) = db.add_entry_dedup(&e2).unwrap();
-        assert!(!created2);
-        assert_eq!(m1.id, m2.id);
-
-        let to_del = db
-            .add_memory(&proj.id, "note", "Temporary large payload", "tmp", "user")
-            .unwrap();
-        db.soft_delete_memory(&to_del.id).unwrap();
-
-        let ro = Database::open_read_only(&db_path).unwrap();
-        assert_eq!(ro.count_memories().unwrap(), 1);
-        assert_eq!(ro.search_memories("WAL", Some(&proj.id), 10).unwrap().len(), 1);
-        drop(ro);
-
-        let report = db.compact(&db_path, None).unwrap();
-        assert_eq!(report.tombstones_scrubbed, 1);
-        assert_eq!(report.tombstones_purged, 0);
-        assert!(report.size_after > 0);
-
-        // Tombstone remains with deleted_at preserved and payload scrubbed
-        let tombstone = db.get_memory(&to_del.id).unwrap().unwrap();
-        assert!(tombstone.deleted_at.is_some());
-        assert_eq!(tombstone.content, "");
-        assert_eq!(tombstone.tags, "");
-
-        // Active memory still searchable via FTS5 after rebuild
-        assert_eq!(db.search_memories("WAL", Some(&proj.id), 10).unwrap().len(), 1);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn analytics_computes_counts_and_context_budget() {
-        let dir = std::env::temp_dir().join(format!("aimem_analytics_test_{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("memory.db");
-
-        let mut db = Database::open(&db_path).unwrap();
-        db.ensure_project("global", "global", None).unwrap();
-        db.ensure_project("local/app", "app", None).unwrap();
-        db.add_memory("global", "pref", "Use Russian in chat", "", "user")
-            .unwrap();
-        db.add_memory("local/app", "decision", "Use SQLite WAL", "db", "claude")
-            .unwrap();
-        db.add_memory("local/app", "arch", "Modular crates", "rust", "antigravity")
-            .unwrap();
-
-        let all = db.get_analytics(None, &db_path, 12_000).unwrap();
-        assert_eq!(all.active_count, 3);
-        assert_eq!(all.deleted_count, 0);
-        assert!(all.db_size_bytes > 0);
-        assert_eq!(all.by_kind.len(), 3);
-        assert_eq!(all.top_projects.len(), 2);
-
-        let proj = db.get_analytics(Some("local/app"), &db_path, 12_000).unwrap();
-        assert_eq!(proj.active_count, 2);
-        assert!(proj.global_context_chars > 0);
-        assert!(proj.project_context_chars > 0);
-        assert_eq!(proj.context_omitted, 0);
-
-        let preview = db.build_context_preview("local/app", 12_000).unwrap();
-        assert!(preview.rendered.contains("Use SQLite WAL"));
-        assert_eq!(preview.omitted_count, 0);
-
-        let _ = db
-            .add_memory("local/app", "decision", "Use SQLite WAL mode for fast concurrent reads", "db", "codex")
-            .unwrap();
-        let _ = db
-            .add_memory("local/app", "decision", "Use SQLite WAL mode for fast concurrent writes", "db", "claude")
-            .unwrap();
-        let dups = db.find_duplicates(Some("local/app")).unwrap();
-        assert_eq!(dups.len(), 1);
-        assert_eq!(dups[0].reason, "similar");
-
-        let dup_id = dups[0].memories[1].id.clone();
-        assert_eq!(db.bulk_update(&[dup_id.clone()], Some("note"), None).unwrap(), 1);
-        assert_eq!(db.bulk_soft_delete(&[dup_id]).unwrap(), 1);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+mod tests;

@@ -1,4 +1,6 @@
 mod add;
+mod code;
+use aimem_core::graph;
 
 use aimem_core::db::{data_dir, load_config, save_config, Database, Memory, Project};
 use aimem_core::importer::import_all;
@@ -10,10 +12,12 @@ use aimem_core::rules::{home_dir, install_global_rules, install_local_rules};
 use aimem_core::sync::{authenticate_google, sync_with_drive};
 use clap::{Parser, Subcommand};
 
-const MAX_CONTEXT_ENTRY_CHARS: usize = 700;
-
 #[derive(Parser)]
-#[command(name = "aimem", version, about = "Unified cross-agent AI memory without MCP")]
+#[command(
+    name = "aimem",
+    version,
+    about = "Unified cross-agent AI memory without MCP"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -21,12 +25,30 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Browse local project symbols and call sites (no MCP or Docker)
+    Code {
+        #[command(subcommand)]
+        action: code::Action,
+    },
     /// Print global + current project memory context (for AI agents)
     Context {
+        /// Include per-entry IDs, authors and repeated records in text output
+        #[arg(long, conflicts_with = "json")]
+        full: bool,
+        /// Rank all project memories for this task
+        #[arg(long, default_value = "")]
+        query: String,
+        /// Analyze symbols and calls locally with the SpannerCG parser or Git
+        #[arg(long)]
+        code: bool,
+        /// Local sibling checkout name or owner/name for cross-project queries
+        #[arg(long, requires = "code")]
+        repo: Option<String>,
         #[arg(long)]
         project: Option<String>,
-        #[arg(long, default_value_t = 30)]
-        limit: usize,
+        /// Entries per section (30 normally, 5 with --code, 0 for code alone)
+        #[arg(long)]
+        limit: Option<usize>,
         #[arg(long)]
         max_chars: Option<usize>,
         #[arg(long)]
@@ -84,7 +106,7 @@ enum Commands {
         #[arg(long)]
         projects_dir: Option<std::path::PathBuf>,
     },
-    /// Purge soft-deleted memories older than N days
+    /// Scrub deleted payloads, retaining sync markers older than N days
     Gc {
         #[arg(long, default_value_t = 90)]
         days: i64,
@@ -101,6 +123,19 @@ enum Commands {
     },
     /// Check binary path, DB access, inbox, rules, and agent permissions
     Doctor,
+    /// Show memory quality and possible context links
+    Health,
+    /// Create a verified SQLite backup
+    Backup,
+    /// Include a local project's memories in another project's context
+    Link {
+        source: String,
+        target: String,
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Undo a local context link
+    Unlink { source: String },
     /// Show database path and sync status
     Status,
 }
@@ -115,16 +150,6 @@ enum InboxAction {
 
 fn short_id(id: &str) -> &str {
     id.get(..8).unwrap_or(id)
-}
-
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    let mut chars = text.chars();
-    let prefix: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{prefix}… _(truncated; use aimem search)_")
-    } else {
-        prefix
-    }
 }
 
 enum ReadStore {
@@ -163,7 +188,9 @@ impl ReadStore {
 
     fn list_memories(&self, project_id: Option<&str>, limit: usize) -> Result<Vec<Memory>, String> {
         match self {
-            Self::Db(db) => db.list_memories(project_id, limit).map_err(|e| e.to_string()),
+            Self::Db(db) => db
+                .list_memories(project_id, limit)
+                .map_err(|e| e.to_string()),
             Self::Mirror(m, _) => Ok(m.list_memories(project_id, limit)),
         }
     }
@@ -265,125 +292,100 @@ fn main() {
 
 fn run(cmd: Commands) -> Result<(), String> {
     match cmd {
+        Commands::Code { action } => code::run(action).map_err(|e| e.to_string())?,
         Commands::Context {
+            full,
+            query,
+            code,
+            repo,
             project,
             limit,
             max_chars,
             json,
         } => {
+            let limit = limit.unwrap_or(if code { 5 } else { 30 });
             let store = open_read_store()?;
             let detected = detect_project(None);
             let pid = project.unwrap_or_else(|| detected.id.clone());
-            let proj = store
-                .get_project(&pid)?
-                .unwrap_or_else(|| Project {
-                    id: pid.clone(),
-                    name: detected.name.clone(),
-                    git_remote: detected.git_remote.clone(),
-                    summary: String::new(),
-                    created_at: String::new(),
-                    updated_at: String::new(),
-                });
+            let proj = store.get_project(&pid)?.unwrap_or_else(|| Project {
+                id: pid.clone(),
+                name: detected.name.clone(),
+                git_remote: detected.git_remote.clone(),
+                summary: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            });
 
-            let global_items = store.list_memories(Some("global"), limit)?;
-            let project_items = if pid == "global" {
+            let mut global = if limit == 0 {
                 Vec::new()
             } else {
-                store.list_memories(Some(&pid), limit)?
+                store.list_memories(Some("global"), i64::MAX as usize)?
             };
-
+            let mut local = if limit == 0 || pid == "global" {
+                Vec::new()
+            } else {
+                store.list_memories(Some(&pid), i64::MAX as usize)?
+            };
+            let cfg = load_config();
+            for source in cfg.sources_for(&pid).into_iter().filter(|_| limit > 0) {
+                local.extend(store.list_memories(Some(&source), i64::MAX as usize)?);
+            }
+            local.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+            let mut budget = max_chars.unwrap_or(cfg.context_max_chars);
+            if code && max_chars.is_none() {
+                budget = budget.min(3600);
+            }
+            if budget == 0 {
+                budget = usize::MAX;
+            }
+            let mut locations = String::new();
+            if code {
+                if query.trim().is_empty() {
+                    return Err("--code requires a non-empty --query".into());
+                }
+                if pid != detected.id && repo.is_none() {
+                    return Err(
+                        "Specify --repo when using --code outside the selected project".into(),
+                    );
+                }
+                locations =
+                    graph::lookup(&detected.root_path, &detected.id, repo.as_deref(), &query)?;
+                let cap = if limit == 0 {
+                    budget.saturating_sub(128)
+                } else {
+                    budget / 2
+                }
+                .min(2400);
+                if locations.chars().count() > cap {
+                    locations = locations.chars().take(cap).collect();
+                    if let Some(end) = locations.rfind('\n') {
+                        locations.truncate(end + 1);
+                    }
+                }
+            }
             if json {
-                let out = serde_json::json!({
-                    "project": proj,
-                    "global": global_items,
-                    "memories": project_items,
-                });
+                for items in [&mut global, &mut local] {
+                    aimem_core::context::rank(items, &query);
+                    items.retain(|m| !aimem_core::context::inactive(m));
+                    items.truncate(limit);
+                }
+                let mut out = serde_json::json!({"project":proj,"global":global,"memories":local});
+                if code {
+                    out["code"] = locations.into();
+                }
                 println!("{}", serde_json::to_string_pretty(&out).unwrap());
-                return Ok(());
-            }
-
-            let max_chars = max_chars.unwrap_or_else(|| load_config().context_max_chars);
-            let mut buf = String::new();
-            buf.push_str("# AI Memory Context\n");
-            buf.push_str(&format!("Project: **{}** (`{}`)\n", proj.name, proj.id));
-            if !proj.summary.is_empty() {
-                buf.push_str(&format!("Summary: {}\n", proj.summary));
-            }
-            buf.push('\n');
-
-            let mut used_chars = buf.chars().count();
-            let mut omitted = 0usize;
-            let global_budget = if max_chars > 0 {
-                (max_chars * 35) / 100
             } else {
-                usize::MAX
-            };
-            let mut global_used = 0usize;
-
-            if !global_items.is_empty() {
-                let header = "## Global Preferences & Rules\n";
-                buf.push_str(header);
-                used_chars += header.chars().count();
-                for m in &global_items {
-                    let snippet = truncate_chars(&m.content, MAX_CONTEXT_ENTRY_CHARS);
-                    let line = format!(
-                        "- [{}] {} _(id: {}, by {})_\n",
-                        m.kind,
-                        snippet,
-                        short_id(&m.id),
-                        m.source_agent
-                    );
-                    let line_chars = line.chars().count();
-                    if (max_chars > 0 && used_chars + line_chars > max_chars)
-                        || (max_chars > 0 && global_used + line_chars > global_budget)
-                    {
-                        omitted += 1;
-                        continue;
-                    }
-                    used_chars += line_chars;
-                    global_used += line_chars;
-                    buf.push_str(&line);
-                }
-                buf.push('\n');
-                used_chars += 1;
+                let preview = aimem_core::context::render(
+                    &proj,
+                    global,
+                    local,
+                    &query,
+                    limit,
+                    budget - locations.chars().count(),
+                    full,
+                );
+                print!("{}{locations}", preview.rendered);
             }
-
-            let proj_header = "## Project Memory\n";
-            buf.push_str(proj_header);
-            used_chars += proj_header.chars().count();
-            if project_items.is_empty() {
-                buf.push_str("_(no project memories yet)_\n");
-            } else {
-                for m in &project_items {
-                    let tags = if m.tags.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" [tags: {}]", m.tags)
-                    };
-                    let snippet = truncate_chars(&m.content, MAX_CONTEXT_ENTRY_CHARS);
-                    let line = format!(
-                        "- [{}] {}{} _(id: {}, by {})_\n",
-                        m.kind,
-                        snippet,
-                        tags,
-                        short_id(&m.id),
-                        m.source_agent
-                    );
-                    let line_chars = line.chars().count();
-                    if max_chars > 0 && used_chars + line_chars > max_chars {
-                        omitted += 1;
-                        continue;
-                    }
-                    used_chars += line_chars;
-                    buf.push_str(&line);
-                }
-            }
-            if omitted > 0 {
-                buf.push_str(&format!(
-                    "\n_({omitted} more entries omitted due to --max-chars={max_chars}; use `aimem search \"<query>\"` for details)_\n"
-                ));
-            }
-            print!("{buf}");
         }
         Commands::Add(args) => add::run(args).map_err(|err| err.to_string())?,
         Commands::Search {
@@ -408,7 +410,13 @@ fn run(cmd: Commands) -> Result<(), String> {
                 return Ok(());
             }
             for m in items {
-                println!("[{}] ({}) {} — {}", m.kind, m.project_id, short_id(&m.id), m.content);
+                println!(
+                    "[{}] ({}) {} — {}",
+                    m.kind,
+                    m.project_id,
+                    short_id(&m.id),
+                    m.content
+                );
             }
         }
         Commands::List {
@@ -449,7 +457,10 @@ fn run(cmd: Commands) -> Result<(), String> {
         }
         Commands::Rm { id } => {
             let db = Database::open_default().map_err(|e| e.to_string())?;
-            match db.soft_delete_memory_by_prefix(&id).map_err(|e| e.to_string())? {
+            match db
+                .soft_delete_memory_by_prefix(&id)
+                .map_err(|e| e.to_string())?
+            {
                 Some(full_id) => println!("Deleted {full_id}"),
                 None => println!("Not found: {id}"),
             }
@@ -465,7 +476,7 @@ fn run(cmd: Commands) -> Result<(), String> {
             if let Some(sec) = client_secret {
                 cfg.google_client_secret = Some(sec);
             }
-            save_config(&cfg).map_err(|e| e.to_string())?;
+            save_config(&mut cfg).map_err(|e| e.to_string())?;
             authenticate_google(&mut cfg).map_err(|e| e.to_string())?;
             println!("Google Drive authenticated successfully.");
         }
@@ -489,7 +500,8 @@ fn run(cmd: Commands) -> Result<(), String> {
             }
             if local {
                 let detected = detect_project(None);
-                let local_files = install_local_rules(&detected.root_path).map_err(|e| e.to_string())?;
+                let local_files =
+                    install_local_rules(&detected.root_path).map_err(|e| e.to_string())?;
                 println!("Updated local project rules:");
                 for f in local_files {
                     println!("  - {}", f.display());
@@ -510,7 +522,7 @@ fn run(cmd: Commands) -> Result<(), String> {
         Commands::Gc { days } => {
             let db = Database::open_default().map_err(|e| e.to_string())?;
             let removed = db.gc_deleted(days).map_err(|e| e.to_string())?;
-            println!("Purged {removed} deleted memories older than {days} days.");
+            println!("Scrubbed {removed} deleted payloads older than {days} days.");
         }
         Commands::Compact { purge_deleted_days } => {
             let mut db = Database::open_default().map_err(|e| e.to_string())?;
@@ -531,7 +543,9 @@ fn run(cmd: Commands) -> Result<(), String> {
         Commands::Inbox { action } => match action {
             InboxAction::Status => {
                 let settings = InboxSettings::load().unwrap_or_default();
-                let env_dir = std::env::var("AIMEM_INBOX_DIR").ok().filter(|s| !s.trim().is_empty());
+                let env_dir = std::env::var("AIMEM_INBOX_DIR")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty());
                 println!(
                     "Inbox dir (config): {}",
                     settings
@@ -546,9 +560,7 @@ fn run(cmd: Commands) -> Result<(), String> {
                 );
                 println!("Allow all projects: {}", settings.allow_all_projects);
                 println!("Allowed projects:   {}", settings.projects.len());
-                let active_dir = env_dir
-                    .map(std::path::PathBuf::from)
-                    .or(settings.directory);
+                let active_dir = env_dir.map(std::path::PathBuf::from).or(settings.directory);
                 let pending = active_dir
                     .as_deref()
                     .map(count_pending_inbox_files)
@@ -583,6 +595,54 @@ fn run(cmd: Commands) -> Result<(), String> {
         },
         Commands::Doctor => {
             run_doctor();
+        }
+        Commands::Health => {
+            let db = Database::open_read_only_default().map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&db.health().map_err(|e| e.to_string())?).unwrap()
+            );
+        }
+        Commands::Backup => {
+            let db = Database::open_read_only_default().map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                db.backup("manual").map_err(|e| e.to_string())?.display()
+            );
+        }
+        Commands::Link {
+            source,
+            target,
+            apply,
+        } => {
+            let store = open_read_store()?;
+            let mut cfg = load_config();
+            if !source.starts_with("local/")
+                || target.starts_with("local/")
+                || target == "global"
+                || store.get_project(&source)?.is_none()
+                || store.get_project(&target)?.is_none()
+            {
+                return Err("Expected existing local source and Git target".into());
+            }
+            if cfg.context_links.contains_key(&source) {
+                return Err("Unlink the existing source first".into());
+            }
+            let n = store.list_memories(Some(&source), i64::MAX as usize)?.len();
+            println!("{source} -> {target} ({n} additional context candidates, no records moved)");
+            if apply {
+                cfg.context_links.insert(source, target);
+                save_config(&mut cfg).map_err(|e| e.to_string())?;
+            } else {
+                println!("Preview only. Use --apply to link on this device.");
+            }
+        }
+        Commands::Unlink { source } => {
+            let mut cfg = load_config();
+            cfg.context_links
+                .remove(&source)
+                .ok_or("Unknown context link")?;
+            save_config(&mut cfg).map_err(|e| e.to_string())?;
         }
         Commands::Status => {
             let store = open_read_store()?;
@@ -629,15 +689,27 @@ fn run_doctor() {
         let exe_str = exe.display().to_string();
         let in_target = exe_str.contains(r"\target\") || exe_str.contains("/target/");
         let tag = if in_target { "WARN" } else { "OK  " };
-        println!("[{tag}] binary: {exe_str}{}", if in_target { " (in target/; copy to stable bin)" } else { "" });
+        println!(
+            "[{tag}] binary: {exe_str}{}",
+            if in_target {
+                " (in target/; copy to stable bin)"
+            } else {
+                ""
+            }
+        );
     }
 
     let db_path = data_dir().join("memory.db");
     match Database::open_read_only(&db_path) {
         Ok(db) => {
-            let size = std::fs::metadata(&db_path).map(|m| format_bytes(m.len())).unwrap_or_default();
+            let size = std::fs::metadata(&db_path)
+                .map(|m| format_bytes(m.len()))
+                .unwrap_or_default();
             let count = db.count_memories().unwrap_or(0);
-            println!("[OK  ] db read: {} ({size}, {count} active)", db_path.display());
+            println!(
+                "[OK  ] db read: {} ({size}, {count} active)",
+                db_path.display()
+            );
         }
         Err(e) => println!("[FAIL] db read: {} ({e})", db_path.display()),
     }
@@ -646,7 +718,9 @@ fn run_doctor() {
         Err(e) => println!("[WARN] db write: {e}"),
     }
 
-    let env_inbox = std::env::var("AIMEM_INBOX_DIR").ok().filter(|s| !s.trim().is_empty());
+    let env_inbox = std::env::var("AIMEM_INBOX_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
     let settings = InboxSettings::load().ok();
     let inbox_dir = env_inbox
         .as_ref()
@@ -659,7 +733,11 @@ fn run_doctor() {
             let allow_all = settings.as_ref().is_some_and(|s| s.allow_all_projects);
             let proj_cnt = settings.as_ref().map(|s| s.projects.len()).unwrap_or(0);
             let mirror_ok = dir.join(MIRROR_FILENAME).is_file();
-            let tag = if exists && env_inbox.is_some() && mirror_ok { "OK  " } else { "WARN" };
+            let tag = if exists && env_inbox.is_some() && mirror_ok {
+                "OK  "
+            } else {
+                "WARN"
+            };
             println!(
                 "[{tag}] inbox: {} (exists={exists}, env_set={}, allow_all={allow_all}, projects={proj_cnt}, mirror={mirror_ok}, pending={pending})",
                 dir.display(),
@@ -672,10 +750,16 @@ fn run_doctor() {
     let home = home_dir();
     let rule_files = [
         ("Claude", home.join(".claude").join("CLAUDE.md")),
-        ("Antigravity AGENTS", home.join(".gemini").join("antigravity").join("AGENTS.md")),
+        (
+            "Antigravity AGENTS",
+            home.join(".gemini").join("antigravity").join("AGENTS.md"),
+        ),
         ("Gemini", home.join(".gemini").join("GEMINI.md")),
         ("Codex", home.join(".codex").join("AGENTS.md")),
-        ("Cursor", home.join(".cursor").join("rules").join("aimem.mdc")),
+        (
+            "Cursor",
+            home.join(".cursor").join("rules").join("aimem.mdc"),
+        ),
     ];
     for (name, path) in rule_files {
         let has_block = std::fs::read_to_string(&path)
@@ -693,11 +777,9 @@ fn run_doctor() {
             let perm = v["permissions"]["allow"]
                 .as_array()
                 .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("Bash(aimem:*)")));
-            let hook = v["hooks"]["SessionStart"]
-                .as_array()
-                .is_some_and(|a| {
-                    serde_json::to_string(a).is_ok_and(|s| s.contains("aimem context"))
-                });
+            let hook = v["hooks"]["SessionStart"].as_array().is_some_and(|a| {
+                serde_json::to_string(a).is_ok_and(|s| s.contains("aimem context"))
+            });
             (perm, hook)
         })
         .unwrap_or((false, false));

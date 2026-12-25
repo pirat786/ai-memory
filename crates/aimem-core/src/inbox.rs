@@ -41,7 +41,9 @@ impl InboxSettings {
         projects: Vec<String>,
         allow_all_projects: bool,
     ) -> Result<()> {
-        let directory = directory.map(|path| validate_directory(&path)).transpose()?;
+        let directory = directory
+            .map(|path| validate_directory(&path))
+            .transpose()?;
         let mut projects = projects
             .into_iter()
             .map(|id| id.trim().to_owned())
@@ -51,7 +53,9 @@ impl InboxSettings {
         projects.dedup();
 
         if projects.iter().any(|id| !valid_project(id)) {
-            return Err(invalid("The inbox accepts project IDs only, excluding global."));
+            return Err(invalid(
+                "The inbox accepts project IDs only, excluding global.",
+            ));
         }
         if directory.is_some() && !allow_all_projects && projects.is_empty() {
             return Err(invalid("Select at least one project ID for the inbox."));
@@ -83,7 +87,13 @@ pub struct InboxEntry {
 }
 
 impl InboxEntry {
-    pub fn new(project_id: String, kind: String, content: String, tags: String, agent: String) -> Self {
+    pub fn new(
+        project_id: String,
+        kind: String,
+        content: String,
+        tags: String,
+        agent: String,
+    ) -> Self {
         Self {
             id: Uuid::new_v4().to_string(),
             project_id,
@@ -98,7 +108,11 @@ impl InboxEntry {
         if !valid_project(&self.project_id) {
             return Err(invalid("Only project-scoped memories can be queued."));
         }
-        if Uuid::parse_str(&self.id).map(|id| id.to_string()).ok().as_ref() != Some(&self.id)
+        if Uuid::parse_str(&self.id)
+            .map(|id| id.to_string())
+            .ok()
+            .as_ref()
+            != Some(&self.id)
             || self.content.trim().is_empty()
             || self.content.len() > MAX_CONTENT_BYTES
             || self.kind.len() > 64
@@ -106,7 +120,9 @@ impl InboxEntry {
             || self.source_agent.trim().is_empty()
             || self.source_agent.len() > 128
         {
-            return Err(invalid("Invalid inbox request ID, text, kind, tags, or agent."));
+            return Err(invalid(
+                "Invalid inbox request ID, text, kind, tags, or agent.",
+            ));
         }
         Ok(())
     }
@@ -147,12 +163,21 @@ fn import(
     mut accept: impl FnMut(&InboxEntry) -> Result<bool>,
 ) -> Result<ImportReport> {
     let mut report = ImportReport::default();
-    let Some(directory) = &settings.directory else { return Ok(report) };
+    let Some(directory) = &settings.directory else {
+        return Ok(report);
+    };
     for file in fs::read_dir(validate_directory(directory)?)? {
         let file = file?;
         let name = file.file_name();
-        let Some(id) = name.to_str().and_then(|name| name.strip_suffix(".json")) else { continue };
-        if Uuid::parse_str(id).map(|uuid| uuid.to_string()).ok().as_deref() != Some(id) {
+        let Some(id) = name.to_str().and_then(|name| name.strip_suffix(".json")) else {
+            continue;
+        };
+        if Uuid::parse_str(id)
+            .map(|uuid| uuid.to_string())
+            .ok()
+            .as_deref()
+            != Some(id)
+        {
             continue;
         }
         let path = file.path();
@@ -250,8 +275,13 @@ fn validate_directory(path: &Path) -> Result<PathBuf> {
 }
 
 fn valid_project(id: &str) -> bool {
-    !id.is_empty() && id.trim() == id && !matches!(id, "global" | "all") && id.len() <= 256
-        && id.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
+    !id.is_empty()
+        && id.trim() == id
+        && !matches!(id, "global" | "all")
+        && id.len() <= 256
+        && id
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
         && !id.chars().any(char::is_control)
 }
 
@@ -262,7 +292,10 @@ fn invalid(message: &str) -> DbError {
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let temp = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
     let result = (|| {
-        let mut file: File = OpenOptions::new().write(true).create_new(true).open(&temp)?;
+        let mut file: File = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
@@ -320,7 +353,12 @@ impl MemoryMirror {
             .collect()
     }
 
-    pub fn search_memories(&self, query: &str, project_id: Option<&str>, limit: usize) -> Vec<Memory> {
+    pub fn search_memories(
+        &self,
+        query: &str,
+        project_id: Option<&str>,
+        limit: usize,
+    ) -> Vec<Memory> {
         let trimmed = query.trim();
         if trimmed.is_empty() {
             return self.list_memories(project_id, limit);
@@ -331,13 +369,18 @@ impl MemoryMirror {
             .collect();
         self.memories
             .iter()
-            .filter(|m| project_id.is_none_or(|pid| m.project_id == pid || m.project_id == "global"))
+            .filter(|m| {
+                project_id.is_none_or(|pid| m.project_id == pid || m.project_id == "global")
+            })
             .filter(|m| {
                 let hay_content = m.content.to_lowercase();
                 let hay_tags = m.tags.to_lowercase();
                 let hay_kind = m.kind.to_lowercase();
                 tokens.iter().all(|tok| {
-                    hay_content.contains(tok) || hay_tags.contains(tok) || hay_kind.contains(tok)
+                    let matches = |v: &str| {
+                        hay_content.contains(v) || hay_tags.contains(v) || hay_kind.contains(v)
+                    };
+                    matches(tok) || crate::context::alias(tok).is_some_and(matches)
                 })
             })
             .take(limit)

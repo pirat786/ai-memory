@@ -31,7 +31,10 @@ impl<'a> ImportCtx<'a> {
                 .db
                 .list_memories(Some(project_id), 10000)
                 .map_err(|e| e.to_string())?;
-            let set = existing.into_iter().map(|m| m.content.trim().to_string()).collect();
+            let set = existing
+                .into_iter()
+                .map(|m| m.content.trim().to_string())
+                .collect();
             self.seen_cache.insert(project_id.to_string(), set);
         }
         let set = self.seen_cache.get_mut(project_id).unwrap();
@@ -74,6 +77,7 @@ fn default_scan_roots(home: &Path) -> Vec<PathBuf> {
 }
 
 pub fn import_all(db: &Database, projects_root: Option<&Path>) -> Result<ImportReport, String> {
+    db.backup("bulk").map_err(|e| e.to_string())?;
     let mut ctx = ImportCtx::new(db);
     let home = home_dir();
     let scan_roots: Vec<PathBuf> = match projects_root {
@@ -86,11 +90,22 @@ pub fn import_all(db: &Database, projects_root: Option<&Path>) -> Result<ImportR
     for (path, agent) in [
         (home.join(".claude").join("CLAUDE.md"), "claude"),
         (home.join(".gemini").join("GEMINI.md"), "antigravity"),
-        (home.join(".gemini").join("antigravity").join("AGENTS.md"), "antigravity"),
+        (
+            home.join(".gemini").join("antigravity").join("AGENTS.md"),
+            "antigravity",
+        ),
         (home.join(".codex").join("AGENTS.md"), "codex"),
     ] {
         if path.is_file() {
-            import_markdown_file(&mut ctx, &path, "global", "Global Preferences", None, agent, "pref")?;
+            import_markdown_file(
+                &mut ctx,
+                &path,
+                "global",
+                "Global Preferences",
+                None,
+                agent,
+                "pref",
+            )?;
         }
     }
 
@@ -100,7 +115,15 @@ pub fn import_all(db: &Database, projects_root: Option<&Path>) -> Result<ImportR
             for f in files.flatten() {
                 let p = f.path();
                 if p.extension().and_then(|e| e.to_str()) == Some("md") {
-                    import_markdown_file(&mut ctx, &p, "global", "Global Preferences", None, "codex", "note")?;
+                    import_markdown_file(
+                        &mut ctx,
+                        &p,
+                        "global",
+                        "Global Preferences",
+                        None,
+                        "codex",
+                        "note",
+                    )?;
                 }
             }
         }
@@ -113,7 +136,15 @@ pub fn import_all(db: &Database, projects_root: Option<&Path>) -> Result<ImportR
                 let p = f.path();
                 let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
                 if ext == "md" || ext == "mdc" {
-                    import_markdown_file(&mut ctx, &p, "global", "Global Preferences", None, "cursor", "pref")?;
+                    import_markdown_file(
+                        &mut ctx,
+                        &p,
+                        "global",
+                        "Global Preferences",
+                        None,
+                        "cursor",
+                        "pref",
+                    )?;
                 }
             }
         }
@@ -126,13 +157,30 @@ pub fn import_all(db: &Database, projects_root: Option<&Path>) -> Result<ImportR
             for e in entries.flatten() {
                 let p = e.path();
                 if p.is_file() && p.extension().and_then(|x| x.to_str()) == Some("md") {
-                    import_markdown_file(&mut ctx, &p, "global", "Global Preferences", None, "antigravity", "note")?;
+                    import_markdown_file(
+                        &mut ctx,
+                        &p,
+                        "global",
+                        "Global Preferences",
+                        None,
+                        "antigravity",
+                        "note",
+                    )?;
                 } else if p.is_dir() {
                     if let Ok(sub) = std::fs::read_dir(&p) {
                         for sf in sub.flatten() {
                             let sp = sf.path();
-                            if sp.is_file() && sp.extension().and_then(|x| x.to_str()) == Some("md") {
-                                import_markdown_file(&mut ctx, &sp, "global", "Global Preferences", None, "antigravity", "note")?;
+                            if sp.is_file() && sp.extension().and_then(|x| x.to_str()) == Some("md")
+                            {
+                                import_markdown_file(
+                                    &mut ctx,
+                                    &sp,
+                                    "global",
+                                    "Global Preferences",
+                                    None,
+                                    "antigravity",
+                                    "note",
+                                )?;
                             }
                         }
                     }
@@ -288,7 +336,13 @@ fn decode_windows_claude_path(encoded: &str) -> Option<PathBuf> {
                     let name = e.file_name().to_str()?.to_string();
                     let name_norm: String = name
                         .chars()
-                        .map(|c| if c == '_' || c == ' ' { '-' } else { c.to_ascii_lowercase() })
+                        .map(|c| {
+                            if c == '_' || c == ' ' {
+                                '-'
+                            } else {
+                                c.to_ascii_lowercase()
+                            }
+                        })
                         .collect();
                     let char_count = name_norm.chars().count();
                     Some((char_count, name_norm, e.path()))
@@ -297,7 +351,13 @@ fn decode_windows_claude_path(encoded: &str) -> Option<PathBuf> {
             candidates.sort_by(|a, b| b.0.cmp(&a.0));
             let rest_norm: String = rest
                 .chars()
-                .map(|c| if c == '_' || c == ' ' { '-' } else { c.to_ascii_lowercase() })
+                .map(|c| {
+                    if c == '_' || c == ' ' {
+                        '-'
+                    } else {
+                        c.to_ascii_lowercase()
+                    }
+                })
                 .collect();
 
             for (char_count, name_norm, path) in candidates {
@@ -471,7 +531,13 @@ mod tests {
         assert_eq!(ftype.as_deref(), Some("project"));
         assert_eq!(body.trim(), "Body text here");
 
-        assert!(is_noise_content("# Title\n- [link](a.md)\n", Path::new("MEMORY.md")));
-        assert!(!is_noise_content("Actual note content", Path::new("MEMORY.md")));
+        assert!(is_noise_content(
+            "# Title\n- [link](a.md)\n",
+            Path::new("MEMORY.md")
+        ));
+        assert!(!is_noise_content(
+            "Actual note content",
+            Path::new("MEMORY.md")
+        ));
     }
 }

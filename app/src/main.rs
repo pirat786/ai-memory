@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod graph;
 mod inbox;
 
 use aimem_core::db::{
@@ -97,14 +98,28 @@ fn get_analytics(project_id: Option<String>) -> Result<MemoryAnalytics, String> 
 }
 
 #[tauri::command]
-fn preview_context(project_id: Option<String>) -> Result<ContextPreview, String> {
+fn memory_health() -> Result<aimem_core::db::Health, String> {
+    Database::open_default()
+        .and_then(|db| db.health())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn preview_context(
+    project_id: Option<String>,
+    query: Option<String>,
+) -> Result<ContextPreview, String> {
     let cfg = load_config();
     let db = Database::open_default().map_err(|e| e.to_string())?;
     let pid = project_id
         .filter(|s| !s.is_empty() && s != "all")
         .unwrap_or_else(|| "global".to_string());
-    db.build_context_preview(&pid, cfg.context_max_chars)
-        .map_err(|e| e.to_string())
+    db.context_for_query(
+        &pid,
+        cfg.context_max_chars,
+        query.as_deref().unwrap_or_default(),
+    )
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -143,7 +158,12 @@ fn run_doctor() -> Result<Vec<DoctorCheckDto>, String> {
             checks.push(DoctorCheckDto {
                 status: "ok".into(),
                 name: "SQLite DB".into(),
-                detail: format!("{} ({} KB, {} active)", db_path.display(), size / 1024, count),
+                detail: format!(
+                    "{} ({} KB, {} active)",
+                    db_path.display(),
+                    size / 1024,
+                    count
+                ),
             });
         }
         Err(e) => checks.push(DoctorCheckDto {
@@ -154,12 +174,19 @@ fn run_doctor() -> Result<Vec<DoctorCheckDto>, String> {
     }
 
     let aimem_in_path = std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).any(|d| d.join("aimem.exe").is_file() || d.join("aimem").is_file()))
+        .map(|p| {
+            std::env::split_paths(&p)
+                .any(|d| d.join("aimem.exe").is_file() || d.join("aimem").is_file())
+        })
         .unwrap_or(false);
     checks.push(DoctorCheckDto {
         status: if aimem_in_path { "ok" } else { "warn" }.into(),
         name: "aimem CLI in PATH".into(),
-        detail: if aimem_in_path { "aimem found in PATH".into() } else { "aimem not found in current PATH".into() },
+        detail: if aimem_in_path {
+            "aimem found in PATH".into()
+        } else {
+            "aimem not found in current PATH".into()
+        },
     });
 
     let home = home_dir();
@@ -177,7 +204,10 @@ fn run_doctor() -> Result<Vec<DoctorCheckDto>, String> {
     checks.push(DoctorCheckDto {
         status: if rules_ok > 0 { "ok" } else { "warn" }.into(),
         name: "Global Agent Rules".into(),
-        detail: format!("{rules_ok}/{} global rule files configured", rule_targets.len()),
+        detail: format!(
+            "{rules_ok}/{} global rule files configured",
+            rule_targets.len()
+        ),
     });
 
     let cfg = load_config();
@@ -231,10 +261,10 @@ async fn compact_db() -> Result<CompactReport, String> {
     tauri::async_runtime::spawn_blocking(|| {
         let db_path = data_dir().join("memory.db");
         let mut db = Database::open_default().map_err(|e| e.to_string())?;
-        let report = db.compact(&db_path, Some(90)).map_err(|e| e.to_string())?;
+        let report = db.compact(&db_path, None).map_err(|e| e.to_string())?;
         let mut cfg = load_config();
         mark_compacted(&mut cfg);
-        let _ = save_config(&cfg);
+        let _ = save_config(&mut cfg);
         Ok(report)
     })
     .await
@@ -319,7 +349,8 @@ fn add_memory(
         .filter(|s| !s.is_empty() && s != "all")
         .unwrap_or_else(|| "global".to_string());
     if db.get_project(&pid).map_err(|e| e.to_string())?.is_none() {
-        db.ensure_project(&pid, &pid, None).map_err(|e| e.to_string())?;
+        db.ensure_project(&pid, &pid, None)
+            .map_err(|e| e.to_string())?;
     }
     db.add_memory(
         &pid,
@@ -391,7 +422,7 @@ fn save_settings(
     if let Some(limit) = context_max_chars {
         cfg.context_max_chars = limit.clamp(2_000, 100_000);
     }
-    save_config(&cfg).map_err(|e| e.to_string())
+    save_config(&mut cfg).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -453,8 +484,9 @@ fn disconnect_google() -> Result<(), String> {
     cfg.drive_file_id = None;
     cfg.last_sync_at = None;
     cfg.last_remote_md5 = None;
+    cfg.last_snapshot_hash = None;
     cfg.last_synced_local_ts = None;
-    save_config(&cfg).map_err(|e| e.to_string())
+    save_config(&mut cfg).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -506,8 +538,15 @@ fn main() {
         ))
         .invoke_handler(tauri::generate_handler![
             get_status,
+            graph::graph_index,
+            graph::graph_status,
+            graph::graph_view,
+            graph::graph_storage,
+            graph::graph_clear,
+            graph::graph_limit,
             get_analytics,
             preview_context,
+            memory_health,
             bulk_delete_memories,
             bulk_update_memories,
             find_duplicates,
@@ -532,8 +571,10 @@ fn main() {
             set_autostart,
         ])
         .setup(|app| {
-            let open_item = MenuItem::with_id(app, "open", "Открыть AI Memory", true, None::<&str>)?;
-            let sync_item = MenuItem::with_id(app, "sync", "Синхронизировать сейчас", true, None::<&str>)?;
+            let open_item =
+                MenuItem::with_id(app, "open", "Открыть AI Memory", true, None::<&str>)?;
+            let sync_item =
+                MenuItem::with_id(app, "sync", "Синхронизировать сейчас", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open_item, &sync_item, &quit_item])?;
 
@@ -585,13 +626,13 @@ fn main() {
                     use tauri_plugin_autostart::ManagerExt;
                     let _ = handle.autolaunch().enable();
                     cfg.autostart_configured = true;
-                    let _ = save_config(&cfg);
+                    let _ = save_config(&mut cfg);
                 }
                 if !cfg.auto_import_done {
                     if let Ok(db) = Database::open_default() {
                         if import_all(&db, None).is_ok() {
                             cfg.auto_import_done = true;
-                            let _ = save_config(&cfg);
+                            let _ = save_config(&mut cfg);
                             let _ = handle.emit("memory-synced", ());
                         }
                     }
@@ -611,6 +652,12 @@ fn main() {
 
                 loop {
                     let mut cfg = load_config();
+                    if let Err(e) = Database::open_default().and_then(|db| {
+                        db.backup("daily")?;
+                        db.backup("weekly")
+                    }) {
+                        eprintln!("Automatic backup failed: {e}");
+                    }
                     if cfg.google_refresh_token.is_some() && cfg.auto_sync {
                         match Database::open_default() {
                             Ok(mut db) => match sync_with_drive(&mut db, &mut cfg) {
@@ -630,9 +677,9 @@ fn main() {
                     }
                     if should_auto_compact(&cfg) {
                         if let Ok(mut db) = Database::open_default() {
-                            if db.compact(&data_dir().join("memory.db"), Some(90)).is_ok() {
+                            if db.compact(&data_dir().join("memory.db"), None).is_ok() {
                                 mark_compacted(&mut cfg);
-                                let _ = save_config(&cfg);
+                                let _ = save_config(&mut cfg);
                             }
                         }
                     }

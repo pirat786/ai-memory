@@ -1,5 +1,7 @@
 use aimem_core::db::Database;
-use aimem_core::inbox::{export_mirror, import_configured, ImportReport, InboxSettings, MIRROR_FILENAME};
+use aimem_core::inbox::{
+    export_mirror, import_configured, ImportReport, InboxSettings, MIRROR_FILENAME,
+};
 use std::path::PathBuf;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
@@ -36,10 +38,10 @@ pub fn start(handle: AppHandle) {
                     if let Ok(db) = Database::open_read_only_default() {
                         let current_ts = db.max_updated_at().ok().flatten();
                         let missing = !dir.join(MIRROR_FILENAME).is_file();
-                        if missing || current_ts != last_mirror_ts {
-                            if export_mirror(&db, &dir).is_ok() {
-                                last_mirror_ts = current_ts;
-                            }
+                        if (missing || current_ts != last_mirror_ts)
+                            && export_mirror(&db, &dir).is_ok()
+                        {
+                            last_mirror_ts = current_ts;
                         }
                     }
                 }

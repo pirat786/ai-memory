@@ -45,11 +45,13 @@ pub fn detect_project(start_dir: Option<&Path>) -> DetectedProject {
 }
 
 fn run_git(cwd: &Path, args: &[&str]) -> Option<String> {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(cwd)
-        .output()
-        .ok()?;
+    let mut git = Command::new("git");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        git.creation_flags(0x08000000);
+    }
+    let output = git.args(args).current_dir(cwd).output().ok()?;
     if !output.status.success() {
         return None;
     }

@@ -122,7 +122,9 @@ pub fn authenticate_google(cfg: &mut AppConfig) -> Result<()> {
 
     println!("Opening browser for Google Drive authorization...");
     if let Err(e) = open_browser(auth_url.as_str()) {
-        eprintln!("Could not open browser automatically ({e}). Open this URL manually:\n{auth_url}");
+        eprintln!(
+            "Could not open browser automatically ({e}). Open this URL manually:\n{auth_url}"
+        );
     }
 
     let request = server
@@ -146,7 +148,9 @@ pub fn authenticate_google(cfg: &mut AppConfig) -> Result<()> {
     }
 
     if let Some(err) = oauth_err {
-        let _ = request.respond(Response::from_string(format!("Authorization failed: {err}")));
+        let _ = request.respond(Response::from_string(format!(
+            "Authorization failed: {err}"
+        )));
         return Err(SyncError::OAuth(err));
     }
 
@@ -158,7 +162,8 @@ pub fn authenticate_google(cfg: &mut AppConfig) -> Result<()> {
     let code = code.ok_or_else(|| SyncError::OAuth("Missing authorization code".into()))?;
     let html = "<html><body style='font-family:sans-serif;background:#111;color:#eee;padding:40px'><h2>ai-memory connected to Google Drive</h2><p>You can close this tab and return to the app.</p></body></html>";
     let resp = Response::from_string(html).with_header(
-        tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..]).unwrap(),
+        tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..])
+            .unwrap(),
     );
     let _ = request.respond(resp);
 
@@ -183,7 +188,8 @@ pub fn authenticate_google(cfg: &mut AppConfig) -> Result<()> {
 
     let expires_in = token.expires_in.unwrap_or(3500);
     cfg.google_access_token = Some(token.access_token);
-    cfg.google_token_expires_at = Some((Utc::now() + Duration::seconds(expires_in - 60)).to_rfc3339());
+    cfg.google_token_expires_at =
+        Some((Utc::now() + Duration::seconds(expires_in - 60)).to_rfc3339());
     if let Some(rt) = token.refresh_token {
         cfg.google_refresh_token = Some(rt);
     }
@@ -228,7 +234,8 @@ fn ensure_access_token_with_agent(agent: &ureq::Agent, cfg: &mut AppConfig) -> R
 
     let expires_in = token.expires_in.unwrap_or(3500);
     cfg.google_access_token = Some(token.access_token.clone());
-    cfg.google_token_expires_at = Some((Utc::now() + Duration::seconds(expires_in - 60)).to_rfc3339());
+    cfg.google_token_expires_at =
+        Some((Utc::now() + Duration::seconds(expires_in - 60)).to_rfc3339());
     save_config(cfg)?;
     Ok(token.access_token)
 }
@@ -239,7 +246,7 @@ pub fn sync_with_drive(db: &mut Database, cfg: &mut AppConfig) -> Result<SyncRep
     let mut token = ensure_access_token_with_agent(&agent, cfg)?;
     let mut auth_header = format!("Bearer {token}");
 
-    let (mut file_id, mut remote_md5) = match cfg.drive_file_id.clone() {
+    let (mut file_id, remote_md5) = match cfg.drive_file_id.clone() {
         Some(id) => match get_drive_file_meta(&agent, &auth_header, &id) {
             Ok(Some(f)) => (Some(f.id), f.md5_checksum),
             Ok(None) => (None, None),
@@ -270,15 +277,11 @@ pub fn sync_with_drive(db: &mut Database, cfg: &mut AppConfig) -> Result<SyncRep
         },
     };
 
-    let local_max_ts = db.max_updated_at()?;
-    let local_unchanged = match (&local_max_ts, &cfg.last_synced_local_ts) {
-        (Some(cur), Some(prev)) => cur <= prev,
-        (None, Some(_)) => true,
-        _ => false,
-    };
-    let remote_unchanged = file_id.is_some()
-        && remote_md5.is_some()
-        && remote_md5 == cfg.last_remote_md5;
+    let device = cfg.device_name.clone().unwrap_or_else(default_device_name);
+    let initial = db.export_snapshot(&device)?;
+    let local_unchanged = cfg.last_snapshot_hash.as_ref() == Some(&snapshot_hash(&initial)?);
+    let remote_unchanged =
+        file_id.is_some() && remote_md5.is_some() && remote_md5 == cfg.last_remote_md5;
 
     if local_unchanged && remote_unchanged {
         let now = Utc::now().to_rfc3339();
@@ -293,45 +296,25 @@ pub fn sync_with_drive(db: &mut Database, cfg: &mut AppConfig) -> Result<SyncRep
     }
 
     let mut merged = MergeStats::default();
+    let mut downloaded_hash = None;
     if let Some(ref fid) = file_id {
         if !remote_unchanged {
             if let Some(remote_snap) = download_snapshot(&agent, &auth_header, fid)? {
+                downloaded_hash = Some(snapshot_hash(&remote_snap)?);
                 merged = db.merge_snapshot(&remote_snap)?;
             } else {
                 file_id = None;
-                remote_md5 = None;
                 cfg.drive_file_id = None;
             }
         }
     }
 
-    // Skip upload if nothing changed locally and remote already matches
-    let local_after_merge = db.max_updated_at()?;
-    let local_still_unchanged = match (&local_after_merge, &cfg.last_synced_local_ts) {
-        (Some(cur), Some(prev)) => cur <= prev,
-        (None, _) => true,
-        _ => false,
-    };
-    if file_id.is_some() && local_still_unchanged && merged.memories_added == 0 && merged.memories_updated == 0 && merged.projects_merged == 0 {
-        let now = Utc::now().to_rfc3339();
-        cfg.drive_file_id = file_id;
-        cfg.last_remote_md5 = remote_md5;
-        cfg.last_synced_local_ts = local_after_merge;
-        cfg.last_sync_at = Some(now.clone());
-        save_config(cfg)?;
-        return Ok(SyncReport {
-            merged,
-            uploaded_memories: 0,
-            uploaded_projects: 0,
-            synced_at: now,
-        });
-    }
-
     // Re-check remote md5 right before upload to avoid overwriting concurrent changes from another PC
     if let Some(ref fid) = file_id {
-        if let Ok(Some(latest_meta)) = get_drive_file_meta(&agent, &auth_header, fid) {
+        if let Some(latest_meta) = get_drive_file_meta(&agent, &auth_header, fid)? {
             if latest_meta.md5_checksum != remote_md5 {
                 if let Some(remote_snap) = download_snapshot(&agent, &auth_header, fid)? {
+                    downloaded_hash = None;
                     let extra = db.merge_snapshot(&remote_snap)?;
                     merged.projects_merged += extra.projects_merged;
                     merged.memories_added += extra.memories_added;
@@ -341,11 +324,22 @@ pub fn sync_with_drive(db: &mut Database, cfg: &mut AppConfig) -> Result<SyncRep
         }
     }
 
-    let device = cfg
-        .device_name
-        .clone()
-        .unwrap_or_else(default_device_name);
     let local_snap = db.export_snapshot(&device)?;
+    let local_hash = snapshot_hash(&local_snap)?;
+    if downloaded_hash.as_ref() == Some(&local_hash) && file_id.is_some() {
+        let now = Utc::now().to_rfc3339();
+        cfg.drive_file_id = file_id;
+        cfg.last_remote_md5 = remote_md5;
+        cfg.last_snapshot_hash = Some(local_hash);
+        cfg.last_sync_at = Some(now.clone());
+        save_config(cfg)?;
+        return Ok(SyncReport {
+            merged,
+            uploaded_memories: 0,
+            uploaded_projects: 0,
+            synced_at: now,
+        });
+    }
     let uploaded_memories = local_snap.memories.len();
     let uploaded_projects = local_snap.projects.len();
 
@@ -355,7 +349,14 @@ pub fn sync_with_drive(db: &mut Database, cfg: &mut AppConfig) -> Result<SyncRep
     let now = Utc::now().to_rfc3339();
     cfg.drive_file_id = Some(uploaded_file.id);
     cfg.last_remote_md5 = uploaded_file.md5_checksum;
-    cfg.last_synced_local_ts = db.max_updated_at()?;
+    cfg.last_snapshot_hash = Some(local_hash);
+    cfg.last_synced_local_ts = local_snap
+        .projects
+        .iter()
+        .map(|p| &p.updated_at)
+        .chain(local_snap.memories.iter().map(|m| &m.updated_at))
+        .max()
+        .cloned();
     cfg.last_sync_at = Some(now.clone());
     save_config(cfg)?;
 
@@ -386,8 +387,14 @@ fn find_drive_file(agent: &ureq::Agent, auth_header: &str) -> Result<Option<Driv
     Ok(list.files.into_iter().next())
 }
 
-fn get_drive_file_meta(agent: &ureq::Agent, auth_header: &str, file_id: &str) -> Result<Option<DriveFile>> {
-    let url = format!("https://www.googleapis.com/drive/v3/files/{file_id}?fields=id,md5Checksum,trashed");
+fn get_drive_file_meta(
+    agent: &ureq::Agent,
+    auth_header: &str,
+    file_id: &str,
+) -> Result<Option<DriveFile>> {
+    let url = format!(
+        "https://www.googleapis.com/drive/v3/files/{file_id}?fields=id,md5Checksum,trashed"
+    );
     match agent.get(&url).set("Authorization", auth_header).call() {
         Ok(r) => {
             let file: DriveFile = r.into_json().map_err(|e| SyncError::Http(e.to_string()))?;
@@ -398,7 +405,11 @@ fn get_drive_file_meta(agent: &ureq::Agent, auth_header: &str, file_id: &str) ->
     }
 }
 
-fn download_snapshot(agent: &ureq::Agent, auth_header: &str, file_id: &str) -> Result<Option<SyncSnapshot>> {
+fn download_snapshot(
+    agent: &ureq::Agent,
+    auth_header: &str,
+    file_id: &str,
+) -> Result<Option<SyncSnapshot>> {
     let url = format!("https://www.googleapis.com/drive/v3/files/{file_id}?alt=media");
     let resp = match agent.get(&url).set("Authorization", auth_header).call() {
         Ok(r) => r,
@@ -459,8 +470,15 @@ fn upload_snapshot(
             .map_err(|e| SyncError::Http(e.to_string()))?
     };
 
-    let file: DriveFile = resp.into_json().map_err(|e| SyncError::Http(e.to_string()))?;
+    let file: DriveFile = resp
+        .into_json()
+        .map_err(|e| SyncError::Http(e.to_string()))?;
     Ok(file)
+}
+
+pub(crate) fn snapshot_hash(snapshot: &SyncSnapshot) -> Result<String> {
+    let bytes = serde_json::to_vec(&(&snapshot.projects, &snapshot.memories))?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
 fn gzip_json(snap: &SyncSnapshot) -> Result<Vec<u8>> {
@@ -482,12 +500,12 @@ pub fn open_browser(url: &str) -> std::io::Result<()> {
         std::process::Command::new("rundll32")
             .args(["url.dll,FileProtocolHandler", url])
             .spawn()?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("open").arg(url).spawn()?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {

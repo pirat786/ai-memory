@@ -1,0 +1,244 @@
+mod engine;
+mod query;
+mod storage;
+use crate::db::{data_dir, DbError, Result};
+pub use query::{diagram, impact, lookup, view, Diagram, View};
+use rusqlite::{params, Connection, OpenFlags};
+use serde::Serialize;
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+};
+pub use storage::{clear, set_limit, storage, Storage};
+
+fn fail(msg: impl Into<String>) -> DbError {
+    DbError::InvalidInput(msg.into())
+}
+
+#[derive(Serialize, Debug)]
+pub struct Stats {
+    pub project: String,
+    pub root: String,
+    pub updated: String,
+    pub bytes: u64,
+    pub files: u64,
+    pub symbols: u64,
+    pub calls: u64,
+    pub skipped: u64,
+}
+#[derive(Serialize, Debug)]
+pub struct Report {
+    pub stats: Stats,
+    pub parsed: usize,
+    pub removed: usize,
+    pub evicted: Vec<String>,
+}
+
+fn schema(c: &Connection) -> Result<()> {
+    c.execute_batch("PRAGMA foreign_keys=ON;
+        CREATE TABLE IF NOT EXISTS meta(project TEXT,root TEXT,updated TEXT,skipped INTEGER);
+        CREATE TABLE IF NOT EXISTS files(id INTEGER PRIMARY KEY,path TEXT UNIQUE,stamp TEXT);
+        CREATE TABLE IF NOT EXISTS nodes(file INTEGER REFERENCES files(id) ON DELETE CASCADE,name TEXT COLLATE NOCASE,label TEXT,kind TEXT,line INTEGER);
+        CREATE TABLE IF NOT EXISTS calls(file INTEGER REFERENCES files(id) ON DELETE CASCADE,src TEXT COLLATE NOCASE,label TEXT,dst TEXT COLLATE NOCASE,line INTEGER);
+        CREATE INDEX IF NOT EXISTS node_name ON nodes(name);
+        CREATE INDEX IF NOT EXISTS node_file ON nodes(file);
+        CREATE INDEX IF NOT EXISTS call_src ON calls(src);
+        CREATE INDEX IF NOT EXISTS call_dst ON calls(dst);
+        CREATE INDEX IF NOT EXISTS call_file ON calls(file);")?;
+    Ok(())
+}
+
+fn read(path: &Path) -> Result<Connection> {
+    Ok(Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?)
+}
+fn stats(path: &Path) -> Result<Stats> {
+    let c = read(path)?;
+    let bytes = fs::metadata(path)?.len();
+    Ok(c.query_row(
+        "SELECT project,root,updated,skipped,(SELECT count(*) FROM files),
+        (SELECT count(*) FROM nodes),(SELECT count(*) FROM calls) FROM meta",
+        [],
+        |r| {
+            Ok(Stats {
+                project: r.get(0)?,
+                root: r.get(1)?,
+                updated: r.get(2)?,
+                skipped: r.get(3)?,
+                files: r.get(4)?,
+                symbols: r.get(5)?,
+                calls: r.get(6)?,
+                bytes,
+            })
+        },
+    )?)
+}
+
+pub fn status(id: &str) -> Result<Option<Stats>> {
+    let path = storage::path(id);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    stats(&path).map(Some)
+}
+
+fn insert(c: &Connection, p: engine::Parsed, stamp: &str) -> Result<()> {
+    c.execute("DELETE FROM files WHERE path=?1", [&p.file])?;
+    c.execute(
+        "INSERT INTO files(path,stamp) VALUES(?,?)",
+        params![p.file, stamp],
+    )?;
+    let id = c.last_insert_rowid();
+    let mut node = c.prepare_cached("INSERT INTO nodes VALUES(?,?,?,?,?)")?;
+    for (name, label, kind, line) in p.nodes {
+        node.execute(params![id, name, label, kind, line])?;
+    }
+    let mut edge = c.prepare_cached("INSERT INTO calls VALUES(?,?,?,?,?)")?;
+    for (src, label, dst, line) in p.edges {
+        edge.execute(params![id, src, label, dst, line])?;
+    }
+    Ok(())
+}
+
+pub fn validate(root: &Path, id: &str) -> Result<PathBuf> {
+    #[cfg(windows)]
+    if !matches!(root.components().next(),Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)))
+    {
+        return Err(fail("Choose a local drive"));
+    }
+    if !root.is_absolute()
+        || root
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        || root.to_string_lossy().starts_with("//")
+        || (root.to_string_lossy().starts_with(r"\\")
+            && !root.to_string_lossy().starts_with(r"\\?\"))
+    {
+        return Err(fail("Choose an absolute local Git folder"));
+    }
+    let root = root.canonicalize()?;
+    if !root.join(".git").exists() || crate::project::detect_project(Some(&root)).id != id {
+        return Err(fail("Git project ID does not match the selected project"));
+    }
+    Ok(root)
+}
+
+fn stamp(root: &Path, rel: &str) -> Option<(String, u64)> {
+    let path = root.join(rel).canonicalize().ok()?;
+    if !path.starts_with(root) {
+        return None;
+    }
+    let m = path.metadata().ok()?;
+    if !m.is_file() || m.len() > 1024 * 1024 {
+        return None;
+    }
+    let ns = m
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some((format!("{}-{ns}", m.len()), m.len()))
+}
+
+fn refresh(c: &mut Connection, root: &Path, id: &str, force: bool) -> Result<(usize, usize)> {
+    let paths = engine::sources(root)?;
+    let mut old = c
+        .prepare("SELECT path,stamp FROM files")?
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+    let mut changes = Vec::new();
+    let mut skipped = 0;
+    for file in paths {
+        let Some((tag, size)) = stamp(root, &file) else {
+            skipped += 1;
+            continue;
+        };
+        if old.remove(&file).as_ref() != Some(&tag) || force {
+            changes.push((file, tag, size));
+        }
+    }
+    let tx = c.transaction()?;
+    for deleted in old.keys() {
+        tx.execute("DELETE FROM files WHERE path=?", [deleted])?;
+    }
+    let mut parsed = 0;
+    let mut start = 0;
+    while start < changes.len() {
+        let mut size = 0;
+        let mut batch = Vec::new();
+        let mut tags = HashMap::new();
+        for (file, tag, len) in changes[start..].iter().take(200) {
+            if size + len > 8 * 1024 * 1024 {
+                break;
+            }
+            size += len;
+            batch.push(file.clone());
+            tags.insert(file.clone(), tag);
+        }
+        let rows = engine::parse(root, &batch)?;
+        for p in rows {
+            let tag = tags
+                .remove(&p.file)
+                .ok_or_else(|| fail("Unexpected parser path"))?;
+            insert(&tx, p, tag)?;
+            parsed += 1;
+        }
+        for file in tags.keys() {
+            tx.execute("DELETE FROM files WHERE path=?", [file])?;
+        }
+        skipped += tags.len();
+        start += batch.len();
+    }
+    if !changes.is_empty() && parsed == 0 {
+        return Err(fail(
+            "No changed files could be parsed. Previous index retained.",
+        ));
+    }
+    tx.execute("DELETE FROM meta", [])?;
+    tx.execute(
+        "INSERT INTO meta VALUES(?,?,?,?)",
+        params![
+            id,
+            root.to_string_lossy(),
+            chrono::Utc::now().to_rfc3339(),
+            skipped
+        ],
+    )?;
+    tx.commit()?;
+    Ok((parsed, old.len()))
+}
+
+pub fn index(root: &Path, id: &str, force: bool) -> Result<Report> {
+    let root = validate(root, id)?;
+    let _lock = storage::lock()?;
+    let path = storage::path(id);
+    let exists = path.exists();
+    let different = exists && Path::new(&stats(&path)?.root) != root;
+    let limit = storage::budget();
+    let build = (|| {
+        let mut c = Connection::open(&path)?;
+        c.pragma_update(None, "auto_vacuum", "FULL")?;
+        c.execute_batch(&format!("PRAGMA max_page_count={};", limit / 4096))?;
+        schema(&c)?;
+        refresh(&mut c, &root, id, force || different)
+    })();
+    if build.is_err() && !exists {
+        let _ = fs::remove_file(&path);
+    }
+    let (parsed, removed) = build?;
+    let stats = stats(&path)?;
+    let evicted = storage::trim(limit, Some(&path))?;
+    Ok(Report {
+        stats,
+        parsed,
+        removed,
+        evicted,
+    })
+}
+
+#[cfg(test)]
+mod tests;

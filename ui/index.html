@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ai-memory</title>
   <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="graph.css" />
 </head>
 <body>
   <aside>
@@ -34,6 +35,14 @@
   </aside>
 
   <main>
+    <nav class="graph-tabs">
+      <button id="memoryTab" aria-pressed="true" onclick="graphTab(false)"></button>
+      <button id="graphTab" aria-pressed="false" onclick="graphTab(true)">
+        <svg width="16" height="16" viewBox="0 0 16 16" stroke="currentColor" fill="none" stroke-width="1.5" aria-hidden="true"><path d="M4 8L11 3M4 8L11 13"/><circle cx="3" cy="8" r="2"/><circle cx="12" cy="3" r="2"/><circle cx="12" cy="13" r="2"/></svg>
+        <span id="graphTabLabel"></span>
+      </button>
+    </nav>
+    <section id="codeGraph" aria-live="polite"></section>
     <header>
       <div class="search-box">
         <input id="searchInput" type="search" placeholder="Поиск по памяти (FTS5)..." oninput="debouncedLoadMemories()" />
@@ -70,6 +79,7 @@
             <p class="analytics-sub" id="analyticsSub">Использование бюджета aimem context</p>
           </div>
           <div class="analytics-actions">
+            <button id="healthBtn" class="btn-sm" onclick="openHealth()">Здоровье памяти</button>
             <button id="previewContextBtn" class="btn-sm" onclick="openContextPreview()">Что видит агент</button>
             <button id="findDuplicatesBtn" class="btn-sm" onclick="openDuplicatesFinder()">Найти дубли</button>
             <button id="compactDbBtn" class="btn-sm" onclick="compactDatabase()">Сжать БД</button>
@@ -138,6 +148,7 @@
           <h2 id="settingsTitle">Настройки</h2>
         </div>
         <button type="button" class="settings-tab active" data-tab="general" onclick="switchSettingsTab('general')" id="tabNavGeneral">Общие</button>
+        <button type="button" class="settings-tab" data-tab="storage" onclick="switchSettingsTab('storage')" id="tabNavStorage"></button>
         <button type="button" class="settings-tab" data-tab="sync" onclick="switchSettingsTab('sync')" id="tabNavSync">Синхронизация</button>
         <button type="button" class="settings-tab" data-tab="inbox" onclick="switchSettingsTab('inbox')" id="tabNavInbox">Очередь агентов</button>
         <button type="button" class="settings-tab" data-tab="appearance" onclick="switchSettingsTab('appearance')" id="tabNavAppearance">Графика и вид</button>
@@ -165,6 +176,9 @@
             </div>
           </div>
 
+          <div class="settings-pane" data-pane="storage">
+            <section id="storagePanel" class="settings-section"></section>
+          </div>
           <div class="settings-pane" data-pane="sync">
             <div class="settings-section">
               <div class="sync-status-card">
@@ -281,6 +295,8 @@
 
   <script src="i18n/ru.js"></script>
   <script src="i18n/en.js"></script>
+  <script src="memory-tools.js"></script>
+  <script src="graph.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

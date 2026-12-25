@@ -64,3 +64,56 @@ The workflow in [.github/workflows/release.yml](.github/workflows/release.yml) b
 Required GitHub repository settings (**Settings → Secrets and variables → Actions**):
 - Variables: `AIMEM_GOOGLE_CLIENT_ID`, `TAURI_SIGNING_PUBLIC_KEY`
 - Secrets: `AIMEM_GOOGLE_CLIENT_SECRET`, `TAURI_SIGNING_PRIVATE_KEY` (and optional `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`)
+
+## What's new in 0.7.1
+
+[Spanner Code Graph (SpannerCG)](https://github.com/cloudspannerecosystem/spannercg) inspired the idea of using call relationships to select context for agents. We use the extraction modules from [@google-cloud/spannercg](https://www.npmjs.com/package/@google-cloud/spannercg) to identify symbols and calls. AI Memory provides the per-project SQLite index, CLI queries and interactive graph viewer. Everything runs locally without Docker, MCP or a Spanner server.
+
+### Benchmark on a large Python and TypeScript project
+
+On Windows, we indexed **1,514 files** with 13,583 symbols and 91,943 call sites. The index occupied **14.08 MiB** separately from the memory database. Calls are matched by name, so the call site count can include repeated or ambiguous relationships.
+
+| Command | 0.6.0 ms | 0.7.1 ms | 0.6.0 tokens | 0.7.1 tokens |
+|---|---:|---:|---:|---:|
+| `aimem context` | 42.1 | 59.9 | 2,941 | 2,331 |
+| `aimem context --query <TS> --code` | 337.9 | 67.0 | 2,923 | 772 |
+| `aimem context --query <TS> --code --limit 0` | 355.0 | 69.4 | 264 | 206 |
+| `aimem context --query <Python> --code --limit 0` | 713.0 | 70.1 | 170 | 151 |
+
+Both versions used the same symbol for each language. Times are medians of seven runs after one warm-up and include CLI startup. Version 0.6.0 parsed code on demand and 0.7.1 used a ready index. Timings exclude initial indexing and model latency. Token counts cover CLI output only, measured with `tiktoken` (`o200k_base`). Actual usage depends on the model and the rest of the prompt.
+
+- Plain `context` returned the same 41 entries about 18 ms slower and saved **610 tokens (21%)** by omitting metadata. `--full` restored the 2,941-token output. SQLite retained the full text.
+- The smaller memory budget accounts for some of the savings with `--code`. The two code-only queries with `--limit 0` ran **5.1× and 10.2× faster**.
+- `aimem context --max-chars 6000` returned 20 entries and 1,176 tokens. Lowering the budget reduces coverage. Compacting the database file alone saves no prompt tokens.
+
+## Local project graph and disk usage
+
+The diagram starts with an example from the current project when available. Choose a card to highlight an edge and inspect its file and lines. Follow the node to explore further. Repeated calls in one file are grouped before pagination. Use `aimem code show SYMBOL --grouped` for the diagram JSON. Plain `aimem context` omits ID and author labels and suppresses identical entries within the same project, kind and tags. `--full` restores those labels and records. JSON and the underlying memory database are unchanged.
+
+```powershell
+aimem code index
+aimem code find Component
+aimem code callers get_logger --limit 6
+aimem code callees setAppUnsavedChanges
+aimem code impact getAppTimeZone
+aimem code tests getAppTimeZone
+aimem code status
+aimem code storage
+aimem context --query "sync_with_drive" --code --limit 0
+aimem context --query "authenticate" --code --repo owner/repo
+aimem health
+aimem backup
+aimem link local/demo github.com/owner/demo
+aimem link local/demo github.com/owner/demo --apply
+aimem unlink local/demo
+```
+
+Select a project in **Code graph**, enter its absolute Git folder and build the index. The app checks project identity before parsing. Browse definitions, incoming and outgoing calls, file locations and paged results. Click a node to follow it. Name-based matches can mix overloads and miss dynamic calls. Refresh after edits. Incremental refresh compares file size and modification time. Use `aimem code index --rebuild` after restoring files with preserved timestamps.
+
+Each indexed project has a separate local SQLite file in `graphs/`. Source bodies are excluded. Indexes are never sent to Drive or the agent inbox. **Settings → Storage** shows memory, SQLite sidecars, backups and local indexes. The default 256 MiB budget applies to all graph files together (16–8192 MiB). Older refreshed indexes are evicted first. Clearing an index leaves the original files and project memories intact. Space for memory, backups and temporary journals is separate.
+
+The parser uses Node.js and the installed `@google-cloud/spannercg` extraction modules (tested with 0.1.19). No Docker, MCP, Spanner server or remote indexing is needed. Git enumerates tracked and non-ignored untracked source files. Minified bundles, dependencies and files over 1 MiB are skipped. A first live lookup without an index parses up to 80 matching files, 8 MiB total. If the parser is unavailable Git returns matching paths. `--repo owner/repo` selects a matching local sibling checkout. `context --code` defaults to five records per section and 3,600 characters for text. Use `--limit 0` for code alone. A small offline vocabulary expands Russian memory queries. `impact` and `tests` approximate dependencies up to three levels with bounded traversal.
+
+Pin, set priority (1–5), or change status in the editor. These controls use tags such as `pinned, importance:5, status:resolved`. Resolved, archived, obsolete, expired (`expires:YYYY-MM-DD`, through that UTC date), and superseded (`superseded_by:ID`) entries stay searchable. JSON context returns full selected records without the text budget.
+
+`link` previews a one-way context link. Apply only after confirming project identity. Links are device-local and leave source rows intact. `health` reports counts and potential links. Desktop keeps seven daily and four weekly verified SQLite backups in `backups/` alongside the database. Manual backups are retained. The backups contain private memory data. `gc` scrubs payloads but retains deletion IDs for offline replicas. Older clients may still purge IDs.

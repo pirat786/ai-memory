@@ -376,6 +376,8 @@ button.active-pill {
 }
 
 .analytics-actions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
   display: flex;
   gap: 6px;
   align-items: center;
@@ -845,3 +847,10 @@ button.active-pill {
   .settings-nav-header { display: none; }
   .settings-grid-2 { grid-template-columns: 1fr; }
 }
+
+.health-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:10px; }
+.health-grid div { padding:12px; background:var(--bg); border-radius:8px; }
+.health-grid strong { display:block; font-size:22px; }
+.health-links { white-space:pre-wrap; overflow-wrap:anywhere; }
+
+.analytics-note {font-size:12px;color:var(--muted)}
