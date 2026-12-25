@@ -1,4 +1,4 @@
-name: Release (Windows, macOS, Linux)
+name: Release (Windows, Linux)
 
 on:
   push:
@@ -83,8 +83,6 @@ jobs:
         include:
           - os: windows-latest
             platform_key: windows-x86_64
-          - os: macos-latest
-            platform_key: darwin-aarch64
           - os: ubuntu-latest
             platform_key: linux-x86_64
     runs-on: ${{ matrix.os }}
@@ -146,14 +144,6 @@ jobs:
             cp "$SETUP" "$RUNNER_TEMP/out/AI_Memory_${VER}_x64-setup.exe"
             cp "${SETUP}.sig" "$RUNNER_TEMP/out/AI_Memory_${VER}_x64-setup.exe.sig"
             echo "AI_Memory_${VER}_x64-setup.exe" > "$RUNNER_TEMP/out/updater_asset.txt"
-          elif [[ "$RUNNER_OS" == "macOS" ]]; then
-            cp target/release/aimem "$RUNNER_TEMP/out/aimem-macos-arm64"
-            DMG=$(ls target/release/bundle/dmg/*.dmg | head -n1)
-            cp "$DMG" "$RUNNER_TEMP/out/AI_Memory_${VER}_aarch64.dmg"
-            TAR=$(ls target/release/bundle/macos/*.app.tar.gz | head -n1)
-            cp "$TAR" "$RUNNER_TEMP/out/AI_Memory_${VER}_aarch64.app.tar.gz"
-            cp "${TAR}.sig" "$RUNNER_TEMP/out/AI_Memory_${VER}_aarch64.app.tar.gz.sig"
-            echo "AI_Memory_${VER}_aarch64.app.tar.gz" > "$RUNNER_TEMP/out/updater_asset.txt"
           else
             cp target/release/aimem "$RUNNER_TEMP/out/aimem-linux-x64"
             DEB=$(ls target/release/bundle/deb/*.deb | head -n1)
@@ -185,7 +175,7 @@ jobs:
           mkdir -p release_files
           PLATFORMS_JSON="{}"
 
-          for pkey in windows-x86_64 darwin-aarch64 linux-x86_64; do
+          for pkey in windows-x86_64 linux-x86_64; do
             dir="artifacts/dist-${pkey}"
             if [[ -f "$dir/updater_asset.txt" ]]; then
               asset=$(cat "$dir/updater_asset.txt")
