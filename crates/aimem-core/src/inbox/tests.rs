@@ -36,7 +36,7 @@ fn request(project: &str, agent: &str) -> InboxEntry {
     InboxEntry::new(
         project.into(),
         "decision".into(),
-        "Keep an audit log".into(),
+        format!("Keep an audit log ({agent})").into(),
         "db".into(),
         agent.into(),
     )

@@ -1,7 +1,7 @@
 use super::*;
 use std::collections::{HashSet, VecDeque};
 
-#[derive(Serialize, Debug)]
+#[derive(Serialize, Debug, Clone)]
 pub struct Item {
     pub name: String,
     pub label: String,
@@ -23,17 +23,48 @@ pub struct View {
     pub matches: usize,
 }
 
-fn needle(query: &str) -> Result<&str> {
+fn parse_query(query: &str) -> Result<(String, Option<String>, bool)> {
     if query.len() > 512 || query.chars().any(char::is_control) {
         return Err(fail("Invalid query"));
     }
-    Ok(crate::context::alias(query.trim())
-        .unwrap_or(query.trim())
-        .trim_end_matches("()")
-        .rsplit([':', '.'])
-        .next()
-        .unwrap_or_default())
+    let trimmed = query.trim();
+    let trimmed = crate::context::alias(trimmed).unwrap_or(trimmed);
+    let is_path = trimmed.contains('/')
+        || trimmed.contains('\\')
+        || [
+            ".rs", ".ts", ".tsx", ".js", ".jsx", ".py", ".go", ".vue", ".cs", ".java", ".cpp",
+            ".c", ".h",
+        ]
+        .iter()
+        .any(|ext| trimmed.to_lowercase().ends_with(ext));
+    if is_path {
+        return Ok((trimmed.to_string(), None, true));
+    }
+    let clean = trimmed.trim_end_matches("()");
+    if let Some((qual, sym)) = clean.rsplit_once("::") {
+        return Ok((
+            sym.to_string(),
+            (!qual.trim().is_empty()).then(|| qual.trim().to_string()),
+            false,
+        ));
+    }
+    if let Some((qual, sym)) = clean.rsplit_once('.') {
+        return Ok((
+            sym.to_string(),
+            (!qual.trim().is_empty()).then(|| qual.trim().to_string()),
+            false,
+        ));
+    }
+    Ok((clean.to_string(), None, false))
 }
+
+fn norm_ident(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
 fn items(c: &Connection, sql: &str, key: &str, limit: usize, offset: usize) -> Result<Vec<Item>> {
     let mut stmt = c.prepare(sql)?;
     let rows = stmt.query_map(params![key, limit, offset], |r| {
@@ -48,37 +79,150 @@ fn items(c: &Connection, sql: &str, key: &str, limit: usize, offset: usize) -> R
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
+
 pub(super) fn query_db(c: &Connection, q: &str, limit: usize, offset: usize) -> Result<View> {
-    let key = needle(q)?;
+    let (key, qualifier, is_path) = parse_query(q)?;
     let n = limit.clamp(1, 200);
-    let search="SELECT name,label,kind,path,line FROM nodes JOIN files ON files.id=nodes.file
-       WHERE instr(lower(name),lower(?1))>0 ORDER BY name=?1 DESC,kind IN ('function','method','class','interface') DESC,
-       length(name),name,path,line LIMIT ?2 OFFSET ?3";
-    let definitions = if key.is_empty() {
-        items(c,"SELECT name,label,kind,path,line FROM nodes JOIN files ON files.id=nodes.file
-           WHERE ?1='' ORDER BY kind='function' DESC, length(name)>6 DESC,name,path,line LIMIT ?2 OFFSET ?3",key,n,offset)?
+    let (definitions, matches) = if is_path {
+        let defs = items(
+            c,
+            "SELECT name,label,kind,path,line FROM nodes JOIN files ON files.id=nodes.file
+             WHERE instr(lower(path),lower(?1))>0
+             ORDER BY kind IN ('function','method','class','interface') DESC,path,line
+             LIMIT ?2 OFFSET ?3",
+            &key,
+            n,
+            offset,
+        )?;
+        let m: usize = c.query_row(
+            "SELECT count(*) FROM nodes JOIN files ON files.id=nodes.file WHERE instr(lower(path),lower(?1))>0",
+            [&key],
+            |r| r.get(0),
+        )?;
+        (defs, m)
+    } else if key.is_empty() {
+        let defs = items(
+            c,
+            "SELECT name,label,kind,path,line FROM nodes JOIN files ON files.id=nodes.file
+             WHERE ?1='' ORDER BY kind='function' DESC, length(name)>6 DESC,name,path,line LIMIT ?2 OFFSET ?3",
+            &key,
+            n,
+            offset,
+        )?;
+        let m: usize = c.query_row("SELECT count(*) FROM nodes", [], |r| r.get(0))?;
+        (defs, m)
     } else {
-        items(c, search, key, n, offset)?
-    };
-    let symbol = key.to_string();
-    let callers = items(
-        c,
-        "SELECT src,label,'caller',path,line FROM calls JOIN files ON files.id=calls.file
-       WHERE dst=?1 ORDER BY path,line LIMIT ?2 OFFSET ?3",
-        &symbol,
-        n,
-        offset,
-    )?;
-    let callees=items(c,"SELECT dst,dst,'callee',path,line FROM calls JOIN files ON files.id=calls.file
-       WHERE src=?1 ORDER BY dst IN ('map','filter','join','unwrap','clone','into','as_ref','collect','len','str','bool','getattr'),path,line LIMIT ?2 OFFSET ?3",&symbol,n,offset)?;
-    let count = |sql: &str, term: &str| c.query_row(sql, [term], |r| r.get::<_, usize>(0));
-    Ok(View {
-        matches: count(
+        let mut defs = items(
+            c,
+            "SELECT name,label,kind,path,line FROM nodes JOIN files ON files.id=nodes.file
+             WHERE instr(lower(name),lower(?1))>0
+             ORDER BY lower(name)=lower(?1) DESC, lower(name) LIKE lower(?1)||'%' DESC,
+                      kind IN ('function','method','class','interface') DESC, length(name), name, path, line
+             LIMIT ?2 OFFSET ?3",
+            &key,
+            200,
+            0,
+        )?;
+        let mut total_m: usize = c.query_row(
             "SELECT count(*) FROM nodes WHERE instr(lower(name),lower(?1))>0",
-            key,
-        )?,
-        incoming: count("SELECT count(*) FROM calls WHERE dst=?", &symbol)?,
-        outgoing: count("SELECT count(*) FROM calls WHERE src=?", &symbol)?,
+            [&key],
+            |r| r.get(0),
+        )?;
+        if defs.is_empty() {
+            let qnorm = norm_ident(&key);
+            if !qnorm.is_empty() {
+                let mut stmt = c.prepare(
+                    "SELECT name,label,kind,path,line FROM nodes JOIN files ON files.id=nodes.file",
+                )?;
+                let all_rows = stmt.query_map([], |r| {
+                    Ok(Item {
+                        name: r.get(0)?,
+                        label: r.get(1)?,
+                        kind: r.get(2)?,
+                        file: r.get(3)?,
+                        line: r.get(4)?,
+                        lines: Vec::new(),
+                    })
+                })?;
+                for r in all_rows.flatten() {
+                    if norm_ident(&r.name).contains(&qnorm) {
+                        defs.push(r);
+                    }
+                }
+                total_m = defs.len();
+            }
+        }
+        if let Some(ref qual) = qualifier {
+            let ql = qual.to_lowercase();
+            defs.sort_by_key(|d| {
+                let has_qual = d.label.to_lowercase().contains(&ql) || d.file.to_lowercase().contains(&ql);
+                std::cmp::Reverse(has_qual)
+            });
+        }
+        let end = (offset + n).min(defs.len());
+        let paged = if offset < defs.len() {
+            defs.drain(offset..end).collect()
+        } else {
+            Vec::new()
+        };
+        (paged, total_m)
+    };
+
+    let mut symbol = key.clone();
+    let fetch_calls = |sym: &str| -> Result<(Vec<Item>, Vec<Item>, usize, usize)> {
+        let callers = items(
+            c,
+            "SELECT src,label,'caller',path,line FROM calls JOIN files ON files.id=calls.file
+             WHERE dst=?1 ORDER BY path,line LIMIT ?2 OFFSET ?3",
+            sym,
+            n,
+            offset,
+        )?;
+        let callees = items(
+            c,
+            "SELECT dst,dst,'callee',path,line FROM calls JOIN files ON files.id=calls.file
+             WHERE src=?1 ORDER BY dst IN ('map','filter','join','unwrap','clone','into','as_ref','collect','len','str','bool','getattr'),path,line LIMIT ?2 OFFSET ?3",
+            sym,
+            n,
+            offset,
+        )?;
+        let inc: usize = c.query_row("SELECT count(*) FROM calls WHERE dst=?", [sym], |r| r.get(0))?;
+        let out: usize = c.query_row("SELECT count(*) FROM calls WHERE src=?", [sym], |r| r.get(0))?;
+        Ok((callers, callees, inc, out))
+    };
+
+    let (mut callers, mut callees, mut incoming, mut outgoing) = fetch_calls(&symbol)?;
+    if incoming == 0 && outgoing == 0 && !definitions.is_empty() {
+        let unique_names: Vec<&str> = {
+            let mut names = Vec::new();
+            for d in &definitions {
+                if !names.contains(&d.name.as_str()) {
+                    names.push(d.name.as_str());
+                }
+            }
+            names
+        };
+        let resolved = unique_names
+            .iter()
+            .copied()
+            .find(|name| name.eq_ignore_ascii_case(&symbol))
+            .or_else(|| (unique_names.len() == 1).then_some(unique_names[0]));
+        if let Some(res_name) = resolved {
+            if res_name != symbol {
+                symbol = res_name.to_string();
+                let res = fetch_calls(&symbol)?;
+                callers = res.0;
+                callees = res.1;
+                incoming = res.2;
+                outgoing = res.3;
+            }
+        }
+    }
+
+    Ok(View {
+        matches,
+        incoming,
+        outgoing,
         symbol,
         definitions,
         callers,
@@ -245,7 +389,7 @@ pub fn lookup(
         }
         None => root.to_owned(),
     };
-    let key = needle(q).map_err(|e| e.to_string())?;
+    let key = parse_query(q).map_err(|e| e.to_string())?.0;
     if key.is_empty() {
         return Err("Expected a symbol".into());
     }
@@ -256,7 +400,7 @@ pub fn lookup(
     };
     if let Ok(Some(stats)) = status(&id) {
         if target.canonicalize().ok().as_deref() == Some(Path::new(&stats.root)) {
-            if let Ok(v) = view(&id, key, 6, 0) {
+            if let Ok(v) = view(&id, &key, 6, 0) {
                 let text = if locations_current(&target, &id, &v).unwrap_or(false) {
                     render(&v, true)
                 } else {
@@ -268,7 +412,7 @@ pub fn lookup(
             }
         }
     }
-    let hits = engine::matching(&target, key);
+    let hits = engine::matching(&target, &key);
     if hits.is_empty() {
         return Ok(String::new());
     }
@@ -279,7 +423,7 @@ pub fn lookup(
         for p in rows {
             insert(&c, p, "")?;
         }
-        let mut text = render(&query_db(&c, key, 6, 0)?, false);
+        let mut text = render(&query_db(&c, &key, 6, 0)?, false);
         if hits.len() > 80 && !text.is_empty() {
             text.push_str(&format!(
                 "Partial: first 80 of {} files. Run aimem code index.\n",
@@ -307,7 +451,7 @@ pub fn lookup(
 pub fn impact(id: &str, q: &str, tests: bool, limit: usize) -> Result<Vec<String>> {
     let c = read(&storage::path(id))?;
     let mut seen = HashSet::new();
-    let mut queue = VecDeque::from([(needle(q)?.to_owned(), 0)]);
+    let mut queue = VecDeque::from([(parse_query(q)?.0, 0)]);
     let mut lines = Vec::new();
     while let Some((name, depth)) = queue.pop_front() {
         if depth >= 3 || !seen.insert(name.to_lowercase()) {

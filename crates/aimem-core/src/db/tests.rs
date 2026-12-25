@@ -207,3 +207,75 @@ fn analytics_computes_counts_and_context_budget() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn query_relaxation_supersedes_merge_and_index_mode() {
+    let dir = std::env::temp_dir().join(format!("aimem_new_test_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = Database::open(&dir.join("test.db")).unwrap();
+    db.ensure_project("local/q", "q", None).unwrap();
+
+    // 1. Tokenization & camelCase / snake_case / RU multi-word alias
+    let toks = crate::context::tokenize_query("how does searchMemories handle часовой пояс?");
+    assert!(toks.contains(&"search".to_string()));
+    assert!(toks.contains(&"memories".to_string()));
+    assert!(toks.contains(&"timezone".to_string()));
+
+    // 2. AND -> OR relaxation
+    let m1 = db
+        .add_memory("local/q", "arch", "Google Drive sync uses SHA-256 snapshot hash", "sync", "claude")
+        .unwrap();
+    let m2 = db
+        .add_memory("local/q", "bug", "Old sync bug before snapshot hash", "sync", "claude")
+        .unwrap();
+    let res = db
+        .search_memories_with_options("синхронизация nonexistent_term_xyz", Some("local/q"), 10, &SearchOptions::default())
+        .unwrap();
+    assert!(res.relaxed);
+    assert!(!res.memories.is_empty());
+
+    // 3. Supersede & merge
+    let entry = InboxEntry::new(
+        "local/q".into(),
+        "decision".into(),
+        "Use unified Drive snapshot hash v2".into(),
+        "sync".into(),
+        "claude".into(),
+    );
+    let (m3, created, sup) = db
+        .add_entry_with_supersedes(&entry, &[m2.id[..8].to_string()])
+        .unwrap();
+    assert!(created);
+    assert_eq!(sup.len(), 1);
+    let m2_after = db.get_memory(&m2.id).unwrap().unwrap();
+    assert!(crate::context::inactive(&m2_after));
+
+    let merged = db
+        .merge_memories(&m3.id[..8], &[m1.id[..8].to_string()], None, None, Some("importance:5"), false)
+        .unwrap();
+    assert!(merged.tags.contains("importance:5"));
+    assert!(crate::context::inactive(&db.get_memory(&m1.id).unwrap().unwrap()));
+
+    // 4. Compact #id8 & Index mode & Consolidation packet
+    let proj = db.get_project("local/q").unwrap().unwrap();
+    let preview = crate::context::render_with_options(
+        &proj,
+        vec![],
+        db.list_memories(Some("local/q"), 100).unwrap(),
+        "snapshot",
+        20,
+        12000,
+        &crate::context::RenderOptions {
+            mode: crate::context::RenderMode::Compact,
+            strict_query: true,
+            ..Default::default()
+        },
+    );
+    assert!(preview.rendered.contains(&format!("#{}", &m3.id[..8])));
+
+    let packet = db.consolidation_packet("local/q", 12000).unwrap();
+    assert_eq!(packet.active_count, 1);
+    assert_eq!(packet.inactive_items.len(), 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

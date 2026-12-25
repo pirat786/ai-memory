@@ -21,6 +21,31 @@
 - `ui/` — интерфейс приложения (`index.html`).
 - `docs/` — сайт для GitHub Pages, Privacy Policy и Terms of Service.
 
+## Быстрая установка (только CLI, без интерфейса)
+
+Устанавливает `aimem` CLI, прописывает `PATH`, инициализирует SQLite и настраивает правила/хуки для агентов без зависимостей Tauri/WebKit/GTK:
+
+**Linux / macOS:**
+```bash
+curl -fsSL https://raw.githubusercontent.com/pirat786/ai-memory/main/scripts/install.sh | bash
+```
+
+**Windows (PowerShell):**
+```powershell
+irm https://raw.githubusercontent.com/pirat786/ai-memory/main/scripts/install.ps1 | iex
+```
+
+**Локальная сборка из репозитория (только CLI):**
+```bash
+# Linux / macOS
+bash scripts/install.sh --from-source
+```
+```powershell
+# Windows
+.\scripts\install.ps1 -FromSource
+```
+Либо вручную: `cargo build --release -p aimem-cli`, затем `target/release/aimem setup`.
+
 ## Сборка
 
 ```powershell

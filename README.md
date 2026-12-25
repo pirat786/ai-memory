@@ -21,6 +21,31 @@ Unified local-first memory for AI coding agents (**Antigravity**, **Claude Code*
 - `ui/` — desktop frontend (`index.html`).
 - `docs/` — GitHub Pages landing page, Privacy Policy, and Terms of Service.
 
+## Quick Install (CLI-only, no GUI)
+
+Install only `aimem` CLI, configure `PATH`, initialize SQLite, and wire agent rules/hooks automatically (without Tauri/WebKit/GTK dependencies):
+
+**Linux / macOS:**
+```bash
+curl -fsSL https://raw.githubusercontent.com/pirat786/ai-memory/main/scripts/install.sh | bash
+```
+
+**Windows (PowerShell):**
+```powershell
+irm https://raw.githubusercontent.com/pirat786/ai-memory/main/scripts/install.ps1 | iex
+```
+
+**From a local checkout (CLI-only):**
+```bash
+# Linux / macOS
+bash scripts/install.sh --from-source
+```
+```powershell
+# Windows
+.\scripts\install.ps1 -FromSource
+```
+Or manually: `cargo build --release -p aimem-cli` and then `target/release/aimem setup`.
+
 ## Build from Source
 
 ```powershell

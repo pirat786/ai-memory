@@ -9,14 +9,67 @@ pub struct Health {
     pub inactive: usize,
     pub empty: usize,
     pub missing_summary: usize,
+    pub duplicate_groups: usize,
+    pub stale_bugs: usize,
+    pub over_budget_projects: Vec<(String, usize)>,
     pub candidates: Vec<(String, String)>,
     pub links: HashMap<String, String>,
+}
+
+#[derive(Serialize, Default)]
+pub struct ConsolidationItem {
+    pub id: String,
+    pub kind: String,
+    pub chars: usize,
+    pub snippet: String,
+    pub tags: String,
+}
+
+#[derive(Serialize, Default)]
+pub struct NearCluster {
+    pub similarity: f64,
+    pub items: Vec<ConsolidationItem>,
+}
+
+#[derive(Serialize, Default)]
+pub struct ConsolidationPacket {
+    pub project_id: String,
+    pub active_count: usize,
+    pub active_chars: usize,
+    pub budget_chars: usize,
+    pub missing_summary: bool,
+    pub duplicate_groups: Vec<DuplicateGroup>,
+    pub near_clusters: Vec<NearCluster>,
+    pub oversized: Vec<ConsolidationItem>,
+    pub stale_bugs: Vec<ConsolidationItem>,
+    pub inactive_items: Vec<ConsolidationItem>,
 }
 
 impl Database {
     pub fn health(&self) -> Result<Health> {
         let projects = self.list_projects_with_counts()?;
         let memories = self.list_all_active_memories()?;
+        let budget = load_config().context_max_chars;
+        let mut proj_chars: HashMap<String, usize> = HashMap::new();
+        let mut stale_bugs = 0usize;
+        for m in &memories {
+            *proj_chars.entry(m.project_id.clone()).or_insert(0) += m.content.chars().count();
+            if m.kind == "bug"
+                && !crate::context::inactive(m)
+                && !crate::context::tags(m).any(|t| t == "pinned")
+                && chrono::DateTime::parse_from_rfc3339(&m.updated_at)
+                    .map(|dt| (Utc::now() - dt.with_timezone(&Utc)).num_days() > 30)
+                    .unwrap_or(false)
+            {
+                stale_bugs += 1;
+            }
+        }
+        let mut over_budget: Vec<(String, usize)> = proj_chars
+            .into_iter()
+            .filter(|(_, chars)| budget > 0 && *chars > budget)
+            .collect();
+        over_budget.sort_by(|a, b| b.1.cmp(&a.1));
+
         let mut report = Health {
             active: memories.len(),
             untagged: memories.iter().filter(|m| m.tags.trim().is_empty()).count(),
@@ -33,6 +86,9 @@ impl Database {
                 .iter()
                 .filter(|(p, _)| p.summary.trim().is_empty())
                 .count(),
+            duplicate_groups: self.find_duplicates(None)?.len(),
+            stale_bugs,
+            over_budget_projects: over_budget,
             links: load_config().context_links,
             ..Default::default()
         };
@@ -50,6 +106,113 @@ impl Database {
             }
         }
         Ok(report)
+    }
+
+    pub fn consolidation_packet(
+        &self,
+        project_id: &str,
+        max_chars: usize,
+    ) -> Result<ConsolidationPacket> {
+        let proj = self.get_project(project_id)?;
+        let missing_summary = proj
+            .as_ref()
+            .is_none_or(|p| p.summary.trim().is_empty());
+        let all = self.list_memories(Some(project_id), i64::MAX as usize)?;
+        let active_items: Vec<&Memory> = all
+            .iter()
+            .filter(|m| !crate::context::inactive(m))
+            .collect();
+        let active_chars: usize = active_items
+            .iter()
+            .map(|m| m.content.chars().count())
+            .sum();
+
+        let to_item = |m: &Memory| ConsolidationItem {
+            id: m.id.get(..8).unwrap_or(&m.id).to_string(),
+            kind: m.kind.clone(),
+            chars: m.content.chars().count(),
+            snippet: m.content.chars().take(160).collect(),
+            tags: m.tags.clone(),
+        };
+
+        let oversized: Vec<ConsolidationItem> = active_items
+            .iter()
+            .filter(|m| m.content.chars().count() > 700)
+            .map(|m| to_item(m))
+            .collect();
+
+        let stale_bugs: Vec<ConsolidationItem> = active_items
+            .iter()
+            .filter(|m| {
+                m.kind == "bug"
+                    && !crate::context::tags(m).any(|t| t == "pinned")
+                    && chrono::DateTime::parse_from_rfc3339(&m.updated_at)
+                        .map(|dt| (Utc::now() - dt.with_timezone(&Utc)).num_days() > 30)
+                        .unwrap_or(false)
+            })
+            .map(|m| to_item(m))
+            .collect();
+
+        let inactive_items: Vec<ConsolidationItem> = all
+            .iter()
+            .filter(|m| crate::context::inactive(m))
+            .map(to_item)
+            .collect();
+
+        let duplicate_groups = self.find_duplicates(Some(project_id))?;
+        let mut dup_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for g in &duplicate_groups {
+            for m in &g.memories {
+                dup_ids.insert(m.id.clone());
+            }
+        }
+
+        let tokenized: Vec<(&Memory, std::collections::HashSet<String>)> = active_items
+            .iter()
+            .filter(|m| !dup_ids.contains(&m.id))
+            .map(|m| (*m, crate::db::search::content_tokens(&m.content)))
+            .filter(|(_, t)| t.len() >= 4)
+            .collect();
+        let mut near_clusters = Vec::new();
+        let mut used = std::collections::HashSet::new();
+        for i in 0..tokenized.len() {
+            if used.contains(&i) {
+                continue;
+            }
+            let mut cluster = vec![to_item(tokenized[i].0)];
+            let mut max_sim = 0.0f64;
+            for j in (i + 1)..tokenized.len() {
+                if used.contains(&j) {
+                    continue;
+                }
+                let sim = crate::db::search::jaccard_similarity(&tokenized[i].1, &tokenized[j].1);
+                if (0.40..0.72).contains(&sim) {
+                    used.insert(j);
+                    max_sim = max_sim.max(sim);
+                    cluster.push(to_item(tokenized[j].0));
+                }
+            }
+            if cluster.len() > 1 {
+                used.insert(i);
+                near_clusters.push(NearCluster {
+                    similarity: (max_sim * 100.0).round() / 100.0,
+                    items: cluster,
+                });
+            }
+        }
+
+        Ok(ConsolidationPacket {
+            project_id: project_id.to_string(),
+            active_count: active_items.len(),
+            active_chars,
+            budget_chars: if max_chars == 0 { 12_000 } else { max_chars },
+            missing_summary,
+            duplicate_groups,
+            near_clusters,
+            oversized,
+            stale_bugs,
+            inactive_items,
+        })
     }
 
     pub fn backup(&self, kind: &str) -> Result<PathBuf> {

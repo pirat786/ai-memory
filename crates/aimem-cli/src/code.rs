@@ -53,11 +53,11 @@ pub struct Query {
 }
 
 fn print_json<T: serde::Serialize>(value: &T) {
-    println!("{}", serde_json::to_string_pretty(value).unwrap());
+    println!("{}", serde_json::to_string(value).unwrap());
 }
 
-pub fn run(action: Action) -> aimem_core::db::Result<()> {
-    let project = detect_project(None);
+pub fn run(action: Action, cwd: Option<&std::path::Path>) -> aimem_core::db::Result<()> {
+    let project = detect_project(cwd);
     let id = &project.id;
     match &action {
         Action::Index { rebuild } => print_json(&graph::index(&project.root_path, id, *rebuild)?),
@@ -103,6 +103,21 @@ pub fn run(action: Action) -> aimem_core::db::Result<()> {
                 let rows = &rows[q.offset.min(rows.len())..];
                 if q.json {
                     print_json(&rows);
+                } else if rows.is_empty() {
+                    let kind_label = if matches!(action, Action::Tests(_)) {
+                        "tests"
+                    } else {
+                        "impact callers"
+                    };
+                    println!("0 {kind_label} for '{}'.", q.symbol);
+                    if let Ok(view) = graph::view(id, &q.symbol, 5, 0) {
+                        if !view.definitions.is_empty() {
+                            println!("Matching definitions:");
+                            for d in view.definitions.iter().take(5) {
+                                println!("  {} {}  {}:{}", d.kind, d.label, d.file, d.line);
+                            }
+                        }
+                    }
                 } else {
                     for row in rows {
                         println!("{row}");
@@ -111,13 +126,21 @@ pub fn run(action: Action) -> aimem_core::db::Result<()> {
                 return Ok(());
             }
             let view = graph::view(id, &q.symbol, n, q.offset)?;
-            let (rows, total) = match action {
-                Action::Callers(_) => (view.callers, view.incoming),
-                Action::Callees(_) => (view.callees, view.outgoing),
-                _ => (view.definitions, view.matches),
+            let (rows, total, label) = match action {
+                Action::Callers(_) => (view.callers, view.incoming, "callers"),
+                Action::Callees(_) => (view.callees, view.outgoing, "callees"),
+                _ => (view.definitions.clone(), view.matches, "definitions"),
             };
             if q.json {
-                print_json(&serde_json::json!({"total":total,"items":rows}));
+                print_json(&serde_json::json!({"symbol":view.symbol,"total":total,"items":rows}));
+            } else if rows.is_empty() {
+                println!("0 {label} for '{}'.", q.symbol);
+                if !matches!(action, Action::Find(_)) && !view.definitions.is_empty() {
+                    println!("Matching definitions (retry with exact name):");
+                    for d in view.definitions.iter().take(5) {
+                        println!("  {} {}  {}:{}", d.kind, d.label, d.file, d.line);
+                    }
+                }
             } else {
                 for row in &rows {
                     println!("{} {}  {}:{}", row.kind, row.label, row.file, row.line);

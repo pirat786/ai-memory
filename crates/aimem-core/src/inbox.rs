@@ -359,33 +359,130 @@ impl MemoryMirror {
         project_id: Option<&str>,
         limit: usize,
     ) -> Vec<Memory> {
+        self.search_memories_with_options(
+            query,
+            project_id,
+            limit,
+            &crate::db::SearchOptions::default(),
+        )
+        .memories
+    }
+
+    pub fn search_memories_with_options(
+        &self,
+        query: &str,
+        project_id: Option<&str>,
+        limit: usize,
+        opts: &crate::db::SearchOptions,
+    ) -> crate::db::SearchResult {
         let trimmed = query.trim();
+        let filter_meta = |m: &Memory| -> bool {
+            if !opts.include_inactive && crate::context::inactive(m) {
+                return false;
+            }
+            if let Some(ref k) = opts.kind {
+                if !k.trim().is_empty() && !m.kind.eq_ignore_ascii_case(k.trim()) {
+                    return false;
+                }
+            }
+            if let Some(ref t) = opts.tag {
+                let tf = t.trim().to_lowercase();
+                if !tf.is_empty()
+                    && !crate::context::tags(m)
+                        .any(|tag| tag.to_lowercase() == tf || tag.to_lowercase().contains(&tf))
+                {
+                    return false;
+                }
+            }
+            true
+        };
+
         if trimmed.is_empty() {
-            return self.list_memories(project_id, limit);
+            let mut items: Vec<Memory> = self
+                .memories
+                .iter()
+                .filter(|m| project_id.is_none_or(|pid| m.project_id == pid))
+                .filter(|m| filter_meta(m))
+                .cloned()
+                .collect();
+            items.truncate(limit);
+            return crate::db::SearchResult {
+                memories: items,
+                relaxed: false,
+                matched_terms: 0,
+                total_terms: 0,
+            };
         }
-        let tokens: Vec<String> = trimmed
-            .split_whitespace()
-            .map(|t| t.to_lowercase())
-            .collect();
-        self.memories
+
+        let tokens = crate::context::tokenize_query(trimmed);
+        let total_terms = tokens.len();
+        let candidates: Vec<&Memory> = self
+            .memories
             .iter()
             .filter(|m| {
                 project_id.is_none_or(|pid| m.project_id == pid || m.project_id == "global")
             })
-            .filter(|m| {
-                let hay_content = m.content.to_lowercase();
-                let hay_tags = m.tags.to_lowercase();
-                let hay_kind = m.kind.to_lowercase();
-                tokens.iter().all(|tok| {
-                    let matches = |v: &str| {
-                        hay_content.contains(v) || hay_tags.contains(v) || hay_kind.contains(v)
-                    };
-                    matches(tok) || crate::context::alias(tok).is_some_and(matches)
+            .filter(|m| filter_meta(m))
+            .collect();
+
+        let matches_tok = |m: &Memory, tok: &str| -> bool {
+            let hay_content = m.content.to_lowercase();
+            let hay_tags = m.tags.to_lowercase();
+            let hay_kind = m.kind.to_lowercase();
+            let has = |v: &str| hay_content.contains(v) || hay_tags.contains(v) || hay_kind.contains(v);
+            has(tok) || crate::context::alias(tok).is_some_and(has)
+        };
+
+        let mut strict: Vec<Memory> = candidates
+            .iter()
+            .filter(|m| tokens.iter().all(|tok| matches_tok(m, tok)))
+            .map(|m| (*m).clone())
+            .collect();
+        if !strict.is_empty() {
+            strict.sort_by_cached_key(|m| {
+                let (score, hits) = crate::context::score_memory(m, trimmed, &tokens, &[], None);
+                std::cmp::Reverse((hits, score))
+            });
+            strict.truncate(limit);
+            return crate::db::SearchResult {
+                memories: strict,
+                relaxed: false,
+                matched_terms: total_terms,
+                total_terms,
+            };
+        }
+
+        if tokens.len() > 1 {
+            let mut relaxed: Vec<(usize, i32, Memory)> = candidates
+                .iter()
+                .filter_map(|m| {
+                    let (score, hits) = crate::context::score_memory(m, trimmed, &tokens, &[], None);
+                    if hits > 0 {
+                        Some((hits, score, (*m).clone()))
+                    } else {
+                        None
+                    }
                 })
-            })
-            .take(limit)
-            .cloned()
-            .collect()
+                .collect();
+            if !relaxed.is_empty() {
+                relaxed.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+                let max_hits = relaxed[0].0;
+                let memories = relaxed.into_iter().take(limit).map(|(_, _, m)| m).collect();
+                return crate::db::SearchResult {
+                    memories,
+                    relaxed: true,
+                    matched_terms: max_hits.min(total_terms),
+                    total_terms,
+                };
+            }
+        }
+
+        crate::db::SearchResult {
+            memories: Vec::new(),
+            relaxed: false,
+            matched_terms: 0,
+            total_terms,
+        }
     }
 }
 

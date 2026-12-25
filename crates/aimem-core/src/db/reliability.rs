@@ -207,7 +207,22 @@ fn status_and_expiry_change_selection_without_erasing_history() {
     }
     db.add_memory("local/demo", "note", "future", "expires:2999-12-31", "test")
         .unwrap();
-    assert_eq!(db.search_memories("legacy", None, 20).unwrap().len(), 5);
+    assert_eq!(db.search_memories("legacy", None, 20).unwrap().len(), 0);
+    assert_eq!(
+        db.search_memories_with_options(
+            "legacy",
+            None,
+            20,
+            &crate::db::SearchOptions {
+                include_inactive: true,
+                ..Default::default()
+            }
+        )
+        .unwrap()
+        .memories
+        .len(),
+        5
+    );
     let p = db.build_context_preview("local/demo", 12000).unwrap();
     assert_eq!(p.omitted_count, 5);
     assert!(p.rendered.contains("future"));

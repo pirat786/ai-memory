@@ -32,6 +32,10 @@ pub struct AppConfig {
     pub graph_limit_mib: u64,
     pub context_links: HashMap<String, String>,
     pub last_snapshot_hash: Option<String>,
+    #[serde(default)]
+    pub aliases: HashMap<String, String>,
+    #[serde(default)]
+    pub last_consolidated_at: Option<String>,
     #[serde(skip)]
     pub loaded_hash: Option<Vec<u8>>,
 }
@@ -58,6 +62,8 @@ impl Default for AppConfig {
             last_snapshot_hash: None,
             graph_limit_mib: 256,
             context_links: HashMap::new(),
+            aliases: HashMap::new(),
+            last_consolidated_at: None,
             loaded_hash: None,
         }
     }

@@ -129,6 +129,8 @@ pub struct ContextPreview {
     pub project_used_chars: usize,
     pub omitted_count: usize,
     pub truncated_count: usize,
+    #[serde(default)]
+    pub query_hits: usize,
     pub entries: Vec<ContextPreviewEntry>,
 }
 
@@ -144,7 +146,8 @@ mod analytics;
 mod maintenance;
 mod search;
 mod snapshot;
-pub use maintenance::Health;
+pub use maintenance::{ConsolidationPacket, Health};
+pub use search::{SearchOptions, SearchResult};
 
 pub struct Database {
     conn: Connection,
@@ -461,22 +464,39 @@ impl Database {
     }
 
     pub fn find_active_duplicate(&self, project_id: &str, content: &str) -> Result<Option<Memory>> {
-        self.conn
-            .query_row(
-                "SELECT id, project_id, kind, content, tags, source_agent, created_at, updated_at, deleted_at
-                 FROM memories
-                 WHERE deleted_at IS NULL AND project_id = ?1 AND TRIM(content) = ?2
-                 LIMIT 1",
-                params![project_id, content.trim()],
-                row_to_memory,
-            )
-            .optional()
-            .map_err(DbError::from)
+        Self::find_active_duplicate_conn(&self.conn, project_id, content)
+    }
+
+    fn find_active_duplicate_conn(
+        conn: &Connection,
+        project_id: &str,
+        content: &str,
+    ) -> Result<Option<Memory>> {
+        let target = normalize_ws_lower(content);
+        if target.is_empty() {
+            return Ok(None);
+        }
+        let mut stmt = conn.prepare(
+            "SELECT id, project_id, kind, content, tags, source_agent, created_at, updated_at, deleted_at
+             FROM memories
+             WHERE deleted_at IS NULL AND project_id = ?1
+             ORDER BY updated_at DESC",
+        )?;
+        let mut rows = stmt.query_map(params![project_id], row_to_memory)?;
+        for row in rows.by_ref() {
+            let m = row?;
+            if normalize_ws_lower(&m.content) == target {
+                return Ok(Some(m));
+            }
+        }
+        Ok(None)
     }
 
     pub fn add_entry_dedup(&self, entry: &InboxEntry) -> Result<(Memory, bool)> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        if let Some(existing) = self.find_active_duplicate(&entry.project_id, &entry.content)? {
+        if let Some(existing) =
+            Self::find_active_duplicate_conn(&tx, &entry.project_id, &entry.content)?
+        {
             return Ok((existing, false));
         }
         let inserted = Self::insert_entry(&tx, entry)?;
@@ -488,6 +508,51 @@ impl Database {
         )?;
         tx.commit()?;
         Ok((memory, inserted))
+    }
+
+    pub fn add_entry_with_supersedes(
+        &self,
+        entry: &InboxEntry,
+        supersedes: &[String],
+    ) -> Result<(Memory, bool, Vec<String>)> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let mut resolved_ids = Vec::new();
+        for prefix in supersedes {
+            let Some(full_id) = Self::resolve_active_memory_id_conn(&tx, prefix)? else {
+                return Err(DbError::InvalidInput(format!(
+                    "Superseded memory not found: {prefix}"
+                )));
+            };
+            resolved_ids.push(full_id);
+        }
+
+        let (memory, created) = if let Some(existing) =
+            Self::find_active_duplicate_conn(&tx, &entry.project_id, &entry.content)?
+        {
+            (existing, false)
+        } else {
+            let inserted = Self::insert_entry(&tx, entry)?;
+            let mem = tx.query_row(
+                "SELECT id, project_id, kind, content, tags, source_agent, created_at, updated_at, deleted_at
+                 FROM memories WHERE id = ?1",
+                [&entry.id],
+                row_to_memory,
+            )?;
+            (mem, inserted)
+        };
+
+        let tag = format!("superseded_by:{}", memory.id.get(..8).unwrap_or(&memory.id));
+        let mut superseded_ids = Vec::new();
+        for old_id in resolved_ids {
+            if old_id == memory.id {
+                continue;
+            }
+            if Self::append_tag_conn(&tx, &old_id, &tag)?.is_some() {
+                superseded_ids.push(old_id);
+            }
+        }
+        tx.commit()?;
+        Ok((memory, created, superseded_ids))
     }
 
     pub fn add_entry(&self, entry: &InboxEntry) -> Result<Memory> {
@@ -504,6 +569,10 @@ impl Database {
             [&entry.id],
         )?;
         if accepted == 0 {
+            return Ok(false);
+        }
+        if Self::find_active_duplicate_conn(&tx, &entry.project_id, &entry.content)?.is_some() {
+            tx.commit()?;
             return Ok(false);
         }
 
@@ -589,12 +658,15 @@ impl Database {
     }
 
     fn resolve_active_memory_id(&self, id_or_prefix: &str) -> Result<Option<String>> {
+        Self::resolve_active_memory_id_conn(&self.conn, id_or_prefix)
+    }
+
+    fn resolve_active_memory_id_conn(conn: &Connection, id_or_prefix: &str) -> Result<Option<String>> {
         let trimmed = id_or_prefix.trim();
         if trimmed.is_empty() {
             return Ok(None);
         }
-        let exact: Option<String> = self
-            .conn
+        let exact: Option<String> = conn
             .query_row(
                 "SELECT id FROM memories WHERE id = ?1 AND deleted_at IS NULL",
                 params![trimmed],
@@ -610,7 +682,7 @@ impl Database {
             ));
         }
         let pattern = format!("{}%", escape_like(trimmed));
-        let mut stmt = self.conn.prepare(
+        let mut stmt = conn.prepare(
             "SELECT id FROM memories WHERE deleted_at IS NULL AND id LIKE ?1 ESCAPE '\\' LIMIT 5",
         )?;
         let matches: Vec<String> = stmt
@@ -626,6 +698,154 @@ impl Database {
                 matches.iter().map(|s| s.get(..8).unwrap_or(s)).collect::<Vec<_>>().join(", ")
             ))),
         }
+    }
+
+    pub fn get_memory_by_prefix(&self, id_or_prefix: &str) -> Result<Option<Memory>> {
+        let Some(full_id) = self.resolve_active_memory_id(id_or_prefix)? else {
+            return Ok(None);
+        };
+        self.get_memory(&full_id)
+    }
+
+    fn append_tag_conn(conn: &Connection, id: &str, new_tag: &str) -> Result<Option<Memory>> {
+        let mem: Option<Memory> = conn
+            .query_row(
+                "SELECT id, project_id, kind, content, tags, source_agent, created_at, updated_at, deleted_at
+                 FROM memories WHERE id = ?1 AND deleted_at IS NULL",
+                params![id],
+                row_to_memory,
+            )
+            .optional()?;
+        let Some(mem) = mem else {
+            return Ok(None);
+        };
+        let tag_clean = new_tag.trim();
+        if tag_clean.is_empty() {
+            return Ok(Some(mem));
+        }
+        let mut parts: Vec<String> = mem
+            .tags
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let already = parts.iter().any(|p| {
+            p.split_whitespace().any(|t| t == tag_clean)
+        });
+        if !already {
+            parts.push(tag_clean.to_string());
+        }
+        let merged_tags = parts.join(", ");
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "UPDATE memories SET tags = ?1, updated_at = ?2 WHERE id = ?3 AND deleted_at IS NULL",
+            params![merged_tags, now, id],
+        )?;
+        conn.query_row(
+            "SELECT id, project_id, kind, content, tags, source_agent, created_at, updated_at, deleted_at
+             FROM memories WHERE id = ?1",
+            params![id],
+            row_to_memory,
+        )
+        .optional()
+        .map_err(DbError::from)
+    }
+
+    pub fn append_tag_by_prefix(&self, id_or_prefix: &str, tag: &str) -> Result<Option<Memory>> {
+        let Some(full_id) = self.resolve_active_memory_id(id_or_prefix)? else {
+            return Ok(None);
+        };
+        Self::append_tag_conn(&self.conn, &full_id, tag)
+    }
+
+    pub fn merge_memories(
+        &self,
+        target_prefix: &str,
+        source_prefixes: &[String],
+        content: Option<&str>,
+        kind: Option<&str>,
+        extra_tags: Option<&str>,
+        delete_sources: bool,
+    ) -> Result<Memory> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let Some(target_id) = Self::resolve_active_memory_id_conn(&tx, target_prefix)? else {
+            return Err(DbError::InvalidInput(format!(
+                "Target memory not found: {target_prefix}"
+            )));
+        };
+        let mut source_ids = Vec::new();
+        for sp in source_prefixes {
+            let Some(sid) = Self::resolve_active_memory_id_conn(&tx, sp)? else {
+                return Err(DbError::InvalidInput(format!(
+                    "Source memory not found: {sp}"
+                )));
+            };
+            if sid != target_id && !source_ids.contains(&sid) {
+                source_ids.push(sid);
+            }
+        }
+        if source_ids.is_empty() {
+            return Err(DbError::InvalidInput(
+                "Provide at least one distinct source memory ID to merge.".into(),
+            ));
+        }
+
+        let load = |id: &str| -> Result<Memory> {
+            tx.query_row(
+                "SELECT id, project_id, kind, content, tags, source_agent, created_at, updated_at, deleted_at
+                 FROM memories WHERE id = ?1",
+                params![id],
+                row_to_memory,
+            )
+            .map_err(DbError::from)
+        };
+
+        let target = load(&target_id)?;
+        let mut tag_list: Vec<String> = Vec::new();
+        let mut push_tags = |raw: &str| {
+            for t in raw.split([',', ' ']).map(str::trim).filter(|s| !s.is_empty()) {
+                if !tag_list.iter().any(|x| x == t) {
+                    tag_list.push(t.to_string());
+                }
+            }
+        };
+        push_tags(&target.tags);
+        let mut combined_content = target.content.clone();
+        for sid in &source_ids {
+            let src = load(sid)?;
+            push_tags(&src.tags);
+            if content.is_none() && !combined_content.contains(src.content.trim()) {
+                combined_content.push_str("\n");
+                combined_content.push_str(src.content.trim());
+            }
+        }
+        if let Some(et) = extra_tags {
+            push_tags(et);
+        }
+
+        let final_content = content.map(str::trim).unwrap_or(combined_content.trim());
+        let final_kind = kind.map(normalize_kind).unwrap_or(target.kind);
+        let final_tags = tag_list.join(", ");
+        let now = Utc::now().to_rfc3339();
+        tx.execute(
+            "UPDATE memories SET kind = ?1, content = ?2, tags = ?3, updated_at = ?4 WHERE id = ?5",
+            params![final_kind, final_content, final_tags, now, target_id],
+        )?;
+
+        let sup_tag = format!("superseded_by:{}", target_id.get(..8).unwrap_or(&target_id));
+        for sid in &source_ids {
+            if delete_sources {
+                tx.execute(
+                    "UPDATE memories SET deleted_at = ?1, updated_at = ?1 WHERE id = ?2 AND deleted_at IS NULL",
+                    params![now, sid],
+                )?;
+            } else {
+                Self::append_tag_conn(&tx, sid, &sup_tag)?;
+            }
+        }
+        let updated = load(&target_id)?;
+        tx.commit()?;
+        Ok(updated)
     }
 
     pub fn update_memory_by_prefix(
@@ -784,6 +1004,13 @@ impl Database {
         tx.commit()?;
         Ok(count)
     }
+}
+
+fn normalize_ws_lower(raw: &str) -> String {
+    raw.split_whitespace()
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn escape_like(raw: &str) -> String {

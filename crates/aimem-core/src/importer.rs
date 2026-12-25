@@ -303,7 +303,7 @@ fn resolve_claude_project_folder(encoded: &str) -> Option<(String, String, Optio
     if encoded.contains("scratch-workspaces") || encoded.contains("AppData-") {
         return None;
     }
-    if let Some(candidate) = decode_windows_claude_path(encoded) {
+    if let Some(candidate) = decode_claude_path(encoded) {
         if candidate.is_dir() {
             let detected = detect_project(Some(&candidate));
             return Some((detected.id, detected.name, detected.git_remote));
@@ -311,6 +311,27 @@ fn resolve_claude_project_folder(encoded: &str) -> Option<(String, String, Optio
     }
     // Skip projects that no longer exist on disk
     None
+}
+
+fn decode_claude_path(encoded: &str) -> Option<PathBuf> {
+    decode_windows_claude_path(encoded).or_else(|| decode_posix_claude_path(encoded))
+}
+
+fn decode_posix_claude_path(encoded: &str) -> Option<PathBuf> {
+    let rest = encoded.strip_prefix('-')?;
+    if rest.is_empty() {
+        return None;
+    }
+    let mut cur = PathBuf::from("/");
+    for part in rest.split('-').filter(|s| !s.is_empty()) {
+        cur.push(part);
+    }
+    if cur.is_dir() {
+        Some(cur)
+    } else {
+        let joined = PathBuf::from(format!("/{}", rest.replace('-', "/")));
+        joined.is_dir().then_some(joined)
+    }
 }
 
 fn decode_windows_claude_path(encoded: &str) -> Option<PathBuf> {
@@ -405,14 +426,6 @@ fn import_markdown_file(
         return Ok(());
     }
 
-    let body_capped: String = if body_trimmed.chars().count() > 1500 {
-        let mut s: String = body_trimmed.chars().take(1500).collect();
-        s.push_str("\n...(truncated)");
-        s
-    } else {
-        body_trimmed.to_string()
-    };
-
     ctx.db
         .ensure_project(project_id, project_name, git_remote)
         .map_err(|e| e.to_string())?;
@@ -431,24 +444,78 @@ fn import_markdown_file(
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("memory.md");
+    let title_prefix = fm_title.as_deref().map(|t| format!("[{t}] ({file_label})")).unwrap_or_else(|| format!("[{file_label}]"));
 
-    let content = if let Some(title) = fm_title {
-        format!("[{title}] ({file_label})\n{body_capped}")
-    } else {
-        format!("[{file_label}]\n{body_capped}")
-    };
-
-    if ctx.is_duplicate(project_id, &content)? {
-        ctx.report.memories_skipped_duplicate += 1;
-        return Ok(());
-    }
-
-    ctx.db
-        .add_memory(project_id, &kind, &content, "imported", source_agent)
+    let existing = ctx
+        .db
+        .list_memories(Some(project_id), 10000)
         .map_err(|e| e.to_string())?;
-    ctx.report.memories_imported += 1;
-    ctx.touched_projects.insert(project_id.to_string());
+
+    let sections = split_markdown_sections(body_trimmed, 650);
+    for (idx, section) in sections.iter().enumerate() {
+        let source_tag = if sections.len() == 1 {
+            format!("source_file:{file_label}")
+        } else {
+            format!("source_file:{file_label}#{}", idx + 1)
+        };
+        let content = format!("{title_prefix}\n{section}");
+        if let Some(prev) = existing.iter().find(|m| {
+            crate::context::tags(m).any(|t| t == source_tag)
+        }) {
+            if prev.content.trim() == content.trim() {
+                ctx.report.memories_skipped_duplicate += 1;
+                continue;
+            }
+            ctx.db
+                .update_memory(&prev.id, Some(&kind), Some(&content), Some(&prev.tags))
+                .map_err(|e| e.to_string())?;
+            ctx.report.memories_imported += 1;
+            ctx.touched_projects.insert(project_id.to_string());
+            continue;
+        }
+        if ctx.is_duplicate(project_id, &content)? {
+            ctx.report.memories_skipped_duplicate += 1;
+            continue;
+        }
+        let tags = format!("imported, {source_tag}");
+        ctx.db
+            .add_memory(project_id, &kind, &content, &tags, source_agent)
+            .map_err(|e| e.to_string())?;
+        ctx.report.memories_imported += 1;
+        ctx.touched_projects.insert(project_id.to_string());
+    }
     Ok(())
+}
+
+fn split_markdown_sections(body: &str, max_chars: usize) -> Vec<String> {
+    let mut sections = Vec::new();
+    let mut current = String::new();
+    for line in body.lines() {
+        if line.starts_with("## ") && !current.trim().is_empty() {
+            sections.push(current.trim().to_string());
+            current.clear();
+        }
+        current.push_str(line);
+        current.push('\n');
+    }
+    if !current.trim().is_empty() {
+        sections.push(current.trim().to_string());
+    }
+    if sections.is_empty() {
+        return Vec::new();
+    }
+    sections
+        .into_iter()
+        .map(|s| {
+            if s.chars().count() > max_chars {
+                let mut cut: String = s.chars().take(max_chars).collect();
+                cut.push('…');
+                cut
+            } else {
+                s
+            }
+        })
+        .collect()
 }
 
 fn strip_known_blocks(text: &str) -> String {

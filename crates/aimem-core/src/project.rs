@@ -9,13 +9,98 @@ pub struct DetectedProject {
     pub root_path: PathBuf,
 }
 
+fn find_git_root_and_dir(start: &Path) -> Option<(PathBuf, PathBuf)> {
+    let mut cur = if start.is_file() {
+        start.parent()?.to_path_buf()
+    } else {
+        start.to_path_buf()
+    };
+    loop {
+        let dot_git = cur.join(".git");
+        if dot_git.is_dir() {
+            return Some((cur, dot_git));
+        }
+        if dot_git.is_file() {
+            if let Ok(raw) = std::fs::read_to_string(&dot_git) {
+                if let Some(rel) = raw.trim().strip_prefix("gitdir:") {
+                    let target = PathBuf::from(rel.trim());
+                    let resolved = if target.is_absolute() {
+                        target
+                    } else {
+                        cur.join(target)
+                    };
+                    if resolved.is_dir() {
+                        return Some((cur, resolved));
+                    }
+                }
+            }
+        }
+        if !cur.pop() {
+            return None;
+        }
+    }
+}
+
+fn read_origin_url(git_dir: &Path) -> Option<String> {
+    let mut configs = vec![git_dir.join("config")];
+    if let Ok(common) = std::fs::read_to_string(git_dir.join("commondir")) {
+        let common_path = PathBuf::from(common.trim());
+        let resolved = if common_path.is_absolute() {
+            common_path
+        } else {
+            git_dir.join(common_path)
+        };
+        configs.push(resolved.join("config"));
+    }
+    for cfg in configs {
+        let Ok(raw) = std::fs::read_to_string(cfg) else {
+            continue;
+        };
+        let mut in_origin = false;
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                let sec = trimmed[1..trimmed.len() - 1].trim();
+                in_origin = sec.eq_ignore_ascii_case(r#"remote "origin""#);
+                continue;
+            }
+            if in_origin {
+                if let Some((k, v)) = trimmed.split_once('=') {
+                    if k.trim().eq_ignore_ascii_case("url") {
+                        let url = v.trim();
+                        if !url.is_empty() {
+                            return Some(url.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_head_branch(git_dir: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix("ref: refs/heads/")
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "HEAD")
+        .map(ToOwned::to_owned)
+}
+
 pub fn detect_project(start_dir: Option<&Path>) -> DetectedProject {
     let cwd = start_dir
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
-    let git_root = run_git(&cwd, &["rev-parse", "--show-toplevel"]).map(PathBuf::from);
-    let root_path = git_root.unwrap_or_else(|| cwd.clone());
+    let (root_path, git_dir) = match find_git_root_and_dir(&cwd) {
+        Some((root, dir)) => (root, Some(dir)),
+        None => {
+            let git_root = run_git(&cwd, &["rev-parse", "--show-toplevel"]).map(PathBuf::from);
+            (git_root.unwrap_or_else(|| cwd.clone()), None)
+        }
+    };
 
     let name = root_path
         .file_name()
@@ -24,7 +109,10 @@ pub fn detect_project(start_dir: Option<&Path>) -> DetectedProject {
         .unwrap_or("workspace")
         .to_string();
 
-    let raw_remote = run_git(&root_path, &["config", "--get", "remote.origin.url"]);
+    let raw_remote = git_dir
+        .as_deref()
+        .and_then(read_origin_url)
+        .or_else(|| run_git(&root_path, &["config", "--get", "remote.origin.url"]));
     if let Some(ref remote) = raw_remote {
         if let Some(norm) = normalize_git_remote(remote) {
             return DetectedProject {
@@ -61,6 +149,33 @@ fn run_git(cwd: &Path, args: &[&str]) -> Option<String> {
     } else {
         Some(text)
     }
+}
+
+pub fn git_context_hints(root: &Path) -> (Option<String>, Vec<String>) {
+    let Some((_, git_dir)) = find_git_root_and_dir(root) else {
+        return (None, Vec::new());
+    };
+    let branch = read_head_branch(&git_dir);
+    let mut hints = Vec::new();
+    if let Some(status) = run_git(root, &["status", "--porcelain"]) {
+        for line in status.lines().take(16) {
+            let path = line.get(3..).unwrap_or("").trim();
+            let path = path.rsplit(" -> ").next().unwrap_or(path).trim_matches('"');
+            if !path.is_empty() {
+                hints.push(path.to_lowercase());
+                if let Some(stem) = Path::new(path).file_stem().and_then(|s| s.to_str()) {
+                    let s = stem.to_lowercase();
+                    if s.len() >= 3 && !hints.contains(&s) {
+                        hints.push(s);
+                    }
+                }
+            }
+            if hints.len() >= 20 {
+                break;
+            }
+        }
+    }
+    (branch, hints)
 }
 
 pub fn normalize_git_remote(remote: &str) -> Option<String> {
@@ -102,5 +217,24 @@ mod tests {
             normalize_git_remote("git@github.com:User/MyRepo.git").as_deref(),
             Some("github.com/user/myrepo")
         );
+    }
+
+    #[test]
+    fn reads_git_origin_and_head_without_spawning_git() {
+        let dir = std::env::temp_dir().join(format!("aimem_git_test_{}", uuid::Uuid::new_v4()));
+        let git_dir = dir.join(".git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::write(
+            git_dir.join("config"),
+            "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = https://github.com/pirat786/demo.git\n",
+        )
+        .unwrap();
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/feat/fast-context\n").unwrap();
+
+        let detected = detect_project(Some(&dir));
+        assert_eq!(detected.id, "github.com/pirat786/demo");
+        assert_eq!(read_head_branch(&git_dir).as_deref(), Some("feat/fast-context"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

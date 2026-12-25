@@ -1,8 +1,64 @@
 use super::*;
+use std::collections::{HashMap, HashSet};
+
+#[derive(Debug, Default, Clone)]
+pub struct SearchOptions {
+    pub include_inactive: bool,
+    pub kind: Option<String>,
+    pub tag: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchResult {
+    pub memories: Vec<Memory>,
+    pub relaxed: bool,
+    pub matched_terms: usize,
+    pub total_terms: usize,
+}
+
+pub fn content_tokens(s: &str) -> HashSet<String> {
+    s.split(|c: char| !c.is_alphanumeric())
+        .map(|w| w.to_lowercase())
+        .filter(|w| w.chars().count() >= 3)
+        .collect()
+}
+
+pub fn jaccard_similarity(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
+    if a.is_empty() && b.is_empty() {
+        return 1.0;
+    }
+    let inter = a.intersection(b).count();
+    let union = a.union(b).count();
+    if union == 0 {
+        0.0
+    } else {
+        inter as f64 / union as f64
+    }
+}
+
+fn matches_filters(m: &Memory, opts: &SearchOptions) -> bool {
+    if !opts.include_inactive && crate::context::inactive(m) {
+        return false;
+    }
+    if let Some(ref k) = opts.kind {
+        if !k.trim().is_empty() && !m.kind.eq_ignore_ascii_case(k.trim()) {
+            return false;
+        }
+    }
+    if let Some(ref t) = opts.tag {
+        let tf = t.trim().to_lowercase();
+        if !tf.is_empty()
+            && !crate::context::tags(m)
+                .any(|tag| tag.to_lowercase() == tf || tag.to_lowercase().contains(&tf))
+        {
+            return false;
+        }
+    }
+    true
+}
 
 impl Database {
     pub fn find_duplicates(&self, project_id: Option<&str>) -> Result<Vec<DuplicateGroup>> {
-        use std::collections::{HashMap, HashSet};
         let pid = project_id.filter(|s| !s.is_empty() && *s != "all");
         let items: Vec<Memory> = self
             .list_all_active_memories()?
@@ -44,12 +100,7 @@ impl Database {
             if grouped_ids.contains(&m.id) {
                 continue;
             }
-            let tokens: HashSet<String> = m
-                .content
-                .split(|c: char| !c.is_alphanumeric())
-                .map(|w| w.to_lowercase())
-                .filter(|w| w.chars().count() >= 3)
-                .collect();
+            let tokens = content_tokens(&m.content);
             if tokens.len() >= 4 {
                 by_project
                     .entry(m.project_id.clone())
@@ -69,9 +120,7 @@ impl Database {
                     if used.contains(&j) {
                         continue;
                     }
-                    let inter = list[i].1.intersection(&list[j].1).count();
-                    let union = list[i].1.union(&list[j].1).count();
-                    if union > 0 && (inter as f64 / union as f64) >= 0.72 {
+                    if jaccard_similarity(&list[i].1, &list[j].1) >= 0.72 {
                         used.insert(j);
                         cluster.push(list[j].0.clone());
                     }
@@ -89,41 +138,193 @@ impl Database {
         Ok(groups)
     }
 
+    pub fn find_similar_memories(
+        &self,
+        project_id: &str,
+        content: &str,
+        exclude_id: Option<&str>,
+        min_sim: f64,
+        limit: usize,
+    ) -> Result<Vec<(Memory, f64)>> {
+        let target_tokens = content_tokens(content);
+        if target_tokens.len() < 3 {
+            return Ok(Vec::new());
+        }
+        let items = self.list_memories(Some(project_id), i64::MAX as usize)?;
+        let mut scored: Vec<(Memory, f64)> = items
+            .into_iter()
+            .filter(|m| !crate::context::inactive(m))
+            .filter(|m| exclude_id.is_none_or(|id| m.id != id))
+            .filter_map(|m| {
+                let sim = jaccard_similarity(&target_tokens, &content_tokens(&m.content));
+                if sim >= min_sim {
+                    Some((m, sim))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+        scored.truncate(limit);
+        Ok(scored)
+    }
+
     pub fn search_memories(
         &self,
         query: &str,
         project_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<Memory>> {
+        Ok(self
+            .search_memories_with_options(query, project_id, limit, &SearchOptions::default())?
+            .memories)
+    }
+
+    pub fn search_memories_with_options(
+        &self,
+        query: &str,
+        project_id: Option<&str>,
+        limit: usize,
+        opts: &SearchOptions,
+    ) -> Result<SearchResult> {
         let trimmed = query.trim();
         if trimmed.is_empty() {
-            return self.list_memories(project_id, limit);
+            let mut items = self.list_memories(project_id, i64::MAX as usize)?;
+            items.retain(|m| matches_filters(m, opts));
+            items.truncate(limit);
+            return Ok(SearchResult {
+                memories: items,
+                relaxed: false,
+                matched_terms: 0,
+                total_terms: 0,
+            });
         }
-        let fts_query = build_fts_query(trimmed);
-        let limit_i = limit as i64;
-        let mut results = Vec::new();
 
-        if !fts_query.is_empty() {
-            let mut stmt = self.conn.prepare(
-                "SELECT m.id,m.project_id,m.kind,m.content,m.tags,m.source_agent,m.created_at,m.updated_at,m.deleted_at
-                 FROM memories_fts JOIN memories m ON m.rowid=memories_fts.rowid
-                 WHERE memories_fts MATCH ?1 AND m.deleted_at IS NULL
-                 AND (?2 IS NULL OR m.project_id=?2 OR m.project_id='global')
-                 ORDER BY (instr(lower(m.content),lower(?3))>0 OR instr(lower(m.tags),lower(?3))>0) DESC,
-                          bm25(memories_fts),m.updated_at DESC LIMIT ?4")?;
-            results = stmt
-                .query_map(
-                    params![fts_query, project_id, trimmed, limit_i],
-                    row_to_memory,
-                )?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            if !results.is_empty() {
-                return Ok(results);
+        let custom_aliases = load_config().aliases;
+        let tokens = crate::context::tokenize_query(trimmed);
+        let total_terms = tokens.len();
+        let fetch_limit = (limit.saturating_mul(4)).max(40) as i64;
+
+        // Stage 1: strict FTS5 AND with weighted bm25(content=1.0, tags=2.5, kind=0.5)
+        let fts_and = build_fts_query_from_tokens(&tokens, " AND ", &custom_aliases);
+        if !fts_and.is_empty() {
+            let mut rows = self.run_fts_query(&fts_and, project_id, trimmed, fetch_limit)?;
+            rows.retain(|m| matches_filters(m, opts));
+            if !rows.is_empty() {
+                rows.truncate(limit);
+                return Ok(SearchResult {
+                    memories: rows,
+                    relaxed: false,
+                    matched_terms: total_terms,
+                    total_terms,
+                });
             }
         }
 
-        // Fallback LIKE search when query has no indexed matches
-        let like = format!("%{}%", escape_like(trimmed));
+        // Stage 2: relaxed FTS5 OR when multi-term AND yielded nothing
+        if tokens.len() > 1 {
+            let fts_or = build_fts_query_from_tokens(&tokens, " OR ", &custom_aliases);
+            if !fts_or.is_empty() {
+                let mut rows = self.run_fts_query(&fts_or, project_id, trimmed, fetch_limit)?;
+                rows.retain(|m| matches_filters(m, opts));
+                if !rows.is_empty() {
+                    let mut max_hits = 0usize;
+                    rows.sort_by_cached_key(|m| {
+                        let (score, hits) =
+                            crate::context::score_memory(m, trimmed, &tokens, &[], None);
+                        max_hits = max_hits.max(hits);
+                        std::cmp::Reverse((hits, score))
+                    });
+                    rows.truncate(limit);
+                    return Ok(SearchResult {
+                        memories: rows,
+                        relaxed: true,
+                        matched_terms: max_hits.min(total_terms),
+                        total_terms,
+                    });
+                }
+            }
+        }
+
+        // Stage 3: literal LIKE fallback (preserves punctuation like AGENTS.md / E0308)
+        let mut like_rows = self.run_like_query(trimmed, project_id, fetch_limit)?;
+        like_rows.retain(|m| matches_filters(m, opts));
+        if !like_rows.is_empty() {
+            like_rows.truncate(limit);
+            return Ok(SearchResult {
+                memories: like_rows,
+                relaxed: false,
+                matched_terms: total_terms,
+                total_terms,
+            });
+        }
+
+        // Stage 4: per-token LIKE fallback for substrings inside identifiers/punctuation
+        if !tokens.is_empty() {
+            let mut seen = HashSet::new();
+            let mut merged = Vec::new();
+            for tok in &tokens {
+                for m in self.run_like_query(tok, project_id, fetch_limit)? {
+                    if matches_filters(&m, opts) && seen.insert(m.id.clone()) {
+                        merged.push(m);
+                    }
+                }
+            }
+            if !merged.is_empty() {
+                let mut max_hits = 0usize;
+                merged.sort_by_cached_key(|m| {
+                    let (score, hits) =
+                        crate::context::score_memory(m, trimmed, &tokens, &[], None);
+                    max_hits = max_hits.max(hits);
+                    std::cmp::Reverse((hits, score))
+                });
+                merged.truncate(limit);
+                return Ok(SearchResult {
+                    memories: merged,
+                    relaxed: tokens.len() > 1,
+                    matched_terms: max_hits.min(total_terms),
+                    total_terms,
+                });
+            }
+        }
+
+        Ok(SearchResult {
+            memories: Vec::new(),
+            relaxed: false,
+            matched_terms: 0,
+            total_terms,
+        })
+    }
+
+    fn run_fts_query(
+        &self,
+        fts_query: &str,
+        project_id: Option<&str>,
+        raw_query: &str,
+        limit: i64,
+    ) -> Result<Vec<Memory>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT m.id,m.project_id,m.kind,m.content,m.tags,m.source_agent,m.created_at,m.updated_at,m.deleted_at
+             FROM memories_fts JOIN memories m ON m.rowid=memories_fts.rowid
+             WHERE memories_fts MATCH ?1 AND m.deleted_at IS NULL
+             AND (?2 IS NULL OR m.project_id=?2 OR m.project_id='global')
+             ORDER BY (instr(lower(m.content),lower(?3))>0 OR instr(lower(m.tags),lower(?3))>0) DESC,
+                      bm25(memories_fts, 1.0, 2.5, 0.5), m.updated_at DESC LIMIT ?4",
+        )?;
+        let rows = stmt
+            .query_map(params![fts_query, project_id, raw_query, limit], row_to_memory)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    fn run_like_query(
+        &self,
+        term: &str,
+        project_id: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<Memory>> {
+        let like = format!("%{}%", escape_like(term));
+        let mut results = Vec::new();
         if let Some(pid) = project_id {
             let mut stmt = self.conn.prepare(
                 "SELECT id, project_id, kind, content, tags, source_agent, created_at, updated_at, deleted_at
@@ -134,7 +335,7 @@ impl Database {
                  ORDER BY updated_at DESC
                  LIMIT ?3",
             )?;
-            let rows = stmt.query_map(params![like, pid, limit_i], row_to_memory)?;
+            let rows = stmt.query_map(params![like, pid, limit], row_to_memory)?;
             for r in rows {
                 results.push(r?);
             }
@@ -147,7 +348,7 @@ impl Database {
                  ORDER BY updated_at DESC
                  LIMIT ?2",
             )?;
-            let rows = stmt.query_map(params![like, limit_i], row_to_memory)?;
+            let rows = stmt.query_map(params![like, limit], row_to_memory)?;
             for r in rows {
                 results.push(r?);
             }
@@ -156,16 +357,27 @@ impl Database {
     }
 }
 
-fn build_fts_query(raw: &str) -> String {
-    raw.split_whitespace()
+fn build_fts_query_from_tokens(
+    tokens: &[String],
+    joiner: &str,
+    custom: &HashMap<String, String>,
+) -> String {
+    tokens
+        .iter()
         .filter(|s| s.chars().any(char::is_alphanumeric))
         .map(|s| {
             let term = format!("\"{}\"*", s.replace('"', "\"\""));
-            match crate::context::alias(s) {
-                Some(alias) => format!("({term} OR \"{alias}\"*)"),
-                None => term,
+            let aliases = crate::context::expand_aliases(s, custom);
+            if aliases.is_empty() {
+                term
+            } else {
+                let mut parts = vec![term];
+                for a in aliases {
+                    parts.push(format!("\"{}\"*", a.replace('"', "\"\"")));
+                }
+                format!("({})", parts.join(" OR "))
             }
         })
         .collect::<Vec<_>>()
-        .join(" AND ")
+        .join(joiner)
 }
