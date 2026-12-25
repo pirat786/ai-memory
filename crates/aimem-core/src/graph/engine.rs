@@ -234,76 +234,161 @@ pub(super) fn eligible(path: &str) -> bool {
         )
 }
 
-pub(super) fn sources(root: &Path) -> Result<Vec<String>> {
-    let mut git = Command::new("git");
-    git.current_dir(root).args([
-        "ls-files",
-        "--cached",
-        "--others",
-        "--exclude-standard",
-        "-z",
-    ]);
-    let out = capture(git, None)
-        .ok_or_else(|| fail("Cannot list Git files. Check folder and Git permissions."))?;
-    let mut paths: Vec<_> = out
-        .split('\0')
-        .filter(|p| eligible(p))
-        .map(str::to_owned)
-        .collect();
+fn walk_sources(root: &Path) -> Vec<String> {
+    let mut stack = vec![root.to_path_buf()];
+    let mut paths = Vec::new();
+    let max_files = 10_000usize;
+    while let Some(dir) = stack.pop() {
+        if paths.len() >= max_files {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            let full = entry.path();
+            if ft.is_dir() {
+                let lower = name_str.to_ascii_lowercase();
+                if lower.starts_with('.')
+                    || matches!(
+                        lower.as_str(),
+                        "node_modules"
+                            | "target"
+                            | "vendor"
+                            | ".venv"
+                            | "dist"
+                            | "build"
+                            | "coverage"
+                            | "__pycache__"
+                            | "secrets"
+                    )
+                {
+                    continue;
+                }
+                stack.push(full);
+            } else if ft.is_file() {
+                if let Ok(rel) = full.strip_prefix(root) {
+                    let norm = rel.to_string_lossy().replace('\\', "/");
+                    if eligible(&norm) {
+                        paths.push(norm);
+                        if paths.len() >= max_files {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
     paths.sort_unstable();
     paths.dedup();
-    Ok(paths)
+    paths
+}
+
+pub(super) fn sources(root: &Path) -> Result<Vec<String>> {
+    if root.join(".git").exists() {
+        let mut git = Command::new("git");
+        git.current_dir(root).args([
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ]);
+        if let Some(out) = capture(git, None) {
+            let mut paths: Vec<_> = out
+                .split('\0')
+                .filter(|p| eligible(p))
+                .map(str::to_owned)
+                .collect();
+            paths.sort_unstable();
+            paths.dedup();
+            return Ok(paths);
+        }
+    }
+    Ok(walk_sources(root))
 }
 
 // Git returns only names. A single minified line used to exceed the capture budget.
 pub(super) fn matching(root: &Path, query: &str) -> Vec<String> {
-    let mut git = Command::new("git");
-    git.current_dir(root).args([
-        "--no-pager",
-        "grep",
-        "--untracked",
-        "--exclude-standard",
-        "-I",
-        "-l",
-        "-z",
-        "-i",
-        "-F",
-        "-e",
-        query,
-        "--",
-        "*.rs",
-        "*.py",
-        "*.ts",
-        "*.tsx",
-        "*.js",
-        "*.go",
-        "*.c",
-        "*.cpp",
-        "*.h",
-        "*.java",
-        "*.cs",
-        "*.vue",
-        "*.swift",
-        "*.kt",
-        "*.jsx",
-        "*.mjs",
-        "*.cjs",
-        "*.hpp",
-        "*.cc",
-        "*.rb",
-        "*.php",
-        "*.dart",
-        "*.scala",
-        "*.lua",
-        "*.svelte",
-        ":(exclude)*.min.js",
-        ":(exclude)*.bundle.js",
-        ":(exclude)**/secrets/**",
-    ]);
-    capture(git, None)
-        .unwrap_or_default()
-        .split('\0')
-        .filter(|p| eligible(p))
-        .map(str::to_owned)
-        .collect()
+    if root.join(".git").exists() {
+        let mut git = Command::new("git");
+        git.current_dir(root).args([
+            "--no-pager",
+            "grep",
+            "--untracked",
+            "--exclude-standard",
+            "-I",
+            "-l",
+            "-z",
+            "-i",
+            "-F",
+            "-e",
+            query,
+            "--",
+            "*.rs",
+            "*.py",
+            "*.ts",
+            "*.tsx",
+            "*.js",
+            "*.go",
+            "*.c",
+            "*.cpp",
+            "*.h",
+            "*.java",
+            "*.cs",
+            "*.vue",
+            "*.swift",
+            "*.kt",
+            "*.jsx",
+            "*.mjs",
+            "*.cjs",
+            "*.hpp",
+            "*.cc",
+            "*.rb",
+            "*.php",
+            "*.dart",
+            "*.scala",
+            "*.lua",
+            "*.svelte",
+            ":(exclude)*.min.js",
+            ":(exclude)*.bundle.js",
+            ":(exclude)**/secrets/**",
+        ]);
+        if let Some(out) = capture(git, None) {
+            return out
+                .split('\0')
+                .filter(|p| eligible(p))
+                .map(str::to_owned)
+                .collect();
+        }
+    }
+    let needle = query.to_ascii_lowercase();
+    let mut hits = Vec::new();
+    for rel in walk_sources(root) {
+        let full = root.join(&rel);
+        let Ok(meta) = std::fs::metadata(&full) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > 1024 * 1024 {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(&full) else {
+            continue;
+        };
+        if content.to_ascii_lowercase().contains(&needle) {
+            hits.push(rel);
+            if hits.len() >= 200 {
+                break;
+            }
+        }
+    }
+    hits
 }

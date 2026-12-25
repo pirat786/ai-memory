@@ -46,6 +46,7 @@ pub struct Report {
 fn schema(c: &Connection) -> Result<()> {
     c.execute_batch("PRAGMA foreign_keys=ON;
         CREATE TABLE IF NOT EXISTS meta(project TEXT,root TEXT,updated TEXT,skipped INTEGER);
+        CREATE TABLE IF NOT EXISTS meta_kv(key TEXT PRIMARY KEY,value TEXT);
         CREATE TABLE IF NOT EXISTS tree_cache(updated TEXT,json TEXT);
         CREATE TABLE IF NOT EXISTS files(id INTEGER PRIMARY KEY,path TEXT UNIQUE,stamp TEXT);
         CREATE TABLE IF NOT EXISTS nodes(file INTEGER REFERENCES files(id) ON DELETE CASCADE,name TEXT COLLATE NOCASE,label TEXT,kind TEXT,line INTEGER);
@@ -152,6 +153,24 @@ fn insert(c: &Connection, p: engine::Parsed, stamp: &str) -> Result<()> {
     Ok(())
 }
 
+fn is_safe_project_root(root: &Path) -> bool {
+    if !root.is_dir() {
+        return false;
+    }
+    // Reject drive/filesystem root (e.g. C:\ or /)
+    if root.parent().is_none() {
+        return false;
+    }
+    // Reject user home directory itself
+    let home = crate::rules::home_dir();
+    if let Ok(canon_home) = home.canonicalize() {
+        if root == canon_home {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn validate(root: &Path, id: &str) -> Result<PathBuf> {
     #[cfg(windows)]
     if !matches!(root.components().next(),Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)))
@@ -166,11 +185,11 @@ pub fn validate(root: &Path, id: &str) -> Result<PathBuf> {
         || (root.to_string_lossy().starts_with(r"\\")
             && !root.to_string_lossy().starts_with(r"\\?\"))
     {
-        return Err(fail("Choose an absolute local Git folder"));
+        return Err(fail("Choose an absolute local project folder"));
     }
     let root = root.canonicalize()?;
-    if !root.join(".git").exists() || crate::project::detect_project(Some(&root)).id != id {
-        return Err(fail("Git project ID does not match the selected project"));
+    if !is_safe_project_root(&root) || crate::project::detect_project(Some(&root)).id != id {
+        return Err(fail("Project ID does not match the selected project"));
     }
     Ok(root)
 }
@@ -258,6 +277,7 @@ fn refresh(c: &mut Connection, root: &Path, id: &str, force: bool) -> Result<(us
             skipped
         ],
     )?;
+    save_head_kv(&tx, root);
     update_tree_cache(&tx, &updated);
     tx.commit()?;
     Ok((parsed, old.len()))
@@ -273,17 +293,57 @@ fn update_tree_cache(c: &Connection, updated: &str) {
     }
 }
 
+fn save_head_kv(c: &Connection, root: &Path) {
+    let _ = c.execute_batch("CREATE TABLE IF NOT EXISTS meta_kv(key TEXT PRIMARY KEY,value TEXT);");
+    if let Some(rev) = crate::project::git_head_rev(root) {
+        let _ = c.execute(
+            "INSERT OR REPLACE INTO meta_kv(key,value) VALUES('head',?1)",
+            [rev],
+        );
+    }
+}
+
+fn spawn_background_index(root: &Path) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let name = exe
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !name.starts_with("aimem") {
+        return;
+    }
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["code", "index"])
+        .current_dir(root)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let _ = cmd.spawn();
+}
+
 pub fn ensure_indexed(root: &Path, id: &str) -> Result<bool> {
-    if id == "global" || !root.join(".git").exists() {
-        return Err(fail("Not a Git repository; run inside a Git project."));
+    if id == "global" || !root.is_dir() {
+        return Err(fail("Run inside a local project folder."));
+    }
+    let canon = root.canonicalize()?;
+    if !is_safe_project_root(&canon) {
+        return Err(fail("Refusing to index filesystem root or home directory."));
     }
     if let Some(st) = status(id)? {
-        if root.canonicalize().ok().as_deref() == Some(Path::new(&st.root)) {
-            let _ = ensure_fresh(root, id);
+        if Some(canon.as_path()) == Some(Path::new(&st.root)) {
+            let _ = ensure_fresh(&canon, id);
             return Ok(false);
         }
     }
-    index(root, id, false)?;
+    index(&canon, id, false)?;
     Ok(true)
 }
 
@@ -301,11 +361,32 @@ pub fn ensure_fresh(root: &Path, id: &str) -> bool {
     if Path::new(&info.root) != canon_root {
         return false;
     }
+    if !canon_root.join(".git").exists() {
+        return false;
+    }
     let changed: Vec<String> = crate::project::git_changed_files(&canon_root, false)
         .into_iter()
         .filter(|p| engine::eligible(p))
         .collect();
-    if changed.is_empty() || changed.len() > 50 {
+    if changed.len() > 50 {
+        spawn_background_index(&canon_root);
+        return false;
+    }
+    if changed.is_empty() {
+        if let Some(cur_head) = crate::project::git_head_rev(&canon_root) {
+            if let Ok(ro) = read(&path) {
+                let stored_head: Option<String> = ro
+                    .query_row("SELECT value FROM meta_kv WHERE key='head'", [], |r| {
+                        r.get(0)
+                    })
+                    .ok();
+                if let Some(prev) = stored_head {
+                    if prev != cur_head {
+                        spawn_background_index(&canon_root);
+                    }
+                }
+            }
+        }
         return false;
     }
     let Ok(ro) = read(&path) else {
@@ -365,6 +446,7 @@ pub fn ensure_fresh(root: &Path, id: &str) -> bool {
     }
     let updated = chrono::Utc::now().to_rfc3339();
     let _ = tx.execute("UPDATE meta SET updated=?1", [&updated]);
+    save_head_kv(&tx, &canon_root);
     update_tree_cache(&tx, &updated);
     tx.commit().is_ok()
 }

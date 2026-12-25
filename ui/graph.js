@@ -69,6 +69,7 @@ async function openGraph() {
     }
     const stats = await invoke('graph_status', {projectId:id});
     if (version !== graphState.version) return;
+    graphState.updated = stats?.updated || null;
     const root = cleanRoot(stats?.root);
     panel.innerHTML = `
       <div class="graph-title"><h2>${escapeHtml(graphName(id))}</h2><span class="badge">Tree-sitter · ${t('gLocal')}</span></div>
@@ -335,4 +336,14 @@ document.addEventListener('click',async event => {
       if (graphActive() && currentProjectId === clear) openGraph();
     } catch (e) { toast(String(e)); }
   }
+});
+
+window.addEventListener('focus', async () => {
+  if (!graphActive() || graphState.loading || ['all', 'global'].includes(currentProjectId)) return;
+  try {
+    const st = await invoke('graph_status', { projectId: currentProjectId });
+    if (st?.updated && st.updated !== graphState.updated) {
+      openGraph();
+    }
+  } catch { /* Ignore transient status errors on window focus. */ }
 });

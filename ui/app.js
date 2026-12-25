@@ -150,6 +150,11 @@ function applyTranslations() {
   document.getElementById('optRenderMarkdownLabel').textContent = t('renderMarkdownLabel');
   document.getElementById('cfgContextLimitLabel').textContent = t('contextLimitLabel');
   document.getElementById('runDoctorBtn').textContent = t('runDoctorBtn');
+  const chkUpd = document.getElementById('checkUpdateBtn');
+  if (chkUpd) chkUpd.textContent = t('checkUpdateBtn');
+  if (availableUpdateVersion) {
+    document.getElementById('updateBtn').textContent = t('updateTo') + availableUpdateVersion;
+  }
   document.getElementById('bulkKindBtn').textContent = t('bulkChangeKind');
   document.getElementById('bulkMoveBtn').textContent = t('bulkMoveProject');
   document.getElementById('bulkDeleteBtn').textContent = t('bulkDelete');
@@ -253,6 +258,9 @@ async function loadStatus() {
   }
   if (st.version) {
     document.getElementById('appVersion').textContent = `v${st.version}`;
+  }
+  if (st.available_update) {
+    showUpdateButton(st.available_update);
   }
   document.getElementById('cfgDevice').value = st.device_name || '';
   document.getElementById('cfgAutoSync').checked = st.auto_sync !== false;
@@ -1014,6 +1022,40 @@ async function authGoogle() {
   }
 }
 
+let availableUpdateVersion = null;
+
+function showUpdateButton(version) {
+  if (!version) return;
+  availableUpdateVersion = version;
+  const btn = document.getElementById('updateBtn');
+  btn.textContent = t('updateTo') + version;
+  btn.style.display = 'inline-flex';
+}
+
+async function checkForUpdates() {
+  const btn = document.getElementById('checkUpdateBtn');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = t('checkingUpdates');
+  }
+  try {
+    const version = await invoke('check_update');
+    if (version) {
+      showUpdateButton(version);
+      toast(t('updateAvailable') + version);
+    } else {
+      toast(t('upToDate'));
+    }
+  } catch (e) {
+    toast(t('updateErr') + e);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = t('checkUpdateBtn');
+    }
+  }
+}
+
 async function installUpdate() {
   const btn = document.getElementById('updateBtn');
   btn.disabled = true;
@@ -1023,7 +1065,7 @@ async function installUpdate() {
   } catch (e) {
     toast(t('updateErr') + e);
     btn.disabled = false;
-    btn.textContent = t('updateTo');
+    btn.textContent = availableUpdateVersion ? t('updateTo') + availableUpdateVersion : t('updateTo');
   }
 }
 
@@ -1086,6 +1128,16 @@ function escapeHtml(str) {
   });
   applyTranslations();
   applyUiPrefs();
+  await listen('update-available', (e) => showUpdateButton(e.payload));
+  await listen('update-check-done', (e) => {
+    if (e.payload) {
+      showUpdateButton(e.payload);
+      toast(t('updateAvailable') + e.payload);
+    } else {
+      toast(t('upToDate'));
+    }
+  });
+  await listen('update-check-error', (e) => toast(t('updateErr') + e.payload));
   await loadStatus();
   await loadProjects();
   await loadAnalytics();
@@ -1095,10 +1147,5 @@ function escapeHtml(str) {
     await loadProjects();
     await loadAnalytics();
     await loadMemories();
-  });
-  await listen('update-available', (e) => {
-    const btn = document.getElementById('updateBtn');
-    btn.textContent = t('updateTo') + e.payload;
-    btn.style.display = 'inline-flex';
   });
 })();

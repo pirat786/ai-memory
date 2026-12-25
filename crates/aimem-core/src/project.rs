@@ -178,6 +178,28 @@ pub fn git_context_hints(root: &Path) -> (Option<String>, Vec<String>) {
     (branch, hints)
 }
 
+pub fn git_head_rev(root: &Path) -> Option<String> {
+    if let Some((_, git_dir)) = find_git_root_and_dir(root) {
+        if let Ok(head) = std::fs::read_to_string(git_dir.join("HEAD")) {
+            let trimmed = head.trim();
+            if let Some(ref_path) = trimmed.strip_prefix("ref: ") {
+                let ref_file = git_dir.join(ref_path.trim());
+                if let Ok(hash) = std::fs::read_to_string(ref_file) {
+                    let h = hash.trim();
+                    if !h.is_empty() {
+                        return Some(h.to_string());
+                    }
+                }
+            } else if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    run_git(root, &["rev-parse", "HEAD"])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 pub fn git_changed_files(root: &Path, include_last_commit_fallback: bool) -> Vec<String> {
     let mut files = Vec::new();
     if let Some(status) = run_git(root, &["status", "--porcelain"]) {

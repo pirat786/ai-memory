@@ -1409,7 +1409,7 @@ fn run_doctor(fix: bool) {
     );
 
     let detected = detect_project(None);
-    if detected.id != "global" && detected.root_path.join(".git").exists() {
+    if detected.id != "global" && detected.root_path.is_dir() {
         match graph::status(&detected.id) {
             Ok(Some(st)) => {
                 let _ = graph::ensure_fresh(&detected.root_path, &detected.id);
@@ -1428,6 +1428,6 @@ fn run_doctor(fix: bool) {
             Err(e) => println!("[WARN] code graph: {e}"),
         }
     } else {
-        println!("[INFO] code graph: not in a Git project");
+        println!("[INFO] code graph: not in a local project folder");
     }
 }

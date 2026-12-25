@@ -567,9 +567,7 @@ impl<'a> Walker<'a> {
                                 .parent()
                                 .and_then(|p| p.parent())
                                 .is_some_and(|gp| gp.kind() == "export_statement");
-                            if val.kind() == "new_expression" && is_exported {
-                                self.emit_node(&name, "const", node);
-                            } else if val.kind() == "call_expression" {
+                            if val.kind() == "call_expression" {
                                 let callee = val
                                     .child_by_field_name("function")
                                     .and_then(|f| self.js_callee_name(f));
@@ -587,9 +585,10 @@ impl<'a> Walker<'a> {
                                         .unwrap_or_else(|| name.clone());
                                     self.visit_with_callable(val, &name, q);
                                     return;
-                                } else if is_exported {
-                                    self.emit_node(&name, "const", node);
                                 }
+                            }
+                            if is_exported {
+                                self.emit_node(&name, "const", node);
                             }
                         }
                     }

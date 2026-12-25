@@ -14,13 +14,61 @@ use aimem_core::sync::{
     authenticate_google, default_device_name, resolve_client_creds, sync_with_drive, SyncReport,
 };
 use serde::Serialize;
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, WindowEvent};
 
 static LAST_SYNC_ERROR: Mutex<Option<String>> = Mutex::new(None);
+static AVAILABLE_UPDATE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static LAST_UPDATE_CHECK: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+
+fn get_available_update() -> Option<String> {
+    AVAILABLE_UPDATE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+}
+
+fn set_available_update(version: Option<String>) {
+    if let Ok(mut g) = AVAILABLE_UPDATE.get_or_init(|| Mutex::new(None)).lock() {
+        *g = version;
+    }
+}
+
+fn should_recheck_updates(min_interval_secs: u64) -> bool {
+    let lock = LAST_UPDATE_CHECK.get_or_init(|| Mutex::new(None));
+    match lock.lock() {
+        Ok(g) => g.is_none_or(|t| t.elapsed() >= Duration::from_secs(min_interval_secs)),
+        Err(_) => false,
+    }
+}
+
+fn mark_update_checked() {
+    if let Ok(mut g) = LAST_UPDATE_CHECK.get_or_init(|| Mutex::new(None)).lock() {
+        *g = Some(Instant::now());
+    }
+}
+
+async fn perform_update_check(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    use tauri_plugin_updater::UpdaterExt;
+    mark_update_checked();
+    let updater = app.updater().map_err(|e| e.to_string())?;
+    let found = updater.check().await.map_err(|e| e.to_string())?;
+    let version = found.map(|u| u.version);
+    set_available_update(version.clone());
+    if let Some(ref v) = version {
+        let _ = app.emit("update-available", v.clone());
+        if let Some(tray) = app.tray_by_id("main") {
+            let _ = tray.set_tooltip(Some(format!("AI Memory — обновление v{v}")));
+        }
+    } else if let Some(tray) = app.tray_by_id("main") {
+        let _ = tray.set_tooltip(Some("AI Memory"));
+    }
+    Ok(version)
+}
 
 fn set_last_sync_error(err: Option<String>) {
     if let Ok(mut guard) = LAST_SYNC_ERROR.lock() {
@@ -56,6 +104,7 @@ struct StatusDto {
     scan_dirs: Vec<String>,
     last_sync_error: Option<String>,
     context_max_chars: usize,
+    available_update: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -85,6 +134,7 @@ fn get_status() -> Result<StatusDto, String> {
         scan_dirs: cfg.scan_dirs,
         last_sync_error: get_last_sync_error(),
         context_max_chars: cfg.context_max_chars,
+        available_update: get_available_update(),
     })
 }
 
@@ -508,6 +558,11 @@ fn set_autostart(app: tauri::AppHandle, enabled: bool) -> Result<bool, String> {
 }
 
 #[tauri::command]
+async fn check_update(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    perform_update_check(app).await
+}
+
+#[tauri::command]
 async fn install_update(app: tauri::AppHandle) -> Result<bool, String> {
     use tauri_plugin_updater::UpdaterExt;
     let updater = app.updater().map_err(|e| e.to_string())?;
@@ -526,6 +581,12 @@ fn show_main_window(app: &tauri::AppHandle) {
         let _ = win.show();
         let _ = win.unminimize();
         let _ = win.set_focus();
+    }
+    if should_recheck_updates(900) {
+        let handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = perform_update_check(handle).await;
+        });
     }
 }
 
@@ -568,6 +629,7 @@ fn main() {
             install_rules,
             import_memories,
             disconnect_google,
+            check_update,
             install_update,
             get_autostart,
             set_autostart,
@@ -577,10 +639,12 @@ fn main() {
                 MenuItem::with_id(app, "open", "Открыть AI Memory", true, None::<&str>)?;
             let sync_item =
                 MenuItem::with_id(app, "sync", "Синхронизировать сейчас", true, None::<&str>)?;
+            let check_upd_item =
+                MenuItem::with_id(app, "check_update", "Проверить обновления", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open_item, &sync_item, &quit_item])?;
+            let menu = Menu::with_items(app, &[&open_item, &sync_item, &check_upd_item, &quit_item])?;
 
-            let mut builder = TrayIconBuilder::new()
+            let mut builder = TrayIconBuilder::with_id("main")
                 .menu(&menu)
                 .tooltip("AI Memory")
                 .on_menu_event(|app, event| match event.id.as_ref() {
@@ -592,6 +656,20 @@ fn main() {
                                 let mut cfg = load_config();
                                 if sync_with_drive(&mut db, &mut cfg).is_ok() {
                                     let _ = handle.emit("memory-synced", ());
+                                }
+                            }
+                        });
+                    }
+                    "check_update" => {
+                        show_main_window(app);
+                        let handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            match perform_update_check(handle.clone()).await {
+                                Ok(ver) => {
+                                    let _ = handle.emit("update-check-done", ver);
+                                }
+                                Err(err) => {
+                                    let _ = handle.emit("update-check-error", err);
                                 }
                             }
                         });
@@ -640,19 +718,15 @@ fn main() {
                     }
                 }
 
-                {
-                    let upd_handle = handle.clone();
-                    tauri::async_runtime::spawn(async move {
-                        use tauri_plugin_updater::UpdaterExt;
-                        if let Ok(updater) = upd_handle.updater() {
-                            if let Ok(Some(update)) = updater.check().await {
-                                let _ = upd_handle.emit("update-available", update.version.clone());
-                            }
-                        }
-                    });
-                }
-
+                let mut tick: u64 = 0;
                 loop {
+                    if tick % 6 == 0 {
+                        let upd_handle = handle.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = perform_update_check(upd_handle).await;
+                        });
+                    }
+                    tick = tick.wrapping_add(1);
                     let mut cfg = load_config();
                     if let Err(e) = Database::open_default().and_then(|db| {
                         db.backup("daily")?;

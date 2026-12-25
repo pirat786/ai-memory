@@ -41,6 +41,7 @@
         <svg width="16" height="16" viewBox="0 0 16 16" stroke="currentColor" fill="none" stroke-width="1.5" aria-hidden="true"><path d="M4 8L11 3M4 8L11 13"/><circle cx="3" cy="8" r="2"/><circle cx="12" cy="3" r="2"/><circle cx="12" cy="13" r="2"/></svg>
         <span id="graphTabLabel"></span>
       </button>
+      <button id="updateBtn" class="primary" style="display:none;margin-left:auto;" onclick="installUpdate()">Обновить</button>
     </nav>
     <section id="codeGraph" aria-live="polite"></section>
     <header>
@@ -64,7 +65,6 @@
       </select>
       <button id="compactToggleBtn" onclick="toggleCompactCards()" title="Компактный режим">Компактно</button>
       <button id="importBtn" onclick="importMemories()">Импорт памяти</button>
-      <button id="updateBtn" class="primary" style="display:none;" onclick="installUpdate()">Обновить</button>
       <button id="newBtn" class="primary" onclick="document.getElementById('newContent').focus()">+ Новая запись</button>
     </header>
 
@@ -169,8 +169,9 @@
                 <span id="cfgAutostartLabel">Запускать вместе с Windows</span>
                 <input id="cfgAutostart" type="checkbox" class="toggle-input" />
               </label>
-              <div class="composer-row" style="justify-content:space-between;">
+              <div class="composer-row" style="justify-content:flex-start;gap:8px;">
                 <button type="button" id="runDoctorBtn" onclick="runDoctorCheck()">Диагностика (Doctor)</button>
+                <button type="button" id="checkUpdateBtn" onclick="checkForUpdates()">Проверить обновления</button>
               </div>
               <div id="doctorResults" class="doctor-list" style="display:none;"></div>
             </div>

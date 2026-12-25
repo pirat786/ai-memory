@@ -441,3 +441,35 @@ fn ensure_indexed_auto_builds_and_populates_tree_cache() {
     let _ = storage::clear(&id);
     let _ = fs::remove_dir_all(&path);
 }
+
+#[test]
+fn non_git_folder_indexes_and_queries_via_walk_fallback() {
+    let _guard = GRAPH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = std::env::temp_dir().join(format!("aimem_nongit_{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(path.join("node_modules")).unwrap();
+    let root = path.canonicalize().unwrap();
+    fs::write(root.join("app.py"), "def entry_fn():\n    return worker_fn()\n").unwrap();
+    fs::write(root.join("helper.ts"), "export function worker_fn() { return 1; }\n").unwrap();
+    fs::write(root.join("node_modules/ignored.js"), "function ignored_fn() {}\n").unwrap();
+    let id = crate::project::detect_project(Some(&root)).id;
+    let _ = storage::clear(&id);
+
+    assert!(ensure_indexed(&root, &id).unwrap());
+    assert_eq!(query::view(&id, "entry_fn", 5, 0).unwrap().matches, 1);
+    assert_eq!(query::view(&id, "ignored_fn", 5, 0).unwrap().matches, 0);
+
+    let _ = storage::clear(&id);
+    let _ = fs::remove_dir_all(&path);
+}
+
+#[test]
+fn native_parser_extracts_exported_primitive_consts() {
+    let ts = parser::parse_source(
+        "config.ts",
+        "export const APP_CURRENT_VERSION = \"1.0.0\";\nexport const WEB_PERSIST_ROOTS = ['a'];\nconst localVal = 42;\n",
+    )
+    .unwrap();
+    assert!(ts.nodes.iter().any(|(n, _, k, _)| n == "APP_CURRENT_VERSION" && k == "const"));
+    assert!(ts.nodes.iter().any(|(n, _, k, _)| n == "WEB_PERSIST_ROOTS" && k == "const"));
+    assert!(!ts.nodes.iter().any(|(n, _, _, _)| n == "localVal"));
+}

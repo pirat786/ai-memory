@@ -172,7 +172,12 @@ fn run_inner(platform: HookPlatform, cwd_override: Option<&std::path::Path>) -> 
                 out.push_str(&map);
                 out.push('\n');
             }
-        } else if pid != "global" && detected.root_path.join(".git").exists() {
+        } else if pid != "global"
+            && detected.root_path.is_dir()
+            && (detected.root_path.join(".git").exists()
+                || (detected.root_path != aimem_core::rules::home_dir()
+                    && detected.root_path.parent().is_some()))
+        {
             if let Ok(exe) = std::env::current_exe() {
                 let mut cmd = std::process::Command::new(exe);
                 cmd.args(["code", "index"])
