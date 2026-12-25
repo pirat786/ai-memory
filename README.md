@@ -90,6 +90,32 @@ Required GitHub repository settings (**Settings → Secrets and variables → Ac
 - Variables: `AIMEM_GOOGLE_CLIENT_ID`, `TAURI_SIGNING_PUBLIC_KEY`
 - Secrets: `AIMEM_GOOGLE_CLIENT_SECRET`, `TAURI_SIGNING_PRIVATE_KEY` (and optional `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`)
 
+## What's new in 0.9.0
+
+- **Built-in native Rust `tree-sitter` parser:** 12 grammars (`Rust`, `Python`, `TypeScript/TSX`, `JavaScript/JSX`, `Go`, `C/C++`, `Java`, `C#`, `Ruby`, `PHP`, plus `<script>` extraction for `.vue`/`.svelte`) — no Node.js, npm, Docker, MCP, or Spanner server required. Optional `@google-cloud/spannercg` remains as fallback for `Swift`, `Kotlin`, `Dart`, `Scala`, and `Lua`.
+- **Global Project Tree & Architecture Overview UI:** 2-pane interactive folder → file → symbol tree with incoming/outgoing call counts, module cards, cross-module links, most connected hubs, file overview, and auto-refresh on window focus.
+- **Agent-focused code graph commands & accuracy:** `aimem code tree`, `aimem code brief <file|symbol>` (single-shot dossier with defs, callers/callees, impact, affected tests, and linked memories), `aimem code diff-impact`, language-aware cross-module edges, generic builtin noise filtering, and top-level `export const` / API object / Python singleton indexing.
+- **Auto-index, `tree_cache`, non-Git support & hooks:** automatic indexing on first `aimem code ...` / `aimem doctor` call (and detached background indexing on `SessionStart`), safe recursive file walking for non-Git folders, background catch-up on large diffs (`>50` files) or Git `HEAD` switches, SQLite `tree_cache` (`meta.updated`-keyed), `Code Map` & `Code Hints` in `aimem hook`, and `aimem doctor --fix`.
+- **Reliable Desktop Auto-Updater:** checks every 30 minutes in the background, on tray reopen (15-minute cooldown), via the tray menu **Check for updates**, and via **Settings → Check for updates**, with an always-visible update button in the top tab bar and startup-race protection.
+
+### Token & latency benchmarks (with vs. without `aimem`)
+
+Measured on Windows on a **1,491-file** Python + TypeScript/TSX repository (11,858 symbols, 90,227 call sites). Timings are medians of 5–7 runs after 1 warm-up; token estimates use `chars/4` applied identically to baseline and `aimem` outputs.
+
+| Scenario | Without `aimem` | With `aimem 0.9.0` | Token savings | `aimem` latency |
+|---|---:|---:|---:|---:|
+| Architecture overview (`git ls-files` vs `code tree`) | 21,198 tok | **366 tok** | **−98.3% (58×)** | 81.7 ms |
+| Session startup (`git ls-files` vs `hook SessionStart` = memory + `Code Map`) | 21,198 tok | **1,589 tok** | **−92.5% (13×)** | 82.9 ms |
+| Python parser class (`git grep` + file vs `code brief` / `context --code --limit 0`) | 6,549 tok | **675 / 181 tok** | **−89.7% / −97.2%** | 92.6 / 23.1 ms |
+| TypeScript React hook (`git grep` + file vs `code brief` / `context --code --limit 0`) | 10,248 tok | **1,001 / 361 tok** | **−90.2% / −96.5%** | 95.0 / 25.3 ms |
+| Shared TypeScript helper (`git grep` + file vs `code brief` / `context --code --limit 0`) | 8,045 tok | **792 / 214 tok** | **−90.2% / −97.3%** | 92.5 / 25.5 ms |
+| Python DB session class (`git grep` + file vs `code brief` / `context --code --limit 0`) | 12,911 tok | **750 / 201 tok** | **−94.2% / −98.4%** | 95.4 / 24.3 ms |
+| File dossier — TS API client (file + `git grep` vs `code brief <file>`) | 10,614 tok | **860 tok** | **−91.9% (12.3×)** | 86.7 ms |
+| File dossier — Python module (file + `git grep` vs `code brief <file>`) | 6,341 tok | **734 tok** | **−88.4% (8.6×)** | 86.3 ms |
+| `UserPromptSubmit` hook (relevant / irrelevant prompt) | — | **~520–540 / 1 tok** (`{}`) | zero noise | ~91 / 82 ms |
+
+- With SQLite `tree_cache`, `aimem code tree` sped up from `428.1 ms` to **`81.7 ms` (5.2× faster)** and `hook SessionStart` from `426.9 ms` to **`82.9 ms` (5.1× faster)** — roughly 60 ms of that is `git status --porcelain` freshness checking on Windows.
+
 ## What's new in 0.7.1
 
 [Spanner Code Graph (SpannerCG)](https://github.com/cloudspannerecosystem/spannercg) inspired the idea of using call relationships to select context for agents. We use the extraction modules from [@google-cloud/spannercg](https://www.npmjs.com/package/@google-cloud/spannercg) to identify symbols and calls. AI Memory provides the per-project SQLite index, CLI queries and interactive graph viewer. Everything runs locally without Docker, MCP or a Spanner server.
