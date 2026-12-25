@@ -420,6 +420,32 @@ impl<'a> Walker<'a> {
                     }
                 }
             }
+            "assignment" if self.callables.is_empty() && self.containers.is_empty() => {
+                if let (Some(left), Some(right)) = (
+                    node.child_by_field_name("left"),
+                    node.child_by_field_name("right"),
+                ) {
+                    if left.kind() == "identifier" && right.kind() == "call" {
+                        let name = text(left, self.source);
+                        let is_const_caps = name.chars().any(|c| c.is_ascii_alphabetic())
+                            && name.chars().all(|c| !c.is_ascii_lowercase());
+                        if !is_const_caps {
+                            let callee = right.child_by_field_name("function").and_then(|f| {
+                                match f.kind() {
+                                    "identifier" => Some(text(f, self.source)),
+                                    "attribute" => f
+                                        .child_by_field_name("attribute")
+                                        .map(|a| text(a, self.source)),
+                                    _ => None,
+                                }
+                            });
+                            if callee.is_some_and(|c| c.starts_with(|ch: char| ch.is_ascii_uppercase())) {
+                                self.emit_node(name, "const", node);
+                            }
+                        }
+                    }
+                }
+            }
             _ => {}
         }
         self.walk_children(node);
@@ -522,10 +548,64 @@ impl<'a> Walker<'a> {
                     node.child_by_field_name("name"),
                     node.child_by_field_name("value"),
                 ) {
-                    if n.kind() == "identifier" && Self::is_js_callable(val) {
+                    if n.kind() == "identifier" {
                         let name = text(n, self.source).to_string();
+                        if Self::is_js_callable(val) {
+                            let q = self
+                                .emit_node(&name, "function", node)
+                                .unwrap_or_else(|| name.clone());
+                            self.visit_with_callable(val, &name, q);
+                            return;
+                        }
+                        if self.callables.is_empty() && self.containers.is_empty() {
+                            if val.kind() == "object" {
+                                self.emit_node(&name, "object", node);
+                                self.visit_with_container(val, Some(name));
+                                return;
+                            }
+                            let is_exported = node
+                                .parent()
+                                .and_then(|p| p.parent())
+                                .is_some_and(|gp| gp.kind() == "export_statement");
+                            if val.kind() == "new_expression" && is_exported {
+                                self.emit_node(&name, "const", node);
+                            } else if val.kind() == "call_expression" {
+                                let callee = val
+                                    .child_by_field_name("function")
+                                    .and_then(|f| self.js_callee_name(f));
+                                let is_hoc = callee.as_deref().is_some_and(|c| {
+                                    matches!(c, "memo" | "forwardRef" | "lazy" | "createContext")
+                                });
+                                if is_hoc {
+                                    let kind = if callee.as_deref() == Some("createContext") {
+                                        "const"
+                                    } else {
+                                        "function"
+                                    };
+                                    let q = self
+                                        .emit_node(&name, kind, node)
+                                        .unwrap_or_else(|| name.clone());
+                                    self.visit_with_callable(val, &name, q);
+                                    return;
+                                } else if is_exported {
+                                    self.emit_node(&name, "const", node);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "pair" if !self.containers.is_empty() && self.callables.is_empty() => {
+                if let (Some(key), Some(val)) = (
+                    node.child_by_field_name("key"),
+                    node.child_by_field_name("value"),
+                ) {
+                    if matches!(key.kind(), "property_identifier" | "identifier")
+                        && Self::is_js_callable(val)
+                    {
+                        let name = text(key, self.source).to_string();
                         let q = self
-                            .emit_node(&name, "function", node)
+                            .emit_node(&name, "method", node)
                             .unwrap_or_else(|| name.clone());
                         self.visit_with_callable(val, &name, q);
                         return;

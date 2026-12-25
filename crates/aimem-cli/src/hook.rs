@@ -97,14 +97,99 @@ fn run_inner(platform: HookPlatform, cwd_override: Option<&std::path::Path>) -> 
     let max_chars = if is_prompt_hook { 1800 } else { 6000 };
     let preview = render_with_options(&proj, global, local, &prompt, limit, max_chars, &opts);
 
-    if is_prompt_hook && preview.query_hits == 0 {
-        if !matches!(platform, HookPlatform::Codex) {
-            println!("{{}}");
-        }
-        return Ok(());
-    }
+    let graph_ready = pid != "global"
+        && aimem_core::graph::status(pid)
+            .ok()
+            .flatten()
+            .is_some_and(|st| {
+                detected
+                    .root_path
+                    .canonicalize()
+                    .ok()
+                    .as_deref()
+                    == Some(std::path::Path::new(&st.root))
+            });
 
-    let text = preview.rendered;
+    let text = if is_prompt_hook {
+        let refs = aimem_core::db::extract_code_refs(&prompt, "");
+        let code_hints = if graph_ready && !refs.is_empty() {
+            aimem_core::graph::prompt_hints(pid, &refs, 500)
+        } else {
+            None
+        };
+        if preview.query_hits == 0 && code_hints.is_none() {
+            if !matches!(platform, HookPlatform::Codex) {
+                println!("{{}}");
+            }
+            return Ok(());
+        }
+        let mut parts = Vec::new();
+        if preview.query_hits > 0 && !preview.rendered.trim().is_empty() {
+            parts.push(preview.rendered);
+        }
+        if let Some((hints_text, matched_files)) = code_hints {
+            parts.push(hints_text);
+            if preview.query_hits == 0 {
+                if let Ok(db) = aimem_core::db::Database::open_read_only_default() {
+                    let top_sym = refs
+                        .iter()
+                        .find(|(k, _)| k != "file")
+                        .map(|(_, v)| v.as_str())
+                        .unwrap_or("");
+                    if let Ok(linked) = db.memories_for_code(pid, top_sym, &matched_files, 3) {
+                        if !linked.is_empty() {
+                            let mut mem_lines = vec!["## Linked Memories".to_string()];
+                            for (m, via) in linked {
+                                let flat = m.content.split_whitespace().collect::<Vec<_>>().join(" ");
+                                let short: String = if flat.chars().count() > 140 {
+                                    let mut s: String = flat.chars().take(139).collect();
+                                    s.push('…');
+                                    s
+                                } else {
+                                    flat
+                                };
+                                mem_lines.push(format!(
+                                    "- [{}#{}] ({via}) {short}",
+                                    m.kind,
+                                    m.id.get(..8).unwrap_or(&m.id)
+                                ));
+                            }
+                            parts.push(mem_lines.join("\n"));
+                        }
+                    }
+                }
+            }
+        }
+        parts.join("\n\n")
+    } else {
+        let mut out = preview.rendered;
+        if graph_ready {
+            if let Some(map) = aimem_core::graph::compact_map(pid, 600) {
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push('\n');
+                out.push_str(&map);
+                out.push('\n');
+            }
+        } else if pid != "global" && detected.root_path.join(".git").exists() {
+            if let Ok(exe) = std::env::current_exe() {
+                let mut cmd = std::process::Command::new(exe);
+                cmd.args(["code", "index"])
+                    .current_dir(&detected.root_path)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x08000000);
+                }
+                let _ = cmd.spawn();
+            }
+        }
+        out
+    };
     match platform {
         HookPlatform::Claude | HookPlatform::Gemini => {
             let payload = serde_json::json!({

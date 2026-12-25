@@ -241,7 +241,11 @@ enum Commands {
         action: InboxAction,
     },
     /// Check binary path, DB access, inbox, rules, and agent permissions
-    Doctor,
+    Doctor {
+        /// Automatically install/update global rules, hooks, permissions, and PATH
+        #[arg(long)]
+        fix: bool,
+    },
     /// Show memory quality and possible context links
     Health,
     /// Create a verified SQLite backup
@@ -1157,8 +1161,8 @@ fn run(cmd: Commands) -> Result<(), String> {
                 );
             }
         },
-        Commands::Doctor => {
-            run_doctor();
+        Commands::Doctor { fix } => {
+            run_doctor(fix);
         }
         Commands::Health => {
             let db = Database::open_read_only_default().map_err(|e| e.to_string())?;
@@ -1248,7 +1252,19 @@ fn run(cmd: Commands) -> Result<(), String> {
     Ok(())
 }
 
-fn run_doctor() {
+fn run_doctor(fix: bool) {
+    if fix {
+        match install_global_rules_selective(false) {
+            Ok(paths) => println!("[FIX ] updated {} agent rule/hook config(s)", paths.len()),
+            Err(e) => println!("[WARN] install rules failed: {e}"),
+        }
+        let updated_path = aimem_core::rules::ensure_aimem_in_path();
+        println!(
+            "[FIX ] aimem PATH {}",
+            if updated_path { "updated" } else { "already ok" }
+        );
+    }
+
     if let Ok(exe) = std::env::current_exe() {
         let exe_str = exe.display().to_string();
         let in_target = exe_str.contains(r"\target\") || exe_str.contains("/target/");
@@ -1391,4 +1407,27 @@ fn run_doctor() {
         if codex_ok { "OK  " } else { "WARN" },
         codex_rules.display()
     );
+
+    let detected = detect_project(None);
+    if detected.id != "global" && detected.root_path.join(".git").exists() {
+        match graph::status(&detected.id) {
+            Ok(Some(st)) => {
+                let _ = graph::ensure_fresh(&detected.root_path, &detected.id);
+                println!(
+                    "[OK  ] code graph: {} ({} files, {} symbols, {} calls)",
+                    detected.id, st.files, st.symbols, st.calls
+                );
+            }
+            Ok(None) => match graph::index(&detected.root_path, &detected.id, false) {
+                Ok(report) => println!(
+                    "[OK  ] code graph: auto-built {} ({} files, {} symbols, {} calls)",
+                    detected.id, report.stats.files, report.stats.symbols, report.stats.calls
+                ),
+                Err(e) => println!("[WARN] code graph auto-build failed: {e}"),
+            },
+            Err(e) => println!("[WARN] code graph: {e}"),
+        }
+    } else {
+        println!("[INFO] code graph: not in a Git project");
+    }
 }

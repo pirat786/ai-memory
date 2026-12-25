@@ -113,7 +113,7 @@ Both versions used the same symbol for each language. Times are medians of seven
 
 ## Local project graph and disk usage
 
-The Code Graph tab opens with a **Global Project Tree** (folders → files → symbols with incoming/outgoing call counts) and an **Architecture Overview** (modules, cross-module call links, and most connected symbols). Click any file to inspect its symbols, or click any symbol to open its 3-column call diagram. Use `aimem code tree` in the CLI for a compact module/hub summary. Plain `aimem context` omits ID and author labels and suppresses identical entries within the same project, kind and tags. `--full` restores those labels and records. JSON and the underlying memory database are unchanged.
+The Code Graph tab opens with a **Global Project Tree** (folders → files → symbols with incoming/outgoing call counts) and an **Architecture Overview** (modules, cross-module call links, and most connected symbols). Click any file to inspect its symbols, or click any symbol to open its 3-column call diagram. Use `aimem code tree` for a compact module/hub summary, `aimem code brief <file|symbol>` for a single-shot dossier (defs, callers, callees, tests, linked memories), and `aimem code diff-impact` to analyze the blast radius of current Git changes. Existing indexes auto-refresh changed files on query, missing indexes auto-build on first `aimem code ...` or `aimem doctor` run (and in the background on `SessionStart`), a SQLite `tree_cache` keeps `tree` / `SessionStart` fast, and `aimem hook` injects a compact Code Map on `SessionStart` plus exact symbol/file hints when referenced in prompts. Plain `aimem context` omits ID and author labels and suppresses identical entries within the same project, kind and tags. `--full` restores those labels and records. JSON and the underlying memory database are unchanged.
 
 ### Built-in parser & optional fallback
 
@@ -123,6 +123,8 @@ The Code Graph tab opens with a **Global Project Tree** (folders → files → s
 ```powershell
 aimem code index
 aimem code tree
+aimem code brief crates/aimem-core/src/graph/query.rs
+aimem code diff-impact
 aimem code find Component
 aimem code callers get_logger --limit 6
 aimem code callees setAppUnsavedChanges
@@ -133,6 +135,7 @@ aimem code storage
 aimem context --query "sync_with_drive" --code --limit 0
 aimem context --query "authenticate" --code --repo owner/repo
 aimem health
+aimem doctor --fix
 aimem backup
 aimem link local/demo github.com/owner/demo
 aimem link local/demo github.com/owner/demo --apply

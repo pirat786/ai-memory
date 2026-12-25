@@ -17,7 +17,7 @@ pub fn rule_block_for(agent: &str, has_hook: bool) -> String {
 
 You have access to a shared cross-agent memory CLI (`aimem`) synced across the user's machines.
 {startup}
-- After loading context, use `aimem code find <symbol>`, `aimem code callers <symbol>` or `aimem code callees <symbol>` for compact local results. Run `aimem code index` after edits to refresh a project index. Without an index use `aimem context --query <symbol> --code --limit 0`.
+- After loading context, use `aimem code tree` for module overview, `aimem code brief <file|symbol>` for a compact dossier (defs, callers, callees, tests, linked memories), `aimem code diff-impact` for git change risk, or `aimem code find|callers|callees <symbol>`. Missing indexes auto-build on first use and changed files auto-refresh automatically; run `aimem code index --rebuild` only after timestamp restores. Without an index use `aimem context --query <symbol> --code --limit 0`.
 - **When searching past decisions or bugs**, run `aimem search "<query>"`. Use `--mode index` for a compact map or `aimem show <id>` for full entry details.
 - **Before your final reply**, check whether the conversation produced a durable fact worth reusing in a future session: an agreed project decision, a confirmed architectural constraint, a verified bug cause or fix, or an explicitly stated lasting preference. Save or update facts without waiting for the user to ask:
   - New project fact: `aimem add "<fact>" --kind <decision|arch|bug|note> --agent {agent}` (use `--stdin` for multi-line or symbol-heavy text)

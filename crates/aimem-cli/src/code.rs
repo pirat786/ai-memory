@@ -15,6 +15,21 @@ pub enum Action {
         #[arg(long)]
         json: bool,
     },
+    /// Compact dossier for a file or symbol (defs, callers, callees, tests, linked memories)
+    Brief {
+        target: String,
+        #[arg(long, default_value_t = 8)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Analyze external callers, tests, and memories affected by git changes
+    DiffImpact {
+        #[arg(long, default_value_t = 12)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
     /// Inspect a saved graph as JSON, including both directions
     Show {
         #[arg(default_value = "")]
@@ -100,10 +115,8 @@ pub fn run(action: Action, cwd: Option<&std::path::Path>) -> aimem_core::db::Res
         Action::Storage => print_json(&graph::storage()?),
         Action::Status => print_json(&graph::status(id)?),
         Action::Tree { json } => {
-            if graph::status(id)?.is_none() {
-                return Err(aimem_core::db::DbError::InvalidInput(
-                    "No graph yet. Run aimem code index in this checkout.".into(),
-                ));
+            if graph::ensure_indexed(&project.root_path, id)? {
+                eprintln!("Auto-indexed local code graph for {id}.");
             }
             let t = graph::tree(id)?;
             if *json {
@@ -130,6 +143,34 @@ pub fn run(action: Action, cwd: Option<&std::path::Path>) -> aimem_core::db::Res
                 }
             }
         }
+        Action::Brief {
+            target,
+            limit,
+            json,
+        } => {
+            if graph::ensure_indexed(&project.root_path, id)? {
+                eprintln!("Auto-indexed local code graph for {id}.");
+            }
+            let db = aimem_core::db::Database::open_read_only_default().ok();
+            let b = graph::brief(id, target, db.as_ref(), *limit)?;
+            if *json {
+                print_json(&b);
+            } else {
+                println!("{}", graph::format_brief(&b));
+            }
+        }
+        Action::DiffImpact { limit, json } => {
+            if graph::ensure_indexed(&project.root_path, id)? {
+                eprintln!("Auto-indexed local code graph for {id}.");
+            }
+            let db = aimem_core::db::Database::open_read_only_default().ok();
+            let d = graph::diff_impact(&project.root_path, id, db.as_ref(), *limit)?;
+            if *json {
+                print_json(&d);
+            } else {
+                println!("{}", graph::format_diff_impact(&d));
+            }
+        }
         Action::Clear { yes: true } => graph::clear(id)?,
         Action::Clear { yes: false } => {
             return Err(aimem_core::db::DbError::InvalidInput(
@@ -141,10 +182,8 @@ pub fn run(action: Action, cwd: Option<&std::path::Path>) -> aimem_core::db::Res
         | Action::Callees(q)
         | Action::Impact(q)
         | Action::Tests(q) => {
-            if graph::status(id)?.is_none() {
-                return Err(aimem_core::db::DbError::InvalidInput(
-                    "No graph yet. Run aimem code index in this checkout.".into(),
-                ));
+            if graph::ensure_indexed(&project.root_path, id)? {
+                eprintln!("Auto-indexed local code graph for {id}.");
             }
             let n = q.limit.clamp(1, 200);
             if matches!(action, Action::Impact(_) | Action::Tests(_)) {

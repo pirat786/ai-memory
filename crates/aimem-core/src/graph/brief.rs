@@ -1,0 +1,445 @@
+use super::*;
+use crate::db::Database;
+use std::collections::HashSet;
+
+#[derive(Serialize, Debug, Clone)]
+pub struct BriefMemory {
+    pub id: String,
+    pub kind: String,
+    pub via: String,
+    pub content: String,
+}
+
+#[derive(Serialize, Debug)]
+pub struct Brief {
+    pub target: String,
+    pub is_file: bool,
+    pub resolved_file: Option<String>,
+    pub definitions: Vec<query::Item>,
+    pub file_symbols: Vec<query::TreeSymbol>,
+    pub callers: Vec<query::Item>,
+    pub callees: Vec<query::Item>,
+    pub incoming: usize,
+    pub outgoing: usize,
+    pub tests: Vec<String>,
+    pub impact: Vec<String>,
+    pub memories: Vec<BriefMemory>,
+}
+
+#[derive(Serialize, Debug)]
+pub struct DiffImpact {
+    pub changed_files: Vec<String>,
+    pub symbols: Vec<query::Item>,
+    pub external_callers: Vec<String>,
+    pub tests: Vec<String>,
+    pub memories: Vec<BriefMemory>,
+}
+
+fn compact_text(s: &str, max_chars: usize) -> String {
+    let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max_chars {
+        flat
+    } else {
+        let mut out: String = flat.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn fetch_memories(
+    db: Option<&Database>,
+    project_id: &str,
+    symbol: &str,
+    files: &[String],
+    limit: usize,
+) -> Vec<BriefMemory> {
+    let Some(db) = db else {
+        return Vec::new();
+    };
+    db.memories_for_code(project_id, symbol, files, limit)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(m, via)| BriefMemory {
+            id: m.id.get(..8).unwrap_or(&m.id).to_string(),
+            kind: m.kind,
+            via,
+            content: compact_text(&m.content, 160),
+        })
+        .collect()
+}
+
+fn resolve_indexed_file(c: &Connection, target: &str) -> Option<String> {
+    let norm = target.trim().replace('\\', "/");
+    if norm.is_empty() {
+        return None;
+    }
+    let lower = norm.to_ascii_lowercase();
+    let looks_like_file = norm.contains('/')
+        || [
+            ".rs", ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".vue", ".svelte", ".go",
+            ".c", ".h", ".cpp", ".cc", ".hpp", ".java", ".cs", ".rb", ".php",
+        ]
+        .iter()
+        .any(|ext| lower.ends_with(ext));
+    if !looks_like_file {
+        return None;
+    }
+    c.query_row(
+        "SELECT path FROM files
+         WHERE lower(path) = lower(?1) OR lower(path) LIKE ('%/' || lower(?1))
+         ORDER BY length(path) ASC LIMIT 1",
+        [&norm],
+        |r| r.get(0),
+    )
+    .ok()
+}
+
+fn external_callers_for(
+    c: &Connection,
+    symbols: &[String],
+    exclude_files: &HashSet<String>,
+    limit: usize,
+) -> Vec<query::Item> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let Ok(mut stmt) = c.prepare(
+        "SELECT src, label, dst, path, line FROM calls JOIN files ON files.id=calls.file
+         WHERE dst=?1 ORDER BY path, line LIMIT 60",
+    ) else {
+        return out;
+    };
+    for sym in symbols {
+        if out.len() >= limit {
+            break;
+        }
+        let Ok(rows) = stmt.query_map([sym], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, u32>(4)?,
+            ))
+        }) else {
+            continue;
+        };
+        for r in rows.flatten() {
+            let (src, label, _dst, file, line) = r;
+            if exclude_files.contains(&file) {
+                continue;
+            }
+            let key = format!("{src}:{file}:{line}");
+            if seen.insert(key) {
+                out.push(query::Item {
+                    name: src,
+                    label,
+                    kind: "caller".into(),
+                    file,
+                    line,
+                    lines: Vec::new(),
+                });
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn brief(id: &str, target: &str, db: Option<&Database>, limit: usize) -> Result<Brief> {
+    let c = read(&storage::path(id))?;
+    let tx = c.unchecked_transaction()?;
+    let n = limit.clamp(1, 50);
+
+    if let Some(resolved_file) = resolve_indexed_file(&tx, target) {
+        let file_symbols = query::build_file_symbols(&tx, &resolved_file)?;
+        let non_generic: Vec<String> = file_symbols
+            .iter()
+            .filter(|s| {
+                s.name != "<module>"
+                    && s.name.len() >= 3
+                    && !query::is_generic_name(&s.name)
+            })
+            .map(|s| s.name.clone())
+            .collect();
+        let exclude: HashSet<String> = std::iter::once(resolved_file.clone()).collect();
+        let callers = external_callers_for(&tx, &non_generic, &exclude, n);
+
+        let mut tests = Vec::new();
+        let mut seen_tests = HashSet::new();
+        for sym in non_generic.iter().take(5) {
+            if tests.len() >= 8 {
+                break;
+            }
+            if let Ok(rows) = query::impact_db(&tx, sym, true, 6) {
+                for r in rows {
+                    if seen_tests.insert(r.clone()) {
+                        tests.push(r);
+                        if tests.len() >= 8 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let incoming = file_symbols.iter().map(|s| s.incoming).sum();
+        let outgoing = file_symbols.iter().map(|s| s.outgoing).sum();
+        let stem = Path::new(&resolved_file)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let memories = fetch_memories(db, id, stem, &[resolved_file.clone()], 6);
+
+        return Ok(Brief {
+            target: target.to_string(),
+            is_file: true,
+            resolved_file: Some(resolved_file),
+            definitions: Vec::new(),
+            file_symbols,
+            callers,
+            callees: Vec::new(),
+            incoming,
+            outgoing,
+            tests,
+            impact: Vec::new(),
+            memories,
+        });
+    }
+
+    let view = query::query_db(&tx, target, n, 0)?;
+    let tests = query::impact_db(&tx, &view.symbol, true, 6).unwrap_or_default();
+    let impact = query::impact_db(&tx, &view.symbol, false, 8).unwrap_or_default();
+
+    let mut files: Vec<String> = Vec::new();
+    for d in &view.definitions {
+        if !files.contains(&d.file) {
+            files.push(d.file.clone());
+        }
+    }
+    for row in view.callers.iter().chain(&view.callees) {
+        if !files.contains(&row.file) && files.len() < 12 {
+            files.push(row.file.clone());
+        }
+    }
+    let memories = fetch_memories(db, id, &view.symbol, &files, 6);
+
+    Ok(Brief {
+        target: target.to_string(),
+        is_file: false,
+        resolved_file: view.definitions.first().map(|d| d.file.clone()),
+        definitions: view.definitions,
+        file_symbols: Vec::new(),
+        callers: view.callers,
+        callees: view.callees,
+        incoming: view.incoming,
+        outgoing: view.outgoing,
+        tests,
+        impact,
+        memories,
+    })
+}
+
+pub fn format_brief(b: &Brief) -> String {
+    let mut lines = Vec::new();
+    if b.is_file {
+        let path = b.resolved_file.as_deref().unwrap_or(&b.target);
+        lines.push(format!(
+            "## Brief: {path} ({} symbols, {} in / {} out)",
+            b.file_symbols.len(),
+            b.incoming,
+            b.outgoing
+        ));
+        if !b.file_symbols.is_empty() {
+            lines.push("Symbols:".into());
+            for s in b.file_symbols.iter().take(20) {
+                lines.push(format!(
+                    "  {} {} :{}  (in {}, out {})",
+                    s.kind, s.label, s.line, s.incoming, s.outgoing
+                ));
+            }
+            if b.file_symbols.len() > 20 {
+                lines.push(format!("  +{} more", b.file_symbols.len() - 20));
+            }
+        }
+        if !b.callers.is_empty() {
+            lines.push("External callers:".into());
+            for c in &b.callers {
+                lines.push(format!("  {}  {}:{}", c.label, c.file, c.line));
+            }
+        }
+    } else {
+        lines.push(format!(
+            "## Brief: {} ({} defs, {} callers, {} callees)",
+            b.target,
+            b.definitions.len(),
+            b.incoming,
+            b.outgoing
+        ));
+        if !b.definitions.is_empty() {
+            lines.push("Definitions:".into());
+            for d in b.definitions.iter().take(8) {
+                lines.push(format!("  {} {}  {}:{}", d.kind, d.label, d.file, d.line));
+            }
+        }
+        if !b.callers.is_empty() {
+            lines.push(format!("Callers ({}):", b.incoming));
+            for c in b.callers.iter().take(8) {
+                lines.push(format!("  {}  {}:{}", c.label, c.file, c.line));
+            }
+        }
+        if !b.callees.is_empty() {
+            lines.push(format!("Callees ({}):", b.outgoing));
+            for c in b.callees.iter().take(8) {
+                lines.push(format!("  {}  {}:{}", c.label, c.file, c.line));
+            }
+        }
+        if !b.impact.is_empty() {
+            lines.push("Impact (up to 3 levels):".into());
+            for row in b.impact.iter().take(8) {
+                lines.push(format!("  {row}"));
+            }
+        }
+    }
+    if !b.tests.is_empty() {
+        lines.push("Affected tests:".into());
+        for t in &b.tests {
+            lines.push(format!("  {t}"));
+        }
+    }
+    if !b.memories.is_empty() {
+        lines.push("Linked memories:".into());
+        for m in &b.memories {
+            lines.push(format!("  [{}#{}] ({}) {}", m.kind, m.id, m.via, m.content));
+        }
+    }
+    lines.join("\n")
+}
+
+pub fn diff_impact(
+    root: &Path,
+    id: &str,
+    db: Option<&Database>,
+    limit: usize,
+) -> Result<DiffImpact> {
+    let _ = ensure_fresh(root, id);
+    let changed_files: Vec<String> = crate::project::git_changed_files(root, true)
+        .into_iter()
+        .filter(|p| engine::eligible(p))
+        .collect();
+    if changed_files.is_empty() {
+        return Ok(DiffImpact {
+            changed_files: Vec::new(),
+            symbols: Vec::new(),
+            external_callers: Vec::new(),
+            tests: Vec::new(),
+            memories: Vec::new(),
+        });
+    }
+
+    let c = read(&storage::path(id))?;
+    let tx = c.unchecked_transaction()?;
+    let n = limit.clamp(1, 50);
+    let changed_set: HashSet<String> = changed_files.iter().cloned().collect();
+
+    let mut symbols = Vec::new();
+    let mut query_names = Vec::new();
+    let mut seen_names = HashSet::new();
+    for file in &changed_files {
+        let Ok(rows) = query::build_file_symbols(&tx, file) else {
+            continue;
+        };
+        for s in rows {
+            if matches!(
+                s.kind.as_str(),
+                "function" | "method" | "class" | "struct" | "interface" | "object" | "const"
+            ) {
+                if !query::is_generic_name(&s.name)
+                    && s.name.len() >= 3
+                    && seen_names.insert(s.name.to_lowercase())
+                {
+                    query_names.push(s.name.clone());
+                }
+                symbols.push(query::Item {
+                    name: s.name,
+                    label: s.label,
+                    kind: s.kind,
+                    file: file.clone(),
+                    line: s.line,
+                    lines: Vec::new(),
+                });
+            }
+        }
+    }
+
+    let ext = external_callers_for(&tx, &query_names, &changed_set, n);
+    let external_callers: Vec<String> = ext
+        .into_iter()
+        .map(|item| format!("{}  {}:{}", item.label, item.file, item.line))
+        .collect();
+
+    let mut tests = Vec::new();
+    let mut seen_tests = HashSet::new();
+    for sym in query_names.iter().take(12) {
+        if tests.len() >= 10 {
+            break;
+        }
+        if let Ok(rows) = query::impact_db(&tx, sym, true, 5) {
+            for r in rows {
+                if seen_tests.insert(r.clone()) {
+                    tests.push(r);
+                    if tests.len() >= 10 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let top_sym = query_names.first().map(String::as_str).unwrap_or("");
+    let memories = fetch_memories(db, id, top_sym, &changed_files, 6);
+
+    Ok(DiffImpact {
+        changed_files,
+        symbols,
+        external_callers,
+        tests,
+        memories,
+    })
+}
+
+pub fn format_diff_impact(d: &DiffImpact) -> String {
+    if d.changed_files.is_empty() {
+        return "No changed source files detected.".into();
+    }
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "## Diff Impact ({} files, {} symbols)",
+        d.changed_files.len(),
+        d.symbols.len()
+    ));
+    lines.push("Changed files:".into());
+    for f in &d.changed_files {
+        lines.push(format!("  {f}"));
+    }
+    if !d.external_callers.is_empty() {
+        lines.push("External callers:".into());
+        for c in &d.external_callers {
+            lines.push(format!("  {c}"));
+        }
+    }
+    if !d.tests.is_empty() {
+        lines.push("Affected tests:".into());
+        for t in &d.tests {
+            lines.push(format!("  {t}"));
+        }
+    }
+    if !d.memories.is_empty() {
+        lines.push("Linked memories:".into());
+        for m in &d.memories {
+            lines.push(format!("  [{}#{}] ({}) {}", m.kind, m.id, m.via, m.content));
+        }
+    }
+    lines.join("\n")
+}

@@ -230,3 +230,214 @@ fn project_tree_and_file_symbols_work() {
     assert_eq!(syms[1].name, "query_all");
     assert_eq!((syms[1].incoming, syms[1].outgoing), (1, 1));
 }
+
+#[test]
+fn tree_filters_generic_noise_and_respects_language_boundaries() {
+    let c = Connection::open_in_memory().unwrap();
+    schema(&c).unwrap();
+    insert(
+        &c,
+        engine::Parsed {
+            file: "backend/service.py".into(),
+            nodes: vec![
+                ("WildberriesParser".into(), "WildberriesParser".into(), "class".into(), 1),
+                ("sync_stock".into(), "WildberriesParser.sync_stock".into(), "method".into(), 5),
+            ],
+            edges: vec![
+                ("sync_stock".into(), "WildberriesParser.sync_stock".into(), "get".into(), 6),
+                ("sync_stock".into(), "WildberriesParser.sync_stock".into(), "str".into(), 7),
+            ],
+        },
+        "1",
+    )
+    .unwrap();
+    insert(
+        &c,
+        engine::Parsed {
+            file: "frontend/api.ts".into(),
+            nodes: vec![
+                ("get".into(), "get".into(), "function".into(), 1),
+                ("str".into(), "str".into(), "function".into(), 2),
+                ("push".into(), "push".into(), "function".into(), 3),
+                ("SyncDashboard".into(), "SyncDashboard".into(), "function".into(), 4),
+            ],
+            edges: vec![("SyncDashboard".into(), "SyncDashboard".into(), "get".into(), 5)],
+        },
+        "2",
+    )
+    .unwrap();
+    insert(
+        &c,
+        engine::Parsed {
+            file: "backend/worker.py".into(),
+            nodes: vec![("run_worker".into(), "run_worker".into(), "function".into(), 1)],
+            edges: vec![("run_worker".into(), "run_worker".into(), "sync_stock".into(), 2)],
+        },
+        "3",
+    )
+    .unwrap();
+
+    let tree = query::build_tree(&c).unwrap();
+    assert!(tree.module_edges.is_empty(), "cross-language generic calls must not create backend->frontend edges: {:?}", tree.module_edges);
+    assert!(
+        tree.hubs.iter().all(|h| !matches!(h.name.as_str(), "get" | "str" | "push")),
+        "generic names must be excluded from hubs: {:?}",
+        tree.hubs
+    );
+    assert!(tree.hubs.iter().any(|h| h.name == "sync_stock"));
+}
+
+#[test]
+fn native_parser_extracts_exported_consts_objects_and_routers() {
+    let ts = parser::parse_source(
+        "frontend/src/api/assistant.ts",
+        "export const queryClient = new QueryClient({});\nexport const assistant = {\n  overview: async () => fetch('/x'),\n};\n",
+    )
+    .unwrap();
+    assert!(ts.nodes.iter().any(|(n, _, k, _)| n == "queryClient" && k == "const"));
+    assert!(ts.nodes.iter().any(|(n, _, k, _)| n == "assistant" && k == "object"));
+    assert!(ts.nodes.iter().any(|(n, l, k, _)| n == "overview" && l == "assistant.overview" && k == "method"));
+
+    let py = parser::parse_source(
+        "backend/router.py",
+        "router = APIRouter(prefix='/api')\nMAX_RETRIES = 3\n",
+    )
+    .unwrap();
+    assert!(py.nodes.iter().any(|(n, _, k, _)| n == "router" && k == "const"));
+    assert!(!py.nodes.iter().any(|(n, _, _, _)| n == "MAX_RETRIES"));
+}
+
+#[test]
+fn brief_and_compact_map_and_prompt_hints_work() {
+    let tmp = std::env::temp_dir().join(format!("aimem_brief_{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&tmp).unwrap();
+    let id = "local/brief-demo";
+    let db_path = storage::path(id);
+    if let Some(parent) = db_path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    let _ = fs::remove_file(&db_path);
+    {
+        let c = Connection::open(&db_path).unwrap();
+        schema(&c).unwrap();
+        insert(
+            &c,
+            engine::Parsed {
+                file: "src/core/engine.rs".into(),
+                nodes: vec![("build_plan".into(), "build_plan".into(), "function".into(), 10)],
+                edges: vec![("build_plan".into(), "build_plan".into(), "validate_plan".into(), 12)],
+            },
+            "1",
+        )
+        .unwrap();
+        insert(
+            &c,
+            engine::Parsed {
+                file: "src/cli/run.rs".into(),
+                nodes: vec![("execute_cli".into(), "execute_cli".into(), "function".into(), 5)],
+                edges: vec![("execute_cli".into(), "execute_cli".into(), "build_plan".into(), 8)],
+            },
+            "2",
+        )
+        .unwrap();
+        insert(
+            &c,
+            engine::Parsed {
+                file: "tests/plan_test.rs".into(),
+                nodes: vec![("test_plan".into(), "test_plan".into(), "function".into(), 1)],
+                edges: vec![("test_plan".into(), "test_plan".into(), "build_plan".into(), 3)],
+            },
+            "3",
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO meta VALUES(?1,?2,?3,0)",
+            params![id, tmp.to_string_lossy(), "2026-01-01T00:00:00Z"],
+        )
+        .unwrap();
+    }
+
+    let fb = brief::brief(id, "src/core/engine.rs", None, 8).unwrap();
+    assert!(fb.is_file);
+    assert_eq!(fb.file_symbols.len(), 1);
+    assert!(!fb.callers.is_empty());
+    assert!(!fb.tests.is_empty());
+
+    let sb = brief::brief(id, "build_plan", None, 8).unwrap();
+    assert!(!sb.is_file);
+    assert_eq!(sb.incoming, 2);
+    assert_eq!(sb.outgoing, 1);
+    assert!(brief::format_brief(&sb).contains("build_plan"));
+
+    let map = query::compact_map(id, 600).unwrap();
+    assert!(map.contains("Code Map"));
+
+    let hints = query::prompt_hints(id, &[("symbol".into(), "build_plan".into())], 500).unwrap();
+    assert!(hints.0.contains("build_plan"));
+    assert_eq!(hints.1, vec!["src/core/engine.rs"]);
+
+    let _ = fs::remove_file(&db_path);
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+static GRAPH_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[test]
+fn ensure_fresh_updates_modified_file_automatically() {
+    let _guard = GRAPH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = std::env::temp_dir().join(format!("aimem_fresh_{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&path).unwrap();
+    assert!(Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&path)
+        .status()
+        .unwrap()
+        .success());
+    let root = path.canonicalize().unwrap();
+    let f = root.join("app.py");
+    fs::write(&f, "def alpha_func():\n    return 1\n").unwrap();
+    let id = crate::project::detect_project(Some(&root)).id;
+    let _ = storage::clear(&id);
+    index(&root, &id, true).unwrap();
+    assert_eq!(query::view(&id, "beta_func", 5, 0).unwrap().matches, 0);
+
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(&f, "def alpha_func():\n    return beta_func()\n\ndef beta_func():\n    return 2\n").unwrap();
+    assert!(ensure_fresh(&root, &id));
+    assert_eq!(query::view(&id, "beta_func", 5, 0).unwrap().matches, 1);
+
+    let _ = storage::clear(&id);
+    let _ = fs::remove_dir_all(&path);
+}
+
+#[test]
+fn ensure_indexed_auto_builds_and_populates_tree_cache() {
+    let _guard = GRAPH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = std::env::temp_dir().join(format!("aimem_auto_{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&path).unwrap();
+    assert!(Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&path)
+        .status()
+        .unwrap()
+        .success());
+    let root = path.canonicalize().unwrap();
+    fs::write(root.join("svc.py"), "def handle_order():\n    return save_order()\n").unwrap();
+    let id = crate::project::detect_project(Some(&root)).id;
+    let _ = storage::clear(&id);
+
+    assert!(ensure_indexed(&root, &id).unwrap());
+    let c = read(&storage::path(&id)).unwrap();
+    let cached_rows: i64 = c
+        .query_row("SELECT count(*) FROM tree_cache", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(cached_rows, 1);
+    drop(c);
+
+    let t = query::tree(&id).unwrap();
+    assert_eq!(t.total_files, 1);
+    assert!(!ensure_indexed(&root, &id).unwrap());
+
+    let _ = storage::clear(&id);
+    let _ = fs::remove_dir_all(&path);
+}

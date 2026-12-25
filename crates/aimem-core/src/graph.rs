@@ -1,11 +1,15 @@
+mod brief;
 mod engine;
 mod parser;
 mod query;
 mod storage;
+pub use brief::{
+    brief, diff_impact, format_brief, format_diff_impact, Brief, BriefMemory, DiffImpact,
+};
 use crate::db::{data_dir, DbError, Result};
 pub use query::{
-    diagram, file_symbols, impact, lookup, tree, view, Diagram, ModuleEdge, ProjectTree, TreeFile,
-    TreeHub, TreeSymbol, View,
+    compact_map, diagram, file_symbols, impact, lookup, prompt_hints, tree, view, Diagram,
+    ModuleEdge, ProjectTree, TreeFile, TreeHub, TreeSymbol, View,
 };
 use rusqlite::{params, Connection, OpenFlags};
 use serde::Serialize;
@@ -42,6 +46,7 @@ pub struct Report {
 fn schema(c: &Connection) -> Result<()> {
     c.execute_batch("PRAGMA foreign_keys=ON;
         CREATE TABLE IF NOT EXISTS meta(project TEXT,root TEXT,updated TEXT,skipped INTEGER);
+        CREATE TABLE IF NOT EXISTS tree_cache(updated TEXT,json TEXT);
         CREATE TABLE IF NOT EXISTS files(id INTEGER PRIMARY KEY,path TEXT UNIQUE,stamp TEXT);
         CREATE TABLE IF NOT EXISTS nodes(file INTEGER REFERENCES files(id) ON DELETE CASCADE,name TEXT COLLATE NOCASE,label TEXT,kind TEXT,line INTEGER);
         CREATE TABLE IF NOT EXISTS calls(file INTEGER REFERENCES files(id) ON DELETE CASCADE,src TEXT COLLATE NOCASE,label TEXT,dst TEXT COLLATE NOCASE,line INTEGER);
@@ -242,18 +247,126 @@ fn refresh(c: &mut Connection, root: &Path, id: &str, force: bool) -> Result<(us
             "No changed files could be parsed. Previous index retained.",
         ));
     }
+    let updated = chrono::Utc::now().to_rfc3339();
     tx.execute("DELETE FROM meta", [])?;
     tx.execute(
         "INSERT INTO meta VALUES(?,?,?,?)",
         params![
             id,
             root.to_string_lossy(),
-            chrono::Utc::now().to_rfc3339(),
+            &updated,
             skipped
         ],
     )?;
+    update_tree_cache(&tx, &updated);
     tx.commit()?;
     Ok((parsed, old.len()))
+}
+
+fn update_tree_cache(c: &Connection, updated: &str) {
+    let _ = c.execute_batch("CREATE TABLE IF NOT EXISTS tree_cache(updated TEXT,json TEXT);");
+    if let Ok(tree) = query::build_tree(c) {
+        if let Ok(json) = serde_json::to_string(&tree) {
+            let _ = c.execute("DELETE FROM tree_cache", []);
+            let _ = c.execute("INSERT INTO tree_cache VALUES(?1,?2)", params![updated, json]);
+        }
+    }
+}
+
+pub fn ensure_indexed(root: &Path, id: &str) -> Result<bool> {
+    if id == "global" || !root.join(".git").exists() {
+        return Err(fail("Not a Git repository; run inside a Git project."));
+    }
+    if let Some(st) = status(id)? {
+        if root.canonicalize().ok().as_deref() == Some(Path::new(&st.root)) {
+            let _ = ensure_fresh(root, id);
+            return Ok(false);
+        }
+    }
+    index(root, id, false)?;
+    Ok(true)
+}
+
+pub fn ensure_fresh(root: &Path, id: &str) -> bool {
+    let path = storage::path(id);
+    if !path.is_file() {
+        return false;
+    }
+    let Ok(canon_root) = root.canonicalize() else {
+        return false;
+    };
+    let Ok(info) = stats(&path) else {
+        return false;
+    };
+    if Path::new(&info.root) != canon_root {
+        return false;
+    }
+    let changed: Vec<String> = crate::project::git_changed_files(&canon_root, false)
+        .into_iter()
+        .filter(|p| engine::eligible(p))
+        .collect();
+    if changed.is_empty() || changed.len() > 50 {
+        return false;
+    }
+    let Ok(ro) = read(&path) else {
+        return false;
+    };
+    let mut to_parse = Vec::new();
+    let mut to_delete = Vec::new();
+    let mut stored_stmt = match ro.prepare("SELECT stamp FROM files WHERE path=?1") {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    for rel in &changed {
+        let existing: Option<String> = stored_stmt.query_row([rel], |r| r.get(0)).ok();
+        match stamp(&canon_root, rel) {
+            Some((tag, _)) => {
+                if existing.as_ref() != Some(&tag) {
+                    to_parse.push((rel.clone(), tag));
+                }
+            }
+            None => {
+                if existing.is_some() {
+                    to_delete.push(rel.clone());
+                }
+            }
+        }
+    }
+    drop(stored_stmt);
+    drop(ro);
+    if to_parse.is_empty() && to_delete.is_empty() {
+        return false;
+    }
+    let Ok(_lock) = storage::lock() else {
+        return false;
+    };
+    let Ok(mut c) = Connection::open(&path) else {
+        return false;
+    };
+    let Ok(tx) = c.transaction() else {
+        return false;
+    };
+    for rel in &to_delete {
+        let _ = tx.execute("DELETE FROM files WHERE path=?1", [rel]);
+    }
+    if !to_parse.is_empty() {
+        let batch: Vec<String> = to_parse.iter().map(|(f, _)| f.clone()).collect();
+        let mut tags: HashMap<String, String> = to_parse.into_iter().collect();
+        if let Ok(rows) = engine::parse(&canon_root, &batch) {
+            for p in rows {
+                if let Some(tag) = tags.remove(&p.file) {
+                    let _ = insert(&tx, p, &tag);
+                }
+            }
+        }
+        for leftover in tags.keys() {
+            let _ = tx.execute("DELETE FROM files WHERE path=?1", [leftover]);
+        }
+    }
+    let updated = chrono::Utc::now().to_rfc3339();
+    let _ = tx.execute("UPDATE meta SET updated=?1", [&updated]);
+    update_tree_cache(&tx, &updated);
+    tx.commit().is_ok()
 }
 
 pub fn index(root: &Path, id: &str, force: bool) -> Result<Report> {

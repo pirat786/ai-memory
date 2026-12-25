@@ -147,7 +147,7 @@ mod links;
 mod maintenance;
 mod search;
 mod snapshot;
-pub use links::{LinkSyncReport, MemoryLink};
+pub use links::{extract_code_refs, LinkSyncReport, MemoryLink};
 pub use maintenance::{ConsolidationPacket, Health};
 pub use search::{SearchOptions, SearchResult};
 

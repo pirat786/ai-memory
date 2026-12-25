@@ -178,6 +178,31 @@ pub fn git_context_hints(root: &Path) -> (Option<String>, Vec<String>) {
     (branch, hints)
 }
 
+pub fn git_changed_files(root: &Path, include_last_commit_fallback: bool) -> Vec<String> {
+    let mut files = Vec::new();
+    if let Some(status) = run_git(root, &["status", "--porcelain"]) {
+        for line in status.lines() {
+            let path = line.get(3..).unwrap_or("").trim();
+            let path = path.rsplit(" -> ").next().unwrap_or(path).trim_matches('"');
+            let norm = path.replace('\\', "/");
+            if !norm.is_empty() && !files.contains(&norm) {
+                files.push(norm);
+            }
+        }
+    }
+    if files.is_empty() && include_last_commit_fallback {
+        if let Some(diff) = run_git(root, &["diff", "--name-only", "HEAD~1..HEAD"]) {
+            for line in diff.lines() {
+                let norm = line.trim().replace('\\', "/");
+                if !norm.is_empty() && !files.contains(&norm) {
+                    files.push(norm);
+                }
+            }
+        }
+    }
+    files
+}
+
 pub fn normalize_git_remote(remote: &str) -> Option<String> {
     let trimmed = remote.trim().trim_end_matches('/').trim_end_matches(".git");
     if trimmed.is_empty() {

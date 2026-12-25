@@ -458,14 +458,14 @@ pub struct TreeSymbol {
     pub outgoing: usize,
 }
 
-#[derive(Serialize, Debug, Clone)]
+#[derive(Serialize, serde::Deserialize, Debug, Clone)]
 pub struct TreeFile {
     pub path: String,
     pub symbol_count: usize,
     pub call_count: usize,
 }
 
-#[derive(Serialize, Debug, Clone)]
+#[derive(Serialize, serde::Deserialize, Debug, Clone)]
 pub struct TreeHub {
     pub name: String,
     pub label: String,
@@ -476,14 +476,14 @@ pub struct TreeHub {
     pub outgoing: usize,
 }
 
-#[derive(Serialize, Debug, Clone)]
+#[derive(Serialize, serde::Deserialize, Debug, Clone)]
 pub struct ModuleEdge {
     pub from: String,
     pub to: String,
     pub count: usize,
 }
 
-#[derive(Serialize, Debug)]
+#[derive(Serialize, serde::Deserialize, Debug)]
 pub struct ProjectTree {
     pub total_files: usize,
     pub total_symbols: usize,
@@ -505,6 +505,181 @@ fn is_test_path(path: &str) -> bool {
         || lower.starts_with("tests/")
 }
 
+fn is_migration_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.contains("alembic/versions")
+        || lower.contains("/migrations/")
+        || lower.starts_with("migrations/")
+}
+
+pub(super) fn lang_family(path: &str) -> &'static str {
+    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "vue" | "svelte" => "js",
+        "py" => "py",
+        "rs" => "rs",
+        "go" => "go",
+        "c" | "h" | "cpp" | "cc" | "hpp" => "c",
+        "java" | "kt" | "scala" => "jvm",
+        "cs" => "cs",
+        "rb" => "rb",
+        "php" => "php",
+        _ => "other",
+    }
+}
+
+pub(super) fn is_generic_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "get"
+            | "set"
+            | "str"
+            | "int"
+            | "bool"
+            | "len"
+            | "new"
+            | "run"
+            | "main"
+            | "init"
+            | "default"
+            | "clone"
+            | "from"
+            | "into"
+            | "as_ref"
+            | "unwrap"
+            | "expect"
+            | "ok"
+            | "err"
+            | "some"
+            | "none"
+            | "map"
+            | "filter"
+            | "reduce"
+            | "find"
+            | "push"
+            | "pop"
+            | "join"
+            | "split"
+            | "trim"
+            | "strip"
+            | "replace"
+            | "format"
+            | "parse"
+            | "read"
+            | "write"
+            | "open"
+            | "close"
+            | "send"
+            | "recv"
+            | "start"
+            | "stop"
+            | "reset"
+            | "clear"
+            | "delete"
+            | "remove"
+            | "insert"
+            | "update"
+            | "create"
+            | "add"
+            | "append"
+            | "extend"
+            | "keys"
+            | "values"
+            | "items"
+            | "count"
+            | "size"
+            | "empty"
+            | "next"
+            | "prev"
+            | "first"
+            | "last"
+            | "sort"
+            | "copy"
+            | "move"
+            | "check"
+            | "test"
+            | "call"
+            | "apply"
+            | "bind"
+            | "exec"
+            | "execute"
+            | "query"
+            | "fetch"
+            | "load"
+            | "save"
+            | "dump"
+            | "dumps"
+            | "loads"
+            | "json"
+            | "text"
+            | "data"
+            | "value"
+            | "name"
+            | "type"
+            | "kind"
+            | "id"
+            | "key"
+            | "index"
+            | "list"
+            | "dict"
+            | "array"
+            | "object"
+            | "string"
+            | "number"
+            | "error"
+            | "warn"
+            | "info"
+            | "debug"
+            | "log"
+            | "print"
+            | "println"
+            | "printf"
+            | "render"
+            | "setup"
+            | "upgrade"
+            | "downgrade"
+            | "to_string"
+            | "tostring"
+            | "valueof"
+            | "equals"
+            | "hashcode"
+            | "has"
+            | "includes"
+            | "contains"
+            | "startswith"
+            | "endswith"
+            | "match"
+            | "search"
+            | "sub"
+            | "slice"
+            | "concat"
+            | "flat"
+            | "foreach"
+            | "then"
+            | "catch"
+            | "finally"
+            | "resolve"
+            | "reject"
+            | "emit"
+            | "on"
+            | "off"
+            | "once"
+            | "select"
+            | "where"
+            | "order"
+            | "limit"
+            | "offset"
+            | "group"
+            | "commit"
+            | "rollback"
+            | "flush"
+            | "sync"
+            | "wait"
+            | "sleep"
+    )
+}
+
 fn module_key(path: &str) -> String {
     let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
     if parts.len() <= 1 {
@@ -521,7 +696,7 @@ fn module_key(path: &str) -> String {
 fn kind_priority(kind: &str) -> u8 {
     match kind {
         "function" | "method" => 3,
-        "class" | "struct" | "interface" | "trait" | "enum" => 2,
+        "class" | "struct" | "interface" | "trait" | "enum" | "object" => 2,
         _ => 1,
     }
 }
@@ -529,26 +704,55 @@ fn kind_priority(kind: &str) -> u8 {
 pub fn tree(id: &str) -> Result<ProjectTree> {
     let c = read(&storage::path(id))?;
     let tx = c.unchecked_transaction()?;
+    if let Ok(raw) = tx.query_row(
+        "SELECT tc.json FROM tree_cache tc JOIN meta m ON tc.updated = m.updated LIMIT 1",
+        [],
+        |r| r.get::<_, String>(0),
+    ) {
+        if let Ok(cached) = serde_json::from_str::<ProjectTree>(&raw) {
+            return Ok(cached);
+        }
+    }
     build_tree(&tx)
 }
 
 pub(super) fn build_tree(c: &Connection) -> Result<ProjectTree> {
-    let mut incoming_map: HashMap<String, usize> = HashMap::new();
+    let mut incoming_map: HashMap<(String, &'static str), usize> = HashMap::new();
     {
-        let mut stmt = c.prepare("SELECT lower(dst), count(*) FROM calls GROUP BY lower(dst)")?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, usize>(1)?)))?;
+        let mut stmt = c.prepare(
+            "SELECT lower(c.dst), f.path, count(*)
+             FROM calls c JOIN files f ON f.id=c.file
+             GROUP BY lower(c.dst), f.path",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, usize>(2)?,
+            ))
+        })?;
         for r in rows {
-            let (k, v) = r?;
-            incoming_map.insert(k, v);
+            let (k, path, v) = r?;
+            *incoming_map.entry((k, lang_family(&path))).or_insert(0) += v;
         }
     }
-    let mut outgoing_map: HashMap<String, usize> = HashMap::new();
+    let mut outgoing_map: HashMap<(String, &'static str), usize> = HashMap::new();
     {
-        let mut stmt = c.prepare("SELECT lower(src), count(*) FROM calls GROUP BY lower(src)")?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, usize>(1)?)))?;
+        let mut stmt = c.prepare(
+            "SELECT lower(c.src), f.path, count(*)
+             FROM calls c JOIN files f ON f.id=c.file
+             GROUP BY lower(c.src), f.path",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, usize>(2)?,
+            ))
+        })?;
         for r in rows {
-            let (k, v) = r?;
-            outgoing_map.insert(k, v);
+            let (k, path, v) = r?;
+            *outgoing_map.entry((k, lang_family(&path))).or_insert(0) += v;
         }
     }
 
@@ -578,10 +782,10 @@ pub(super) fn build_tree(c: &Connection) -> Result<ProjectTree> {
     }
     let total_files = files.len();
 
-    // Collect symbol definitions for hubs and symbol -> module mapping
-    let mut best_hub: HashMap<String, (u8, bool, TreeHub)> = HashMap::new();
-    let mut sym_modules: HashMap<String, HashSet<String>> = HashMap::new();
-    let mut sym_preferred_module: HashMap<String, (bool, String)> = HashMap::new();
+    // Collect symbol definitions for hubs and language-scoped symbol -> module mapping
+    let mut best_hub: HashMap<(String, &'static str), (u8, bool, TreeHub)> = HashMap::new();
+    let mut sym_modules: HashMap<(String, &'static str), HashSet<String>> = HashMap::new();
+    let mut sym_preferred_module: HashMap<(String, &'static str), (bool, String)> = HashMap::new();
     {
         let mut stmt = c.prepare(
             "SELECT n.name, n.label, n.kind, f.path, n.line
@@ -601,24 +805,35 @@ pub(super) fn build_tree(c: &Connection) -> Result<ProjectTree> {
             if name == "<module>" {
                 continue;
             }
-            let key = name.to_lowercase();
+            let key = (name.to_lowercase(), lang_family(&file));
             let test = is_test_path(&file);
+            let migration = is_migration_path(&file);
             let mod_name = module_key(&file);
-            sym_modules
-                .entry(key.clone())
-                .or_default()
-                .insert(mod_name.clone());
-            sym_preferred_module
-                .entry(key.clone())
-                .and_modify(|(prev_test, prev_mod)| {
-                    if *prev_test && !test {
-                        *prev_test = false;
-                        *prev_mod = mod_name.clone();
-                    }
-                })
-                .or_insert((test, mod_name));
+            if !test && !migration {
+                sym_modules
+                    .entry(key.clone())
+                    .or_default()
+                    .insert(mod_name.clone());
+                sym_preferred_module
+                    .entry(key.clone())
+                    .and_modify(|(prev_test, prev_mod)| {
+                        if *prev_test {
+                            *prev_test = false;
+                            *prev_mod = mod_name.clone();
+                        }
+                    })
+                    .or_insert((false, mod_name));
+            } else {
+                sym_modules
+                    .entry(key.clone())
+                    .or_default()
+                    .insert(mod_name.clone());
+                sym_preferred_module
+                    .entry(key.clone())
+                    .or_insert((true, mod_name));
+            }
 
-            if name.len() < 3 || test {
+            if name.len() < 3 || test || migration || is_generic_name(&name) {
                 continue;
             }
             let incoming = incoming_map.get(&key).copied().unwrap_or(0);
@@ -655,7 +870,7 @@ pub(super) fn build_tree(c: &Connection) -> Result<ProjectTree> {
     });
     hubs.truncate(12);
 
-    // Cross-module call aggregation (skip ambiguous symbols defined in >3 modules)
+    // Cross-module call aggregation (same language family only, skip generic/ambiguous symbols)
     let mut edge_counts: HashMap<(String, String), usize> = HashMap::new();
     {
         let mut stmt = c.prepare(
@@ -671,9 +886,13 @@ pub(super) fn build_tree(c: &Connection) -> Result<ProjectTree> {
             ))
         })?;
         for r in rows {
-            let (src_path, dst_key, cnt) = r?;
+            let (src_path, dst_name, cnt) = r?;
+            if is_generic_name(&dst_name) {
+                continue;
+            }
+            let dst_key = (dst_name, lang_family(&src_path));
             if let Some(mods) = sym_modules.get(&dst_key) {
-                if mods.len() > 3 {
+                if mods.len() > 2 {
                     continue;
                 }
             } else {
@@ -708,6 +927,181 @@ pub(super) fn build_tree(c: &Connection) -> Result<ProjectTree> {
         module_edges,
         files,
     })
+}
+
+pub fn compact_map(id: &str, max_chars: usize) -> Option<String> {
+    let t = tree(id).ok()?;
+    if t.total_files == 0 {
+        return None;
+    }
+    let mut mod_counts: HashMap<String, usize> = HashMap::new();
+    for f in &t.files {
+        *mod_counts.entry(module_key(&f.path)).or_insert(0) += 1;
+    }
+    let mut mods: Vec<(String, usize)> = mod_counts.into_iter().collect();
+    mods.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let mut lines = vec![format!(
+        "## Code Map ({} files, {} symbols, {} calls)",
+        t.total_files, t.total_symbols, t.total_calls
+    )];
+    if !mods.is_empty() {
+        let list: Vec<String> = mods
+            .iter()
+            .take(6)
+            .map(|(m, cnt)| format!("{m} ({cnt})"))
+            .collect();
+        lines.push(format!("- Modules: {}", list.join(", ")));
+    }
+    if !t.module_edges.is_empty() {
+        let edges: Vec<String> = t
+            .module_edges
+            .iter()
+            .take(5)
+            .map(|e| format!("{}->{} ({})", e.from, e.to, e.count))
+            .collect();
+        lines.push(format!("- Links: {}", edges.join(", ")));
+    }
+    if !t.hubs.is_empty() {
+        let hubs: Vec<String> = t
+            .hubs
+            .iter()
+            .take(6)
+            .map(|h| format!("{} ({}:{})", h.name, h.file, h.line))
+            .collect();
+        lines.push(format!("- Hubs: {}", hubs.join(", ")));
+    }
+
+    let mut out = String::new();
+    for line in lines {
+        if out.chars().count() + line.chars().count() + 1 > max_chars {
+            break;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&line);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+pub fn prompt_hints(
+    id: &str,
+    refs: &[(String, String)],
+    max_chars: usize,
+) -> Option<(String, Vec<String>)> {
+    if refs.is_empty() {
+        return None;
+    }
+    let c = read(&storage::path(id)).ok()?;
+    let tx = c.unchecked_transaction().ok()?;
+    let mut lines = Vec::new();
+    let mut matched_files = Vec::new();
+    let mut seen = HashSet::new();
+
+    for (kind, key) in refs {
+        if lines.len() >= 3 {
+            break;
+        }
+        if kind != "file" && (key.len() < 3 || is_generic_name(key)) {
+            continue;
+        }
+        if !seen.insert(format!("{kind}:{}", key.to_lowercase())) {
+            continue;
+        }
+        if kind == "file" {
+            let norm = key.replace('\\', "/");
+            let found: Option<(i64, String)> = tx
+                .query_row(
+                    "SELECT id, path FROM files
+                     WHERE lower(path) = lower(?1) OR lower(path) LIKE ('%/' || lower(?1))
+                     ORDER BY length(path) ASC LIMIT 1",
+                    [&norm],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .ok();
+            if let Some((fid, path)) = found {
+                let mut stmt = match tx.prepare(
+                    "SELECT name FROM nodes WHERE file=?1 ORDER BY kind IN ('function','method','class','struct') DESC, line ASC LIMIT 6",
+                ) {
+                    Ok(s) => s,
+                    Err(_) => continue,
+                };
+                let syms: Vec<String> = stmt
+                    .query_map([fid], |r| r.get(0))
+                    .ok()
+                    .map(|rs| rs.flatten().collect())
+                    .unwrap_or_default();
+                if !matched_files.contains(&path) {
+                    matched_files.push(path.clone());
+                }
+                let count: usize = tx
+                    .query_row("SELECT count(*) FROM nodes WHERE file=?1", [fid], |r| r.get(0))
+                    .unwrap_or(syms.len());
+                lines.push(format!(
+                    "- file {path} ({count} symbols: {})",
+                    syms.join(", ")
+                ));
+            }
+        } else {
+            let def: Option<(String, String, String, String, u32)> = tx
+                .query_row(
+                    "SELECT n.name, n.label, n.kind, f.path, n.line
+                     FROM nodes n JOIN files f ON f.id=n.file
+                     WHERE lower(n.name) = lower(?1)
+                     ORDER BY n.kind IN ('function','method','class','struct','interface','object','const') DESC, n.line ASC
+                     LIMIT 1",
+                    [key],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .ok();
+            if let Some((name, label, sym_kind, path, line)) = def {
+                let inc: usize = tx
+                    .query_row("SELECT count(*) FROM calls WHERE dst=?1", [&name], |r| r.get(0))
+                    .unwrap_or(0);
+                let out_cnt: usize = tx
+                    .query_row("SELECT count(*) FROM calls WHERE src=?1", [&name], |r| r.get(0))
+                    .unwrap_or(0);
+                let callers: Vec<String> = tx
+                    .prepare("SELECT c.label, f.path, c.line FROM calls c JOIN files f ON f.id=c.file WHERE c.dst=?1 ORDER BY f.path, c.line LIMIT 2")
+                    .ok()
+                    .and_then(|mut s| {
+                        s.query_map([&name], |r| {
+                            Ok(format!(
+                                "{}:{}:{}",
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, u32>(2)?
+                            ))
+                        })
+                        .ok()
+                        .map(|rs| rs.flatten().collect())
+                    })
+                    .unwrap_or_default();
+                if !matched_files.contains(&path) {
+                    matched_files.push(path.clone());
+                }
+                let mut entry = format!("- {sym_kind} {label} {path}:{line} (in {inc}, out {out_cnt})");
+                if !callers.is_empty() {
+                    entry.push_str(&format!(" <- {}", callers.join(", ")));
+                }
+                lines.push(entry);
+            }
+        }
+    }
+
+    if lines.is_empty() {
+        return None;
+    }
+    let mut text = String::from("## Code Hints");
+    for line in lines {
+        if text.chars().count() + line.chars().count() + 1 > max_chars {
+            break;
+        }
+        text.push('\n');
+        text.push_str(&line);
+    }
+    Some((text, matched_files))
 }
 
 pub fn file_symbols(id: &str, file_path: &str) -> Result<Vec<TreeSymbol>> {
@@ -758,6 +1152,10 @@ pub(super) fn build_file_symbols(c: &Connection, file_path: &str) -> Result<Vec<
 
 pub fn impact(id: &str, q: &str, tests: bool, limit: usize) -> Result<Vec<String>> {
     let c = read(&storage::path(id))?;
+    impact_db(&c, q, tests, limit)
+}
+
+pub(super) fn impact_db(c: &Connection, q: &str, tests: bool, limit: usize) -> Result<Vec<String>> {
     let mut seen = HashSet::new();
     let mut queue = VecDeque::from([(parse_query(q)?.0, 0)]);
     let mut lines = Vec::new();
@@ -769,7 +1167,7 @@ pub fn impact(id: &str, q: &str, tests: bool, limit: usize) -> Result<Vec<String
             break;
         }
         let callers = items(
-            &c,
+            c,
             "SELECT src,label,'caller',path,line FROM calls JOIN files ON files.id=calls.file
            WHERE dst=?1 ORDER BY path,line LIMIT ?2 OFFSET ?3",
             &name,

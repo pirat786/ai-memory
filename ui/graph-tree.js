@@ -22,6 +22,8 @@ function kindMeta(kind) {
     case 'trait': return { short: 'if', cls: 'k-iface' };
     case 'enum': return { short: 'en', cls: 'k-enum' };
     case 'type': return { short: 'tp', cls: 'k-type' };
+    case 'object': return { short: 'obj', cls: 'k-class' };
+    case 'const': return { short: 'val', cls: 'k-type' };
     case 'module': return { short: 'mod', cls: 'k-mod' };
     default: return { short: String(kind || 'sym').slice(0, 3), cls: 'k-other' };
   }
