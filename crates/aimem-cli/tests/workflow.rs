@@ -1173,3 +1173,93 @@ fn stage8_mcp_server_handoff_session_reads_and_dedup() {
     assert!(ctx_text.contains("MCP smoke fact alpha"), "MCP aimem_context must return saved memories: {ctx_text}");
     assert!(lines[8]["result"]["content"][0]["text"].as_str().unwrap().contains("-> global"));
 }
+
+#[test]
+fn code_inspect_cli_and_mcp_work() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let repo = Repo::new();
+    repo.write(
+        "src/alpha.py",
+        "def compute_alpha(items):\n    total = 0\n    for item in items:\n        if item > 10:\n            total += item * 2\n        else:\n            total += item + 1\n    return total\n",
+    );
+    repo.write(
+        "src/beta.py",
+        "def compute_beta(values):\n    acc = 1\n    for val in values:\n        if val > 99:\n            acc += val * 3\n        else:\n            acc += val + 5\n    return acc\n",
+    );
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-q", "-m", "init"]);
+
+    let _ = repo.ok(&["code", "index"]);
+
+    let out_file = repo.ok(&["code", "outline", "src/alpha.py"]);
+    assert!(out_file.contains("compute_alpha") && out_file.contains("L1-L"), "{out_file}");
+
+    let out_repo = repo.ok(&["code", "outline", "--min-lines", "5"]);
+    assert!(out_repo.contains("compute_alpha") && out_repo.contains("compute_beta"), "{out_repo}");
+
+    let srch = repo.ok(&["code", "search", "total", "acc", "--mode", "count"]);
+    assert!(srch.contains("src/alpha.py") && srch.contains("src/beta.py"), "{srch}");
+
+    let sl1 = repo.ok(&["code", "slice", "src/alpha.py:1-3", "--session", "insp1"]);
+    assert!(sl1.contains("def compute_alpha"), "{sl1}");
+    let sl2 = repo.ok(&["code", "slice", "src/alpha.py:1-3", "--session", "insp1"]);
+    assert!(sl2.contains("[already read in session (unchanged)]"), "{sl2}");
+    let sl3 = repo.ok(&["code", "slice", "src/alpha.py:1-3", "--session", "insp1", "--force"]);
+    assert!(sl3.contains("def compute_alpha"), "{sl3}");
+
+    // MCP round-trip for the 4 new tools
+    let mut child = Command::new(env!("CARGO_BIN_EXE_aimem"))
+        .current_dir(repo.root())
+        .env("AIMEM_DATA_DIR", repo.0.join("data"))
+        .env_remove("AIMEM_INBOX_DIR")
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let cwd = repo.root().to_string_lossy().to_string();
+    let msgs = [
+        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}),
+        serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+        serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"aimem_code_outline","arguments":{"files":["src/alpha.py"],"cwd":cwd}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"aimem_code_search","arguments":{"queries":[{"pattern":"compute_alpha","mode":"count"},{"pattern":"compute_beta","mode":"files"}],"cwd":cwd}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"aimem_code_slice","arguments":{"specs":["src/alpha.py:1-4"],"session":"mcp-s1","cwd":cwd}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"aimem_code_slice","arguments":{"specs":["src/alpha.py:1-4"],"session":"mcp-s1","cwd":cwd}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"aimem_code_duplicates","arguments":{"limit":10,"cwd":cwd}}}),
+    ];
+    for m in msgs {
+        writeln!(stdin, "{m}").unwrap();
+    }
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{:?}", String::from_utf8_lossy(&out.stderr));
+    let lines: Vec<serde_json::Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).expect(l))
+        .collect();
+    assert_eq!(lines.len(), 7, "{lines:?}");
+    let tools: Vec<&str> = lines[1]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    for expected in [
+        "aimem_code_outline",
+        "aimem_code_search",
+        "aimem_code_slice",
+        "aimem_code_duplicates",
+    ] {
+        assert!(tools.contains(&expected), "missing MCP tool {expected}: {tools:?}");
+    }
+    assert!(lines[2]["result"]["content"][0]["text"].as_str().unwrap().contains("compute_alpha"));
+    let srch_txt = lines[3]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(srch_txt.contains("src/alpha.py") && srch_txt.contains("src/beta.py"), "{srch_txt}");
+    assert!(lines[4]["result"]["content"][0]["text"].as_str().unwrap().contains("def compute_alpha"));
+    assert!(lines[5]["result"]["content"][0]["text"].as_str().unwrap().contains("[already read in session (unchanged)]"));
+    let dup_txt = lines[6]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(dup_txt.contains("[ast-clone]"), "expected [ast-clone] in MCP duplicates: {dup_txt}");
+}

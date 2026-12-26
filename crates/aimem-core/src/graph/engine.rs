@@ -139,6 +139,8 @@ use serde::Deserialize;
 pub(super) struct Parsed {
     pub file: String,
     pub nodes: Vec<(String, String, String, u32)>,
+    #[serde(default)]
+    pub node_ends: Vec<u32>,
     pub edges: Vec<(String, String, String, u32)>,
     #[serde(skip)]
     pub source: Option<String>,
@@ -180,6 +182,20 @@ pub(super) const SOURCE_EXTENSIONS: &[&str] = &[
     "jsx", "mjs", "cjs", "hpp", "cc", "rb", "php", "dart", "scala", "lua", "svelte",
 ];
 
+const SEARCH_EXTRA_EXTENSIONS: &[&str] = &[
+    "toml", "json", "md", "mdx", "html", "htm", "css", "scss", "less", "yaml", "yml", "xml",
+    "svg", "sql", "sh", "bash", "zsh", "ps1", "bat", "cmd", "ini", "cfg", "conf", "txt", "proto",
+    "graphql", "gql", "tf", "hcl", "nix", "prisma", "cmake", "gradle",
+];
+
+const SEARCH_SPECIAL_FILENAMES: &[&str] = &[
+    "dockerfile",
+    "makefile",
+    "justfile",
+    "procfile",
+    "cmakelists.txt",
+];
+
 const IGNORED_DIRS: &[&str] = &[
     "secrets",
     "node_modules",
@@ -192,7 +208,7 @@ const IGNORED_DIRS: &[&str] = &[
     "__pycache__",
 ];
 
-pub(super) fn eligible(path: &str) -> bool {
+fn is_safe_repo_rel(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     !path.chars().any(char::is_control)
         && !path.contains('\\')
@@ -209,13 +225,40 @@ pub(super) fn eligible(path: &str) -> bool {
         ]
         .iter()
         .any(|suffix| lower.ends_with(suffix))
-        && lower
-            .rsplit('.')
-            .next()
-            .is_some_and(|ext| SOURCE_EXTENSIONS.contains(&ext))
 }
 
-fn walk_sources(root: &Path) -> Vec<String> {
+pub(super) fn eligible(path: &str) -> bool {
+    if !is_safe_repo_rel(path) {
+        return false;
+    }
+    let lower = path.to_ascii_lowercase();
+    lower
+        .rsplit('.')
+        .next()
+        .is_some_and(|ext| SOURCE_EXTENSIONS.contains(&ext))
+}
+
+pub(super) fn searchable(path: &str) -> bool {
+    if !is_safe_repo_rel(path) {
+        return false;
+    }
+    let lower = path.to_ascii_lowercase();
+    let basename = lower.rsplit('/').next().unwrap_or(&lower);
+    if matches!(
+        basename,
+        "package-lock.json" | "pnpm-lock.yaml" | "yarn.lock" | "cargo.lock"
+    ) {
+        return false;
+    }
+    if SEARCH_SPECIAL_FILENAMES.contains(&basename) {
+        return true;
+    }
+    basename.rsplit_once('.').is_some_and(|(_, ext)| {
+        SOURCE_EXTENSIONS.contains(&ext) || SEARCH_EXTRA_EXTENSIONS.contains(&ext)
+    })
+}
+
+fn walk_filtered(root: &Path, accept: fn(&str) -> bool) -> Vec<String> {
     let mut stack = vec![root.to_path_buf()];
     let mut paths = Vec::new();
     let max_files = 10_000usize;
@@ -245,7 +288,7 @@ fn walk_sources(root: &Path) -> Vec<String> {
             } else if ft.is_file() {
                 if let Ok(rel) = full.strip_prefix(root) {
                     let norm = rel.to_string_lossy().replace('\\', "/");
-                    if eligible(&norm) {
+                    if accept(&norm) {
                         paths.push(norm);
                         if paths.len() >= max_files {
                             break;
@@ -260,7 +303,7 @@ fn walk_sources(root: &Path) -> Vec<String> {
     paths
 }
 
-pub(super) fn sources(root: &Path) -> Result<Vec<String>> {
+fn enumerate_files(root: &Path, accept: fn(&str) -> bool) -> Result<Vec<String>> {
     if root.join(".git").exists() {
         let mut git = Command::new("git");
         git.current_dir(root).args([
@@ -273,7 +316,7 @@ pub(super) fn sources(root: &Path) -> Result<Vec<String>> {
         if let Some(out) = capture(git, None) {
             let mut paths: Vec<_> = out
                 .split('\0')
-                .filter(|p| eligible(p))
+                .filter(|p| accept(p))
                 .map(str::to_owned)
                 .collect();
             paths.sort_unstable();
@@ -284,7 +327,15 @@ pub(super) fn sources(root: &Path) -> Result<Vec<String>> {
             "Git source enumeration failed or timed out. Index retained.",
         ));
     }
-    Ok(walk_sources(root))
+    Ok(walk_filtered(root, accept))
+}
+
+pub(super) fn sources(root: &Path) -> Result<Vec<String>> {
+    enumerate_files(root, eligible)
+}
+
+pub(super) fn searchable_files(root: &Path) -> Result<Vec<String>> {
+    enumerate_files(root, searchable)
 }
 
 // Git returns only names. A single minified line used to exceed the capture budget.
@@ -331,7 +382,7 @@ pub(super) fn matching_any(root: &Path, queries: &[&str]) -> Vec<String> {
     }
     let needles: Vec<_> = queries.iter().map(|term| term.to_lowercase()).collect();
     let mut hits = Vec::new();
-    for rel in walk_sources(root) {
+    for rel in walk_filtered(root, eligible) {
         let full = root.join(&rel);
         let Ok(meta) = std::fs::metadata(&full) else {
             continue;

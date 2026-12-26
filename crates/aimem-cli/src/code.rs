@@ -124,6 +124,54 @@ pub enum Action {
     Unused(Review),
     /// Show memory, backups and local graph disk usage
     Storage,
+    /// Show symbol outlines with line ranges (or longest symbols across the project)
+    Outline {
+        files: Vec<String>,
+        #[arg(long, default_value_t = 0)]
+        min_lines: usize,
+        #[arg(long, default_value_t = 40)]
+        limit: usize,
+        #[arg(long, default_value_t = 8000)]
+        max_chars: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Batch literal or regex search across repository files in a single pass
+    Search {
+        #[arg(required = true)]
+        patterns: Vec<String>,
+        #[arg(long)]
+        regex: bool,
+        #[arg(short = 'i', long)]
+        ignore_case: bool,
+        #[arg(long)]
+        path: Option<String>,
+        #[arg(long)]
+        ext: Option<String>,
+        #[arg(long, default_value = "content")]
+        mode: String,
+        #[arg(short = 'C', long, default_value_t = 0)]
+        context: usize,
+        #[arg(long, default_value_t = 40)]
+        max_results: usize,
+        #[arg(long, default_value_t = 8500)]
+        max_chars: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read budgeted line slices from multiple project files (e.g. "path:10-40,60-80")
+    Slice {
+        #[arg(required = true)]
+        specs: Vec<String>,
+        #[arg(long, default_value_t = 8500)]
+        max_chars: usize,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Remove only the current project's local index
     Clear {
         #[arg(long, required = true)]
@@ -240,6 +288,64 @@ pub(crate) fn render_brief(
         project_id: Some(id.clone()),
         tokens_exact: false,
     })
+}
+
+pub(crate) fn parse_search_mode(raw: &str) -> aimem_core::db::Result<graph::SearchMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "content" => Ok(graph::SearchMode::Content),
+        "files" | "files_with_matches" => Ok(graph::SearchMode::Files),
+        "count" => Ok(graph::SearchMode::Count),
+        other => Err(aimem_core::db::DbError::InvalidInput(format!(
+            "Invalid search mode '{other}' (expected content, files, or count)"
+        ))),
+    }
+}
+
+pub(crate) fn read_slices_with_session(
+    root: &std::path::Path,
+    id: &str,
+    raw_specs: &[String],
+    max_chars: usize,
+    session: Option<&str>,
+    force: bool,
+) -> aimem_core::db::Result<(Vec<graph::FileSlice>, Vec<String>)> {
+    let parsed: Vec<graph::SliceSpec> = raw_specs
+        .iter()
+        .map(|s| graph::parse_slice_spec(s))
+        .collect::<aimem_core::db::Result<_>>()?;
+    let read_map = session
+        .filter(|s| !s.is_empty())
+        .map(|s| aimem_core::telemetry::session_read_files(s, id))
+        .unwrap_or_default();
+    let mut skipped = Vec::new();
+    let mut to_read = Vec::new();
+    for spec in parsed {
+        let norm_rel = spec.path.trim().replace('\\', "/");
+        if !force && !read_map.is_empty() {
+            if let Some(prev) = read_map.get(&norm_rel) {
+                let cur = crate::daemon::file_stamp(&root.join(&norm_rel));
+                if *prev == cur && cur != "-" {
+                    skipped.push(norm_rel);
+                    continue;
+                }
+            }
+        }
+        to_read.push(spec);
+    }
+    let slices = if to_read.is_empty() {
+        Vec::new()
+    } else {
+        graph::read_slices(root, &to_read, max_chars)?
+    };
+    if let Some(sess) = session.filter(|s| !s.is_empty()) {
+        for s in &slices {
+            let st = crate::daemon::file_stamp(&root.join(&s.path));
+            if st != "-" {
+                let _ = aimem_core::telemetry::record_file_read(sess, id, &s.path, &st);
+            }
+        }
+    }
+    Ok((slices, skipped))
 }
 
 fn print_json<T: serde::Serialize>(value: &T) {
@@ -376,6 +482,89 @@ pub fn run(action: Action, cwd: Option<&std::path::Path>) -> aimem_core::db::Res
             let d = graph::diff_from(&project.root_path, id, db.as_ref(), *limit, base.as_deref())?;
             crate::stats::record_results(d.changed_files.len());
             emit_output(*json, &d, || format!("{}\n", graph::format_diff_impact(&d)));
+        }
+        Action::Outline {
+            files,
+            min_lines,
+            limit,
+            max_chars,
+            json,
+        } => {
+            let outlines = graph::outline(&project.root_path, id, files, *min_lines, *limit)?;
+            let count: usize = outlines.iter().map(|o| o.symbols.len()).sum();
+            crate::stats::record_results(count);
+            emit_output(*json, &outlines, || graph::format_outline(&outlines, *max_chars));
+        }
+        Action::Search {
+            patterns,
+            regex,
+            ignore_case,
+            path,
+            ext,
+            mode,
+            context,
+            max_results,
+            max_chars,
+            json,
+        } => {
+            let search_mode = parse_search_mode(mode)?;
+            let queries: Vec<graph::CodeSearchQuery> = patterns
+                .iter()
+                .map(|pattern| graph::CodeSearchQuery {
+                    pattern: pattern.clone(),
+                    regex: *regex,
+                    ignore_case: *ignore_case,
+                    path: path.clone(),
+                    ext: ext.clone(),
+                    mode: search_mode,
+                    context: *context,
+                    max_results: *max_results,
+                })
+                .collect();
+            let report = graph::batch_search(&project.root_path, &queries)?;
+            let total: usize = report.results.iter().map(|r| r.total_matches).sum();
+            crate::stats::record_results(total);
+            emit_output(*json, &report, || {
+                graph::format_batch_search(&report, *max_chars)
+            });
+        }
+        Action::Slice {
+            specs,
+            max_chars,
+            session,
+            force,
+            json,
+        } => {
+            let sess = session
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    std::env::var("AIMEM_SESSION_ID")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                });
+            let (slices, skipped) = read_slices_with_session(
+                &project.root_path,
+                id,
+                specs,
+                *max_chars,
+                sess.as_deref(),
+                *force,
+            )?;
+            crate::stats::record_results(slices.len());
+            if *json {
+                print_json(&serde_json::json!({ "slices": slices, "skipped": skipped }));
+            } else {
+                let mut out = String::new();
+                for path in &skipped {
+                    out.push_str(&format!("## {path} [already read in session (unchanged)]\n"));
+                }
+                if !slices.is_empty() {
+                    out.push_str(&graph::format_slices(&slices, *max_chars));
+                }
+                crate::stats::emit_stdout(&out);
+            }
         }
         Action::Clear { yes: true } => graph::clear(id)?,
         Action::Clear { yes: false } => {

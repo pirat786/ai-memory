@@ -32,6 +32,7 @@ fn index_pagination_and_cascades() {
         edges: (1..=12)
             .map(|i| ("load".into(), "Repo::load".into(), "Stock".into(), i))
             .collect(),
+        node_ends: vec![],
         source: None,
     };
     insert(&c, p, "1").unwrap();
@@ -196,6 +197,7 @@ fn project_tree_and_file_symbols_work() {
                 ("query_all".into(), "query_all".into(), "function".into(), 20),
             ],
             edges: vec![("query_all".into(), "query_all".into(), "open_db".into(), 22)],
+            node_ends: vec![],
             source: None,
         },
         "1",
@@ -210,6 +212,7 @@ fn project_tree_and_file_symbols_work() {
                 ("run_cli".into(), "run_cli".into(), "open_db".into(), 7),
                 ("run_cli".into(), "run_cli".into(), "query_all".into(), 8),
             ],
+            node_ends: vec![],
             source: None,
         },
         "2",
@@ -250,6 +253,7 @@ fn tree_filters_generic_noise_and_respects_language_boundaries() {
                 ("sync_stock".into(), "WildberriesParser.sync_stock".into(), "get".into(), 6),
                 ("sync_stock".into(), "WildberriesParser.sync_stock".into(), "str".into(), 7),
             ],
+            node_ends: vec![],
             source: None,
         },
         "1",
@@ -266,6 +270,7 @@ fn tree_filters_generic_noise_and_respects_language_boundaries() {
                 ("SyncDashboard".into(), "SyncDashboard".into(), "function".into(), 4),
             ],
             edges: vec![("SyncDashboard".into(), "SyncDashboard".into(), "get".into(), 5)],
+            node_ends: vec![],
             source: None,
         },
         "2",
@@ -277,6 +282,7 @@ fn tree_filters_generic_noise_and_respects_language_boundaries() {
             file: "backend/worker.py".into(),
             nodes: vec![("run_worker".into(), "run_worker".into(), "function".into(), 1)],
             edges: vec![("run_worker".into(), "run_worker".into(), "sync_stock".into(), 2)],
+            node_ends: vec![],
             source: None,
         },
         "3",
@@ -332,6 +338,7 @@ fn brief_and_compact_map_and_prompt_hints_work() {
                 file: "src/core/engine.rs".into(),
                 nodes: vec![("build_plan".into(), "build_plan".into(), "function".into(), 10)],
                 edges: vec![("build_plan".into(), "build_plan".into(), "validate_plan".into(), 12)],
+                node_ends: vec![],
                 source: None,
             },
             "1",
@@ -343,6 +350,7 @@ fn brief_and_compact_map_and_prompt_hints_work() {
                 file: "src/cli/run.rs".into(),
                 nodes: vec![("execute_cli".into(), "execute_cli".into(), "function".into(), 5)],
                 edges: vec![("execute_cli".into(), "execute_cli".into(), "build_plan".into(), 8)],
+                node_ends: vec![],
                 source: None,
             },
             "2",
@@ -354,6 +362,7 @@ fn brief_and_compact_map_and_prompt_hints_work() {
                 file: "tests/plan_test.rs".into(),
                 nodes: vec![("test_plan".into(), "test_plan".into(), "function".into(), 1)],
                 edges: vec![("test_plan".into(), "test_plan".into(), "build_plan".into(), 3)],
+                node_ends: vec![],
                 source: None,
             },
             "3",
@@ -494,6 +503,7 @@ fn ambiguity_depends_on_project_definitions() {
                 file: file.into(),
                 nodes: vec![("id".into(), "id".into(), "function".into(), 1)],
                 edges: vec![],
+                node_ends: vec![],
                 source: None,
             },
             "1",
@@ -675,5 +685,186 @@ fn unused_excludes_language_runtime_callbacks() {
     assert!(unused.iter().any(|u| u.contains("dead_orphan_helper")), "dead fn missing: {unused:?}");
 
     let _ = storage::clear(&project.id);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn outline_reports_end_lines_and_min_lines_filter() {
+    let _guard = GRAPH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("aimem-outline-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("mod.py"),
+        "def short():\n    return 1\n\ndef longer(x):\n    a = x + 1\n    b = a * 2\n    c = b - 3\n    d = c + 4\n    return d\n",
+    )
+    .unwrap();
+    let project = crate::project::detect_project(Some(&dir));
+    index(&dir, &project.id, false).unwrap();
+
+    let single = outline(&dir, &project.id, &["mod.py".into()], 0, 20).unwrap();
+    assert_eq!(single.len(), 1);
+    let syms = &single[0].symbols;
+    let longer = syms.iter().find(|s| s.name == "longer").unwrap();
+    assert_eq!(longer.line, 4);
+    assert!(longer.end_line >= 9, "expected end_line >= 9, got {}", longer.end_line);
+    assert!(longer.lines >= 6);
+
+    let repo_wide = outline(&dir, &project.id, &[], 5, 20).unwrap();
+    let all_names: Vec<&str> = repo_wide
+        .iter()
+        .flat_map(|o| o.symbols.iter().map(|s| s.name.as_str()))
+        .collect();
+    assert!(all_names.contains(&"longer"), "{all_names:?}");
+    assert!(!all_names.contains(&"short"), "{all_names:?}");
+
+    let _ = storage::clear(&project.id);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ast_duplicates_detect_type2_type3_and_helper_drift() {
+    let _guard = GRAPH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("aimem-ast-dup-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    // Type-2 clone: identical AST structure, renamed variables and literals
+    fs::write(
+        dir.join("a.py"),
+        "def compute_alpha(items):\n    total = 0\n    for item in items:\n        if item > 10:\n            total += item * 2\n        else:\n            total += item + 1\n    return total\n\ndef normalize_path_custom(raw):\n    return raw.strip().lower()\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("b.py"),
+        "def compute_beta(values):\n    acc = 1\n    for val in values:\n        if val > 99:\n            acc += val * 3\n        else:\n            acc += val + 5\n    return acc\n\ndef normalize_path_custom(raw):\n    return raw.strip().replace('\\\\', '/')\n",
+    )
+    .unwrap();
+    // Type-3 near-clone: one extra statement inside otherwise identical realistic function body
+    fs::write(
+        dir.join("c.py"),
+        "def process_rows(rows):\n    out = []\n    total = 0\n    for r in rows:\n        if r > 0:\n            val = r * 2\n            out.append(val)\n            total += val\n        else:\n            out.append(0)\n    return out\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("d.py"),
+        "def transform_rows(entries):\n    res = []\n    acc = 0\n    for e in entries:\n        if e > 0:\n            item = e * 2\n            res.append(item)\n            acc += item\n        else:\n            res.append(0)\n    count = len(res)\n    return res\n",
+    )
+    .unwrap();
+    let project = crate::project::detect_project(Some(&dir));
+    index(&dir, &project.id, false).unwrap();
+
+    let dups = review(&dir, &project.id, "duplicates", None, 40).unwrap();
+    assert!(
+        dups.iter().any(|l| l.contains("[ast-clone]") && l.contains("a.py") && l.contains("b.py")),
+        "missing Type-2 [ast-clone]: {dups:?}"
+    );
+    assert!(
+        dups.iter().any(|l| l.contains("[near-clone") && l.contains("c.py") && l.contains("d.py")),
+        "missing Type-3 [near-clone]: {dups:?}"
+    );
+    assert!(
+        dups.iter().any(|l| l.contains("[helper-drift]") && l.contains("normalize_path_custom")),
+        "missing [helper-drift]: {dups:?}"
+    );
+    let drift_only = review(&dir, &project.id, "helper-drift", None, 20).unwrap();
+    assert!(
+        drift_only.iter().any(|l| l.contains("normalize_path_custom")),
+        "standalone helper-drift missing: {drift_only:?}"
+    );
+
+    let _ = storage::clear(&project.id);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn batch_search_and_read_slices_respect_filters_and_traversal() {
+    let dir = std::env::temp_dir().join(format!("aimem-inspect-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::create_dir_all(dir.join("ui")).unwrap();
+    fs::create_dir_all(dir.join("secrets")).unwrap();
+    fs::write(
+        dir.join("src/one.rs"),
+        "fn alpha() {}\nfn beta() {}\nfn alpha_two() {}\nfn gamma() {}\n",
+    )
+    .unwrap();
+    fs::write(dir.join("src/two.py"), "def alpha():\n    return 1\n").unwrap();
+    fs::write(dir.join("Cargo.toml"), "[package]\nname = \"alpha-pkg\"\n").unwrap();
+    fs::write(dir.join("README.md"), "# alpha guide\n").unwrap();
+    fs::write(dir.join("ui/style.css"), ".alpha { color: red; }\n").unwrap();
+    fs::write(dir.join("secrets/key.txt"), "alpha secret\n").unwrap();
+
+    let queries = vec![
+        CodeSearchQuery {
+            pattern: "alpha".into(),
+            regex: false,
+            ignore_case: false,
+            path: Some("src".into()),
+            ext: Some("rs".into()),
+            mode: SearchMode::Count,
+            context: 0,
+            max_results: 20,
+        },
+        CodeSearchQuery {
+            pattern: r"fn (beta|gamma)".into(),
+            regex: true,
+            ignore_case: false,
+            path: None,
+            ext: None,
+            mode: SearchMode::Content,
+            context: 0,
+            max_results: 20,
+        },
+        CodeSearchQuery {
+            pattern: "alpha".into(),
+            regex: false,
+            ignore_case: false,
+            path: None,
+            ext: Some("toml".into()),
+            mode: SearchMode::Files,
+            context: 0,
+            max_results: 20,
+        },
+        CodeSearchQuery {
+            pattern: "alpha".into(),
+            regex: false,
+            ignore_case: false,
+            path: None,
+            ext: None,
+            mode: SearchMode::Files,
+            context: 0,
+            max_results: 20,
+        },
+    ];
+    let rep = batch_search(&dir, &queries).unwrap();
+    assert_eq!(rep.results.len(), 4);
+    assert_eq!(rep.results[0].total_matches, 2);
+    assert_eq!(rep.results[0].files_matched, 1);
+    assert_eq!(rep.results[0].file_counts, vec![("src/one.rs".into(), 2)]);
+    assert_eq!(rep.results[1].total_matches, 2);
+    assert_eq!(rep.results[2].file_counts, vec![("Cargo.toml".into(), 1)]);
+    let matched_all: Vec<&str> = rep.results[3]
+        .file_counts
+        .iter()
+        .map(|(p, _)| p.as_str())
+        .collect();
+    assert!(matched_all.contains(&"Cargo.toml"), "{matched_all:?}");
+    assert!(matched_all.contains(&"README.md"), "{matched_all:?}");
+    assert!(matched_all.contains(&"ui/style.css"), "{matched_all:?}");
+    assert!(!matched_all.contains(&"secrets/key.txt"), "{matched_all:?}");
+
+    // Windows drive-letter preservation in slice spec parsing
+    let win_spec = parse_slice_spec(r"C:\repo\file.rs:10-20,30").unwrap();
+    assert_eq!(win_spec.path, r"C:\repo\file.rs");
+    assert_eq!(win_spec.ranges, vec![(10, 20), (30, 30)]);
+
+    // Valid slice merging
+    let spec = parse_slice_spec("src/one.rs:1-2,2-3").unwrap();
+    let slices = read_slices(&dir, &[spec], 2000).unwrap();
+    assert_eq!(slices[0].chunks.len(), 1);
+    assert_eq!(slices[0].chunks[0].start, 1);
+    assert_eq!(slices[0].chunks[0].end, 3);
+
+    // Traversal and secrets guards
+    assert!(read_slices(&dir, &[parse_slice_spec("secrets/key.txt:1-1").unwrap()], 1000).is_err());
+    assert!(read_slices(&dir, &[parse_slice_spec("../escape.txt:1-1").unwrap()], 1000).is_err());
+
     let _ = fs::remove_dir_all(&dir);
 }

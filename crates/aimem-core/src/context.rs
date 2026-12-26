@@ -1,4 +1,5 @@
 use crate::db::{ContextPreview, ContextPreviewEntry, Memory, Project};
+use crate::text::short_id;
 use chrono::{DateTime, NaiveDate, Utc};
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -340,10 +341,6 @@ fn clean_display_tags(raw: &str) -> String {
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join(", ")
-}
-
-fn short_id(id: &str) -> &str {
-    crate::text::short_id(id)
 }
 
 pub fn render(

@@ -1,6 +1,7 @@
 mod arch;
 mod brief;
 mod docs;
+mod inspect;
 mod memcache;
 mod relevance;
 mod review;
@@ -9,6 +10,11 @@ pub use arch::{
     format_explain, format_impact, format_trace, impact_analysis, trace, ApiLink,
     ArchitectureReport, ConfigLink, DependenciesReport, FileExplain, ImpactReport, ModuleSummary,
     ResolvedRef, TraceEdge, TraceReport,
+};
+pub use inspect::{
+    batch_search, format_batch_search, format_outline, format_slices, outline, parse_slice_spec,
+    read_slices, BatchSearchReport, CodeSearchMatch, CodeSearchQuery, CodeSearchResult,
+    FileOutline, FileSlice, OutlineSymbol, SearchMode, SliceChunk, SliceSpec,
 };
 pub use memcache::{enable_memory_cache, memory_cache_stats};
 pub use relevance::{related_code, RelatedCode};
@@ -66,7 +72,7 @@ fn schema(c: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS meta_kv(key TEXT PRIMARY KEY,value TEXT);
         CREATE TABLE IF NOT EXISTS tree_cache(updated TEXT,json TEXT);
         CREATE TABLE IF NOT EXISTS files(id INTEGER PRIMARY KEY,path TEXT UNIQUE,stamp TEXT);
-        CREATE TABLE IF NOT EXISTS nodes(file INTEGER REFERENCES files(id) ON DELETE CASCADE,name TEXT COLLATE NOCASE,label TEXT,kind TEXT,line INTEGER);
+        CREATE TABLE IF NOT EXISTS nodes(file INTEGER REFERENCES files(id) ON DELETE CASCADE,name TEXT COLLATE NOCASE,label TEXT,kind TEXT,line INTEGER,end_line INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS calls(file INTEGER REFERENCES files(id) ON DELETE CASCADE,src TEXT COLLATE NOCASE,label TEXT,dst TEXT COLLATE NOCASE,line INTEGER);
         CREATE INDEX IF NOT EXISTS node_name ON nodes(name);
         CREATE INDEX IF NOT EXISTS node_file ON nodes(file);
@@ -87,7 +93,24 @@ fn schema(c: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS apicall_route ON api_calls(route);
         CREATE TABLE IF NOT EXISTS config_refs(file INTEGER REFERENCES files(id) ON DELETE CASCADE, key TEXT NOT NULL, line INTEGER NOT NULL);
         CREATE INDEX IF NOT EXISTS config_key ON config_refs(key);")?;
+    if !nodes_has_end_line(c) {
+        c.execute(
+            "ALTER TABLE nodes ADD COLUMN end_line INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
     Ok(())
+}
+
+pub(super) fn nodes_has_end_line(c: &Connection) -> bool {
+    c.prepare("PRAGMA table_info(nodes)")
+        .ok()
+        .and_then(|mut s| {
+            s.query_map([], |r| r.get::<_, String>(1))
+                .ok()
+                .map(|rows| rows.flatten().any(|name| name == "end_line"))
+        })
+        .unwrap_or(false)
 }
 
 fn read(path: &Path) -> Result<Connection> {
@@ -296,9 +319,17 @@ fn insert_full(
     let mut node_names = Vec::with_capacity(p.nodes.len());
     let mut node_rows = Vec::with_capacity(p.nodes.len());
     {
-        let mut node = c.prepare_cached("INSERT INTO nodes VALUES(?,?,?,?,?)")?;
-        for (name, label, kind, line) in p.nodes {
-            node.execute(params![id, &name, label, kind, line])?;
+        let mut node = c.prepare_cached(
+            "INSERT INTO nodes(file, name, label, kind, line, end_line) VALUES(?,?,?,?,?,?)",
+        )?;
+        for (idx, (name, label, kind, line)) in p.nodes.into_iter().enumerate() {
+            let end_line = p
+                .node_ends
+                .get(idx)
+                .copied()
+                .filter(|&e| e >= line)
+                .unwrap_or(line);
+            node.execute(params![id, &name, label, kind, line, end_line])?;
             let rowid = c.last_insert_rowid();
             node_names.push(name.clone());
             node_rows.push((rowid, name));

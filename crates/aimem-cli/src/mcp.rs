@@ -177,6 +177,83 @@ fn tool_definitions() -> Value {
                 }
             },
             {
+                "name": "aimem_code_outline",
+                "description": "List symbol outlines with start..end line ranges (or longest symbols across the repo when files is omitted).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "files": { "type": "array", "items": { "type": "string" } },
+                        "min_lines": { "type": "integer" },
+                        "limit": { "type": "integer" },
+                        "max_chars": { "type": "integer" },
+                        "cwd": { "type": "string" },
+                        "force": { "type": "boolean" }
+                    }
+                }
+            },
+            {
+                "name": "aimem_code_search",
+                "description": "Run up to 20 literal or regex search queries across the repository in a single file-read pass.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "queries": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "required": ["pattern"],
+                                "properties": {
+                                    "pattern": { "type": "string" },
+                                    "regex": { "type": "boolean" },
+                                    "ignore_case": { "type": "boolean" },
+                                    "path": { "type": "string" },
+                                    "ext": { "type": "string" },
+                                    "mode": { "type": "string", "enum": ["content", "files", "count"] },
+                                    "context": { "type": "integer" },
+                                    "max_results": { "type": "integer" }
+                                }
+                            }
+                        },
+                        "pattern": { "type": "string" },
+                        "regex": { "type": "boolean" },
+                        "ignore_case": { "type": "boolean" },
+                        "path": { "type": "string" },
+                        "ext": { "type": "string" },
+                        "mode": { "type": "string", "enum": ["content", "files", "count"] },
+                        "max_chars": { "type": "integer" },
+                        "cwd": { "type": "string" },
+                        "force": { "type": "boolean" }
+                    }
+                }
+            },
+            {
+                "name": "aimem_code_slice",
+                "description": "Read budgeted line slices from multiple project files (\"path:start-end,s2-e2\") with session dedup.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["specs"],
+                    "properties": {
+                        "specs": { "type": "array", "items": { "type": "string" } },
+                        "max_chars": { "type": "integer" },
+                        "session": { "type": "string" },
+                        "cwd": { "type": "string" },
+                        "force": { "type": "boolean" }
+                    }
+                }
+            },
+            {
+                "name": "aimem_code_duplicates",
+                "description": "Find exact, AST Type-2 clones, near Type-3 clones, and helper-drift duplicates across the codebase.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "limit": { "type": "integer" },
+                        "cwd": { "type": "string" },
+                        "force": { "type": "boolean" }
+                    }
+                }
+            },
+            {
                 "name": "aimem_checks_diagnose",
                 "description": "Diagnose test/build failures using error classification and known past causes in memory.",
                 "inputSchema": {
@@ -258,6 +335,9 @@ fn is_dedupable_read(name: &str) -> bool {
             | "aimem_code_trace"
             | "aimem_code_impact"
             | "aimem_code_explain"
+            | "aimem_code_outline"
+            | "aimem_code_search"
+            | "aimem_code_duplicates"
     )
 }
 
@@ -500,6 +580,129 @@ fn call_tool(
                 ""
             };
             format!("{prefix}{}", graph::format_explain(&rep))
+        }
+        "aimem_code_outline" => {
+            let files: Vec<String> = args
+                .get("files")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let min_lines = args.get("min_lines").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(40) as usize;
+            let max_chars = args.get("max_chars").and_then(Value::as_u64).unwrap_or(8000) as usize;
+            let proj = detect_project(cwd);
+            let outlines = graph::outline(&proj.root_path, &proj.id, &files, min_lines, limit)
+                .map_err(|e| e.to_string())?;
+            graph::format_outline(&outlines, max_chars)
+        }
+        "aimem_code_search" => {
+            let default_mode = crate::code::parse_search_mode(
+                args.get("mode").and_then(Value::as_str).unwrap_or("content"),
+            )
+            .map_err(|e| e.to_string())?;
+            let max_chars = args.get("max_chars").and_then(Value::as_u64).unwrap_or(8500) as usize;
+            let queries: Vec<graph::CodeSearchQuery> =
+                if let Some(arr) = args.get("queries").and_then(Value::as_array) {
+                    let mut out = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let pattern = item
+                            .get("pattern")
+                            .and_then(Value::as_str)
+                            .ok_or("Each query requires a pattern")?
+                            .to_string();
+                        let mode = match item.get("mode").and_then(Value::as_str) {
+                            Some(m) => crate::code::parse_search_mode(m).map_err(|e| e.to_string())?,
+                            None => default_mode,
+                        };
+                        out.push(graph::CodeSearchQuery {
+                            pattern,
+                            regex: item.get("regex").and_then(Value::as_bool).unwrap_or(false),
+                            ignore_case: item
+                                .get("ignore_case")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                            path: item.get("path").and_then(Value::as_str).map(str::to_string),
+                            ext: item.get("ext").and_then(Value::as_str).map(str::to_string),
+                            mode,
+                            context: item.get("context").and_then(Value::as_u64).unwrap_or(0) as usize,
+                            max_results: item
+                                .get("max_results")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(40) as usize,
+                        });
+                    }
+                    out
+                } else {
+                    let pattern = args
+                        .get("pattern")
+                        .and_then(Value::as_str)
+                        .ok_or("Provide queries or pattern")?
+                        .to_string();
+                    vec![graph::CodeSearchQuery {
+                        pattern,
+                        regex: args.get("regex").and_then(Value::as_bool).unwrap_or(false),
+                        ignore_case: args
+                            .get("ignore_case")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        path: args.get("path").and_then(Value::as_str).map(str::to_string),
+                        ext: args.get("ext").and_then(Value::as_str).map(str::to_string),
+                        mode: default_mode,
+                        context: args.get("context").and_then(Value::as_u64).unwrap_or(0) as usize,
+                        max_results: args
+                            .get("max_results")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(40) as usize,
+                    }]
+                };
+            let proj = detect_project(cwd);
+            let report = graph::batch_search(&proj.root_path, &queries).map_err(|e| e.to_string())?;
+            graph::format_batch_search(&report, max_chars)
+        }
+        "aimem_code_slice" => {
+            let specs: Vec<String> = args
+                .get("specs")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .ok_or("Missing required argument: specs")?;
+            let max_chars = args.get("max_chars").and_then(Value::as_u64).unwrap_or(8500) as usize;
+            let proj = detect_project(cwd);
+            let sess = default_session_key(args);
+            let (slices, skipped) = crate::code::read_slices_with_session(
+                &proj.root_path,
+                &proj.id,
+                &specs,
+                max_chars,
+                Some(&sess),
+                force,
+            )
+            .map_err(|e| e.to_string())?;
+            let mut out = String::new();
+            for path in &skipped {
+                out.push_str(&format!("## {path} [already read in session (unchanged)]\n"));
+            }
+            if !slices.is_empty() {
+                out.push_str(&graph::format_slices(&slices, max_chars));
+            }
+            out
+        }
+        "aimem_code_duplicates" => {
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+            let proj = detect_project(cwd);
+            graph::ensure_indexed(&proj.root_path, &proj.id).map_err(|e| e.to_string())?;
+            let rows = graph::review(&proj.root_path, &proj.id, "duplicates", None, limit)
+                .map_err(|e| e.to_string())?;
+            rows.join("\n")
         }
         "aimem_checks_diagnose" => {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;

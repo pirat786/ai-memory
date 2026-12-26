@@ -361,16 +361,18 @@ function approxTokens(chars) {
   return Math.max(1, Math.round(chars / 3.5));
 }
 
-function toggleCompactCards() {
-  uiPrefs.compactCards = !uiPrefs.compactCards;
+function toggleUiPref(key) {
+  uiPrefs[key] = !uiPrefs[key];
   saveUiPrefs();
   applyUiPrefs();
 }
 
+function toggleCompactCards() {
+  toggleUiPref('compactCards');
+}
+
 function toggleAnalyticsCollapse() {
-  uiPrefs.analyticsCollapsed = !uiPrefs.analyticsCollapsed;
-  saveUiPrefs();
-  applyUiPrefs();
+  toggleUiPref('analyticsCollapsed');
 }
 
 function toggleBreakdowns() {

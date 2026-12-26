@@ -22,6 +22,7 @@ use aimem_core::rules::{
     install_mcp_configs_selective,
 };
 use aimem_core::sync::{authenticate_google, sync_with_drive};
+use aimem_core::text::short_id;
 use clap::{Parser, Subcommand, ValueEnum};
 use std::io::Read;
 use std::path::PathBuf;
@@ -366,10 +367,6 @@ enum InboxAction {
     Status,
     /// Import pending inbox requests into SQLite
     Import,
-}
-
-fn short_id(id: &str) -> &str {
-    aimem_core::text::short_id(id)
 }
 
 #[derive(Subcommand)]
@@ -731,6 +728,9 @@ fn command_telemetry_meta(cmd: &Commands) -> (&'static str, String, Option<Strin
                 code::Action::Status => ("code.status", String::new()),
                 code::Action::Verify => ("code.verify", String::new()),
                 code::Action::Storage => ("code.storage", String::new()),
+                code::Action::Outline { .. } => ("code.outline", String::new()),
+                code::Action::Search { patterns, .. } => ("code.search", patterns.join(" | ")),
+                code::Action::Slice { specs, .. } => ("code.slice", specs.join(", ")),
                 code::Action::Clear { .. } => ("code.clear", String::new()),
             };
             (name, input, None, true)

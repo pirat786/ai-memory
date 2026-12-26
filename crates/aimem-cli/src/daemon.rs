@@ -302,15 +302,7 @@ pub(crate) fn daemon_info_path() -> PathBuf {
 }
 
 fn is_disabled() -> bool {
-    std::env::var("AIMEM_NO_DAEMON")
-        .ok()
-        .map(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(false)
+    aimem_core::project::env_flag_enabled("AIMEM_NO_DAEMON")
 }
 
 fn gen_token() -> String {

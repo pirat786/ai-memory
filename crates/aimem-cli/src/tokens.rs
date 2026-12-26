@@ -230,6 +230,26 @@ fn context_budgeted(
     prefix(&out, budget).to_owned()
 }
 
+const SMART_CONTEXT_SPEC: ContextBudgetSpec = ContextBudgetSpec {
+    headings: ["\n## Additional Context\n", "\n## Core Context\n"],
+    suffix: "\n[Shortened. Use --query or --full.]\n",
+    intro_div: 5,
+    min_available: 24,
+    primary_num: 3,
+    primary_den: 4,
+    primary_floor: 60,
+};
+
+const COMPACT_CONTEXT_SPEC: ContextBudgetSpec = ContextBudgetSpec {
+    headings: ["\n## Project Memory\n", "\n## Global Preferences & Rules\n"],
+    suffix: "\n[Context shortened. Use --full or --query.]\n",
+    intro_div: 3,
+    min_available: 20,
+    primary_num: 3,
+    primary_den: 5,
+    primary_floor: 0,
+};
+
 /// Strict token budget prioritizing `## Core Context` (up to 75%) before `## Additional Context`.
 pub fn context_smart(
     preview: &aimem_core::db::ContextPreview,
@@ -237,21 +257,7 @@ pub fn context_smart(
     notice: &str,
     budget: usize,
 ) -> String {
-    context_budgeted(
-        preview,
-        locations,
-        notice,
-        budget,
-        ContextBudgetSpec {
-            headings: ["\n## Additional Context\n", "\n## Core Context\n"],
-            suffix: "\n[Shortened. Use --query or --full.]\n",
-            intro_div: 5,
-            min_available: 24,
-            primary_num: 3,
-            primary_den: 4,
-            primary_floor: 60,
-        },
-    )
+    context_budgeted(preview, locations, notice, budget, SMART_CONTEXT_SPEC)
 }
 
 /// Keep complete ranked records and reserve space for project facts and requested code.
@@ -261,21 +267,7 @@ pub fn context(
     notice: &str,
     budget: usize,
 ) -> String {
-    context_budgeted(
-        preview,
-        locations,
-        notice,
-        budget,
-        ContextBudgetSpec {
-            headings: ["\n## Project Memory\n", "\n## Global Preferences & Rules\n"],
-            suffix: "\n[Context shortened. Use --full or --query.]\n",
-            intro_div: 3,
-            min_available: 20,
-            primary_num: 3,
-            primary_den: 5,
-            primary_floor: 0,
-        },
-    )
+    context_budgeted(preview, locations, notice, budget, COMPACT_CONTEXT_SPEC)
 }
 
 #[cfg(test)]

@@ -302,8 +302,106 @@ fn broken(c: &Connection, root: &Path, base: Option<&str>, limit: usize) -> Resu
     Ok(rows)
 }
 
+struct BodyRecord {
+    file: String,
+    body: parser::ExtractedBody,
+}
+
+fn is_generic_helper_name(name: &str) -> bool {
+    matches!(
+        name,
+        "new" | "default"
+            | "clone"
+            | "drop"
+            | "fmt"
+            | "from"
+            | "into"
+            | "test"
+            | "tests"
+            | "main"
+            | "run"
+            | "open"
+            | "close"
+            | "load"
+            | "save"
+            | "parse"
+            | "render"
+            | "build"
+            | "check"
+            | "verify"
+            | "setup"
+            | "teardown"
+            | "index"
+            | "search"
+            | "query"
+            | "update"
+            | "delete"
+            | "create"
+            | "insert"
+            | "remove"
+            | "reset"
+            | "clear"
+            | "status"
+            | "start"
+            | "stop"
+            | "serve"
+            | "handle"
+            | "process"
+            | "execute"
+            | "validate"
+            | "format"
+    )
+}
+
+fn helper_drift(c: &Connection, limit: usize) -> Result<Vec<String>> {
+    let mut by_name: BTreeMap<String, (String, BTreeMap<String, u32>)> = BTreeMap::new();
+    let mut stmt = c.prepare(
+        "SELECT n.name, f.path, n.line
+         FROM nodes n JOIN files f ON f.id = n.file
+         WHERE n.kind IN ('function', 'method') AND length(n.name) >= 5
+         ORDER BY n.name, f.path, n.line",
+    )?;
+    for row in stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, u32>(2)?,
+        ))
+    })? {
+        let (name, path, line) = row?;
+        if query::is_test_path(&path) {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        if is_generic_helper_name(&lower) || lower.starts_with("test_") {
+            continue;
+        }
+        let entry = by_name
+            .entry(lower)
+            .or_insert_with(|| (name, BTreeMap::new()));
+        entry.1.entry(path).or_insert(line);
+    }
+    let mut rows: Vec<(usize, String)> = by_name
+        .into_values()
+        .filter(|(_, locs)| (2..=6).contains(&locs.len()))
+        .map(|(display, locs)| {
+            let count = locs.len();
+            let sites = locs
+                .into_iter()
+                .map(|(p, l)| format!("{p}:{l}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            (count, format!("[helper-drift] {display}: {sites}"))
+        })
+        .collect();
+    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    rows.truncate(limit);
+    Ok(rows.into_iter().map(|(_, s)| s).collect())
+}
+
 fn duplicates(root: &Path, c: &Connection, limit: usize) -> Result<Vec<String>> {
-    let mut bodies = BTreeMap::<_, Vec<String>>::new();
+    use std::collections::HashSet;
+    let mut records: Vec<BodyRecord> = Vec::new();
     let mut stmt = c.prepare("SELECT path FROM files ORDER BY path")?;
     let mut parsers = HashMap::new();
     for path in stmt.query_map([], |r| r.get::<_, String>(0))? {
@@ -314,21 +412,152 @@ fn duplicates(root: &Path, c: &Connection, limit: usize) -> Result<Vec<String>> 
         let Ok(source) = fs::read_to_string(root.join(&path)) else {
             continue;
         };
-        for (line, body) in parser::function_bodies_with_cache(&mut parsers, &path, &source) {
-            bodies
-                .entry(body)
-                .or_default()
-                .push(format!("{path}:{line}"));
+        for body in parser::extract_function_bodies_with_cache(&mut parsers, &path, &source) {
+            records.push(BodyRecord {
+                file: path.clone(),
+                body,
+            });
         }
     }
-    let mut groups: Vec<_> = bodies
-        .into_values()
-        .filter(|v| v.len() > 1)
-        .map(|v| v.join(" = "))
-        .collect();
-    groups.sort();
-    groups.truncate(limit);
-    Ok(groups)
+
+    let mut out: Vec<String> = Vec::new();
+    let mut reported_pairs: HashSet<(usize, usize)> = HashSet::new();
+    let record_group_pairs = |indices: &[usize], set: &mut HashSet<(usize, usize)>| {
+        for a in 0..indices.len() {
+            for b in (a + 1)..indices.len() {
+                let (i, j) = if indices[a] <= indices[b] {
+                    (indices[a], indices[b])
+                } else {
+                    (indices[b], indices[a])
+                };
+                set.insert((i, j));
+            }
+        }
+    };
+
+    // Tier 1: exact byte-identical function bodies ([exact])
+    let mut exact_map: BTreeMap<[u8; 32], Vec<usize>> = BTreeMap::new();
+    for (idx, rec) in records.iter().enumerate() {
+        exact_map.entry(rec.body.exact_hash).or_default().push(idx);
+    }
+    let mut exact_groups: Vec<String> = Vec::new();
+    for idxs in exact_map.values().filter(|v| v.len() > 1) {
+        record_group_pairs(idxs, &mut reported_pairs);
+        let sites = idxs
+            .iter()
+            .map(|&i| format!("{}:{}", records[i].file, records[i].body.line))
+            .collect::<Vec<_>>()
+            .join(" = ");
+        exact_groups.push(format!("{sites} [exact]"));
+    }
+    exact_groups.sort();
+    out.extend(exact_groups);
+
+    // Tier 2: Type-2 parameterized AST clones ([ast-clone])
+    let mut norm_map: BTreeMap<[u8; 32], Vec<usize>> = BTreeMap::new();
+    for (idx, rec) in records.iter().enumerate() {
+        if rec.body.token_count >= 14 && (rec.body.end_line - rec.body.line + 1) >= 5 {
+            norm_map.entry(rec.body.norm_hash).or_default().push(idx);
+        }
+    }
+    let mut ast_groups: Vec<String> = Vec::new();
+    for idxs in norm_map.values().filter(|v| v.len() > 1) {
+        let first_exact = records[idxs[0]].body.exact_hash;
+        if idxs.iter().all(|&i| records[i].body.exact_hash == first_exact) {
+            continue;
+        }
+        record_group_pairs(idxs, &mut reported_pairs);
+        let sites = idxs
+            .iter()
+            .map(|&i| {
+                let r = &records[i];
+                format!("{}:L{}-L{} ({})", r.file, r.body.line, r.body.end_line, r.body.name)
+            })
+            .collect::<Vec<_>>()
+            .join(" ~= ");
+        ast_groups.push(format!("{sites} [ast-clone]"));
+    }
+    ast_groups.sort();
+    out.extend(ast_groups);
+
+    // Tier 3: Type-3 near-clones via inverted 5-shingle index (Jaccard >= 0.72)
+    let mut inv: HashMap<u64, Vec<usize>> = HashMap::new();
+    for (idx, rec) in records.iter().enumerate() {
+        if rec.body.shingles.is_empty() {
+            continue;
+        }
+        for &sh in &rec.body.shingles {
+            inv.entry(sh).or_default().push(idx);
+        }
+    }
+    let mut pair_shared: HashMap<(usize, usize), usize> = HashMap::new();
+    for posting in inv.values() {
+        if posting.len() < 2 || posting.len() > 25 {
+            continue;
+        }
+        for a in 0..posting.len() {
+            for b in (a + 1)..posting.len() {
+                let (i, j) = if posting[a] <= posting[b] {
+                    (posting[a], posting[b])
+                } else {
+                    (posting[b], posting[a])
+                };
+                if reported_pairs.contains(&(i, j)) {
+                    continue;
+                }
+                *pair_shared.entry((i, j)).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut near_clones: Vec<(f64, String)> = Vec::new();
+    for ((i, j), shared) in pair_shared {
+        if shared < 8 {
+            continue;
+        }
+        let a = &records[i];
+        let b = &records[j];
+        // Skip nested/overlapping spans within the same file.
+        if a.file == b.file && a.body.line <= b.body.end_line && b.body.line <= a.body.end_line {
+            continue;
+        }
+        let union = a.body.shingles.len() + b.body.shingles.len() - shared;
+        if union == 0 {
+            continue;
+        }
+        let jac = shared as f64 / union as f64;
+        if jac >= 0.72 {
+            let pct = (jac * 100.0).round() as usize;
+            near_clones.push((
+                jac,
+                format!(
+                    "{}:L{}-L{} ({}) ~= {}:L{}-L{} ({}) [near-clone {pct}%]",
+                    a.file,
+                    a.body.line,
+                    a.body.end_line,
+                    a.body.name,
+                    b.file,
+                    b.body.line,
+                    b.body.end_line,
+                    b.body.name
+                ),
+            ));
+        }
+    }
+    near_clones.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    out.extend(near_clones.into_iter().map(|(_, s)| s));
+
+    // Tier 4: drifted helper function names across distinct non-test files
+    if out.len() < limit {
+        let remaining = limit - out.len();
+        out.extend(helper_drift(c, remaining)?);
+    }
+
+    out.truncate(limit);
+    Ok(out)
 }
 
 fn hotspots(root: &Path, c: &Connection, limit: usize) -> Result<Vec<String>> {
@@ -405,6 +634,7 @@ pub fn review(
     match kind {
         "broken-refs" => broken(&c, &root, base, limit),
         "duplicates" => duplicates(&root, &c, limit),
+        "helper-drift" => helper_drift(&c, limit),
         "hotspots" => hotspots(&root, &c, limit),
         "unused" => {
             let ambiguous = query::ambiguous_names(&c)?;

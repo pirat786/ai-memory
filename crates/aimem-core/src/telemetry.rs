@@ -104,15 +104,7 @@ pub fn telemetry_db_path() -> PathBuf {
 }
 
 pub fn is_disabled() -> bool {
-    std::env::var("AIMEM_NO_TELEMETRY")
-        .ok()
-        .map(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(false)
+    crate::project::env_flag_enabled("AIMEM_NO_TELEMETRY")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

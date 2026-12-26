@@ -314,6 +314,15 @@ pub fn normalize_git_remote(remote: &str) -> Option<String> {
     Some(trimmed.to_lowercase())
 }
 
+pub fn env_flag_enabled(var: &str) -> bool {
+    std::env::var(var).ok().is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

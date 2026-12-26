@@ -99,6 +99,14 @@ fn line_of(node: Node<'_>, line_offset: u32) -> u32 {
     (node.start_position().row as u32).saturating_add(line_offset).saturating_add(1)
 }
 
+fn end_line_of(node: Node<'_>, line_offset: u32) -> u32 {
+    let start = line_of(node, line_offset);
+    (node.end_position().row as u32)
+        .saturating_add(line_offset)
+        .saturating_add(1)
+        .max(start)
+}
+
 fn sep_for(lang: Lang) -> &'static str {
     match lang {
         Lang::Rust | Lang::Cpp | Lang::Php => "::",
@@ -188,6 +196,7 @@ struct Walker<'a> {
     containers: Vec<String>,
     callables: Vec<(String, String)>,
     nodes: &'a mut Vec<(String, String, String, u32)>,
+    node_ends: &'a mut Vec<u32>,
     edges: &'a mut Vec<(String, String, String, u32)>,
 }
 
@@ -200,6 +209,7 @@ impl<'a> Walker<'a> {
         let q = qualified_name(&self.containers, name, self.lang);
         self.nodes
             .push((name.to_string(), q.clone(), kind.to_string(), line_of(node, self.line_offset)));
+        self.node_ends.push(end_line_of(node, self.line_offset));
         Some(q)
     }
 
@@ -215,6 +225,7 @@ impl<'a> Walker<'a> {
             kind.to_string(),
             line_of(node, self.line_offset),
         ));
+        self.node_ends.push(end_line_of(node, self.line_offset));
         Some(lbl.to_string())
     }
 
@@ -731,30 +742,8 @@ impl<'a> Walker<'a> {
         self.walk_children(node);
     }
 
-    fn c_declarator_name(&self, mut node: Node<'_>) -> Option<(String, Option<String>)> {
-        loop {
-            match node.kind() {
-                "identifier" | "field_identifier" | "destructor_name" => {
-                    return Some((text(node, self.source).to_string(), None));
-                }
-                "qualified_identifier" => {
-                    let full = text(node, self.source).trim().to_string();
-                    let short = node
-                        .child_by_field_name("name")
-                        .map(|n| text(n, self.source).to_string())
-                        .unwrap_or_else(|| last_ident_segment(&full).to_string());
-                    return Some((short, Some(full)));
-                }
-                "function_declarator"
-                | "pointer_declarator"
-                | "reference_declarator"
-                | "parenthesized_declarator"
-                | "init_declarator" => {
-                    node = node.child_by_field_name("declarator").or_else(|| node.named_child(0))?;
-                }
-                _ => return None,
-            }
-        }
+    fn c_declarator_name(&self, node: Node<'_>) -> Option<(String, Option<String>)> {
+        c_declarator_name(node, self.source)
     }
 
     fn visit_c_cpp(&mut self, node: Node<'_>) {
@@ -1049,8 +1038,7 @@ fn parse_unit(
     source: &str,
     lang: Lang,
     line_offset: u32,
-    nodes: &mut Vec<(String, String, String, u32)>,
-    edges: &mut Vec<(String, String, String, u32)>,
+    out: &mut Parsed,
 ) {
     let parser = match parsers.get_mut(&lang) {
         Some(p) => p,
@@ -1076,8 +1064,9 @@ fn parse_unit(
         line_offset,
         containers: Vec::new(),
         callables: Vec::new(),
-        nodes,
-        edges,
+        nodes: &mut out.nodes,
+        node_ends: &mut out.node_ends,
+        edges: &mut out.edges,
     };
     walker.visit(tree.root_node());
 }
@@ -1088,29 +1077,129 @@ pub(super) fn parse_with_cache(
     source: &str,
 ) -> Option<Parsed> {
     let lang = detect(file)?;
-    let mut nodes = Vec::new();
-    let mut edges = Vec::new();
+    let mut out = Parsed {
+        file: file.to_string(),
+        nodes: Vec::new(),
+        node_ends: Vec::new(),
+        edges: Vec::new(),
+        source: None,
+    };
     match lang {
         Lang::Vue | Lang::Svelte => {
             for (script_lang, body, offset) in extract_script_blocks(source) {
-                parse_unit(parsers, file, body, script_lang, offset, &mut nodes, &mut edges);
+                parse_unit(parsers, file, body, script_lang, offset, &mut out);
             }
         }
-        other => parse_unit(parsers, file, source, other, 0, &mut nodes, &mut edges),
+        other => parse_unit(parsers, file, source, other, 0, &mut out),
     }
-    Some(Parsed {
-        file: file.to_string(),
-        nodes,
-        edges,
-        source: None,
-    })
+    Some(out)
 }
 
-pub(super) fn function_bodies_with_cache(
+pub(super) struct ExtractedBody {
+    pub name: String,
+    pub line: usize,
+    pub end_line: usize,
+    pub exact_hash: [u8; 32],
+    pub norm_hash: [u8; 32],
+    pub token_count: usize,
+    pub shingles: Vec<u64>,
+}
+
+fn normalized_ast_tokens<'a>(body: Node<'_>, source: &'a str, out: &mut Vec<&'a str>) {
+    let mut stack = vec![body];
+    while let Some(node) = stack.pop() {
+        let kind = node.kind();
+        if kind.contains("comment") {
+            continue;
+        }
+        if node.child_count() == 0 {
+            let tok = if node.is_named() {
+                if kind.contains("identifier") || kind == "field_identifier" || kind == "property_identifier" {
+                    "$ID"
+                } else if kind.contains("string") || kind.contains("char_literal") || kind.contains("template") {
+                    "$STR"
+                } else if kind.contains("integer") || kind.contains("float") || kind.contains("number") {
+                    "$NUM"
+                } else {
+                    kind
+                }
+            } else {
+                let raw = text(node, source).trim();
+                if raw.is_empty() {
+                    continue;
+                }
+                raw
+            };
+            out.push(tok);
+            continue;
+        }
+        let mut cursor = node.walk();
+        let children: Vec<_> = node.children(&mut cursor).collect();
+        for child in children.into_iter().rev() {
+            stack.push(child);
+        }
+    }
+}
+
+fn fnv1a_shingle(window: &[&str]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for tok in window {
+        for &b in tok.as_bytes() {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn c_declarator_name(mut node: Node<'_>, source: &str) -> Option<(String, Option<String>)> {
+    loop {
+        match node.kind() {
+            "identifier" | "field_identifier" | "destructor_name" => {
+                return Some((text(node, source).to_string(), None));
+            }
+            "qualified_identifier" => {
+                let full = text(node, source).trim().to_string();
+                let short = node
+                    .child_by_field_name("name")
+                    .map(|n| text(n, source).to_string())
+                    .unwrap_or_else(|| last_ident_segment(&full).to_string());
+                return Some((short, Some(full)));
+            }
+            "function_declarator"
+            | "pointer_declarator"
+            | "reference_declarator"
+            | "parenthesized_declarator"
+            | "init_declarator" => {
+                node = node.child_by_field_name("declarator").or_else(|| node.named_child(0))?;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn body_fn_name(node: Node<'_>, source: &str) -> String {
+    if let Some(n) = node.child_by_field_name("name") {
+        let s = text(n, source).trim();
+        if !s.is_empty() {
+            return s.to_string();
+        }
+    }
+    if let Some(decl) = node.child_by_field_name("declarator") {
+        if let Some((s, _)) = c_declarator_name(decl, source) {
+            return s;
+        }
+    }
+    "<anon>".to_string()
+}
+
+pub(super) fn extract_function_bodies_with_cache(
     parsers: &mut HashMap<Lang, Parser>,
     file: &str,
     source: &str,
-) -> Vec<(usize, [u8; 32])> {
+) -> Vec<ExtractedBody> {
     use sha2::{Digest, Sha256};
     let mut result = Vec::new();
     let Some(lang) = detect(file) else {
@@ -1130,6 +1219,7 @@ pub(super) fn function_bodies_with_cache(
         return result;
     };
     let mut stack = vec![tree.root_node()];
+    let mut tokens = Vec::new();
     while let Some(node) = stack.pop() {
         if matches!(
             node.kind(),
@@ -1144,10 +1234,34 @@ pub(super) fn function_bodies_with_cache(
             if let Some(body) = node.child_by_field_name("body") {
                 let code = text(body, source);
                 if code.len() >= 40 && !body.has_error() {
-                    result.push((
-                        node.start_position().row + 1,
-                        Sha256::digest(code.as_bytes()).into(),
-                    ));
+                    let line = node.start_position().row + 1;
+                    let end_line = (node.end_position().row + 1).max(line);
+                    let exact_hash: [u8; 32] = Sha256::digest(code.as_bytes()).into();
+                    tokens.clear();
+                    normalized_ast_tokens(body, source, &mut tokens);
+                    let mut nh = Sha256::new();
+                    for tok in &tokens {
+                        nh.update(tok.as_bytes());
+                        nh.update([0]);
+                    }
+                    let norm_hash: [u8; 32] = nh.finalize().into();
+                    let shingles = if tokens.len() >= 18 && (end_line - line + 1) >= 6 {
+                        let mut sh: Vec<u64> = tokens.windows(5).map(fnv1a_shingle).collect();
+                        sh.sort_unstable();
+                        sh.dedup();
+                        sh
+                    } else {
+                        Vec::new()
+                    };
+                    result.push(ExtractedBody {
+                        name: body_fn_name(node, source),
+                        line,
+                        end_line,
+                        exact_hash,
+                        norm_hash,
+                        token_count: tokens.len(),
+                        shingles,
+                    });
                 }
             }
         }
