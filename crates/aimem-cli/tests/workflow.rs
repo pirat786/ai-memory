@@ -944,3 +944,59 @@ fn daemon_lifecycle_cache_invalidation_and_fallback() {
     let direct = repo.ok(&["search", "partial invoice refunds", "--project-only"]);
     assert!(direct.contains("partial invoice refunds"), "{direct}");
 }
+
+#[test]
+fn stage5_architecture_trace_impact_explain_and_dependencies_cli() {
+    let repo = Repo::new();
+    repo.write(".env.example", "SYNC_ENDPOINT=https://example.invalid\n");
+    repo.write(
+        "backend/service.py",
+        "def compute_total():\n    return 42\n",
+    );
+    repo.write(
+        "backend/api.py",
+        "import os\nfrom backend.service import compute_total\n@router.get('/api/orders/{id}')\ndef get_order(id):\n    _ = os.getenv('SYNC_ENDPOINT')\n    return compute_total()\n",
+    );
+    repo.write(
+        "frontend/orders.ts",
+        "export async function fetchOrder(id: string) {\n  return fetch(`/api/orders/${id}`);\n}\n",
+    );
+    repo.commit();
+
+    let arch = repo.json(&["code", "architecture", "--json"]);
+    assert!(arch["resolved_imports"].as_u64().unwrap() >= 1, "{arch}");
+    assert!(
+        arch["api_links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["route"] == "/api/orders/{}"),
+        "{arch}"
+    );
+
+    let exp = repo.ok(&["code", "explain", "backend/api.py"]);
+    assert!(exp.contains("api/handler") && exp.contains("SYNC_ENDPOINT"), "{exp}");
+
+    let tr = repo.json(&["code", "trace", "compute_total", "--json"]);
+    assert!(
+        tr["upstream"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["file"] == "backend/api.py"),
+        "{tr}"
+    );
+
+    let imp = repo.json(&["code", "impact", "compute_total", "--json"]);
+    assert!(
+        imp["reached_endpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e.as_str().unwrap_or("").contains("/api/orders/{}")),
+        "{imp}"
+    );
+
+    let deps = repo.json(&["code", "dependencies", "frontend/orders.ts", "--json"]);
+    assert!(!deps["api_links"].as_array().unwrap().is_empty(), "{deps}");
+}

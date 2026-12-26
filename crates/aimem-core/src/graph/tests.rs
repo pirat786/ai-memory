@@ -559,3 +559,89 @@ fn files_fts_bm25_weights_match_columns_and_rank_body_terms() {
     let _ = storage::clear(&project.id);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn arch_resolves_imports_disambiguates_symbols_and_links_api_and_config() {
+    let _guard = GRAPH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("aimem-arch-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(dir.join("backend")).unwrap();
+    fs::create_dir_all(dir.join("frontend")).unwrap();
+    fs::create_dir_all(dir.join("src")).unwrap();
+
+    fs::write(dir.join(".env.example"), "API_BASE_URL=http://localhost:8000\n").unwrap();
+    fs::write(dir.join(".env"), "SECRET_PRIVATE_KEY=do_not_scan\n").unwrap();
+    fs::write(
+        dir.join("backend/mod_a.py"),
+        "def process():\n    return 1\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("backend/mod_b.py"),
+        "def process():\n    return 2\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("backend/routes.py"),
+        "\"\"\"HTTP API handlers for items.\"\"\"\nimport os\nfrom fastapi import APIRouter\nfrom backend.mod_a import process\nrouter = APIRouter(prefix='/api')\n@router.get('/items/{item_id}')\ndef get_item(item_id):\n    _ = os.getenv('API_BASE_URL')\n    return process()\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("frontend/client.ts"),
+        "export async function loadItem(id: string) {\n  return fetch(`/api/items/${id}`);\n}\nexport async function triggerSync() {\n  return invoke('sync_now');\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/commands.rs"),
+        "#[tauri::command]\npub fn sync_now() {\n    let _ = std::env::var(\"SECRET_PRIVATE_KEY\");\n}\n",
+    )
+    .unwrap();
+
+    let project = crate::project::detect_project(Some(&dir));
+    index(&dir, &project.id, false).unwrap();
+
+    // 1. Scope-aware disambiguation: mod_a::process is called by routes.py; mod_b::process is not.
+    let imp_a = impact_analysis(&project.id, "backend/mod_a.py::process", 3, 20).unwrap();
+    assert!(
+        imp_a.callers.iter().any(|c| c.file == "backend/routes.py" && c.confidence == "imported"),
+        "expected imported caller from routes.py: {:?}",
+        imp_a.callers
+    );
+    assert!(
+        !imp_a.reached_endpoints.is_empty(),
+        "expected reached endpoint for mod_a::process"
+    );
+
+    // 2. Architecture: REST + Tauri IPC links + public config link (no .env secret leak).
+    let arch_rep = architecture(&dir, &project.id, 20).unwrap();
+    assert!(arch_rep.resolved_imports >= 1, "expected resolved imports: {arch_rep:?}");
+    assert!(
+        arch_rep.api_links.iter().any(|l| l.route == "/api/items/{}" && l.server_symbol == "get_item"),
+        "expected REST link: {:?}",
+        arch_rep.api_links
+    );
+    assert!(
+        arch_rep.api_links.iter().any(|l| l.route == "tauri://sync_now" && l.server_symbol == "sync_now"),
+        "expected Tauri IPC link: {:?}",
+        arch_rep.api_links
+    );
+    let api_cfg = arch_rep.config_links.iter().find(|c| c.key == "API_BASE_URL").unwrap();
+    assert!(api_cfg.declared_in.contains(&".env.example".to_string()));
+    let secret_cfg = arch_rep.config_links.iter().find(|c| c.key == "SECRET_PRIVATE_KEY").unwrap();
+    assert!(secret_cfg.declared_in.is_empty(), "must never scan .env: {secret_cfg:?}");
+
+    // 3. Unused excludes route handlers and Tauri commands.
+    let unused = review(&dir, &project.id, "unused", None, 50).unwrap();
+    assert!(!unused.iter().any(|u| u.contains("get_item")), "route handler flagged unused: {unused:?}");
+    assert!(!unused.iter().any(|u| u.contains("sync_now")), "tauri command flagged unused: {unused:?}");
+
+    // 4. Explain & dependencies work for files and symbols.
+    let exp = explain_file(&dir, &project.id, "backend/routes.py", None).unwrap();
+    assert_eq!(exp.role, "api/handler");
+    assert!(exp.imports_internal.contains(&"backend/mod_a.py".to_string()));
+    assert!(exp.config_keys.contains(&"API_BASE_URL".to_string()));
+    let deps = dependencies(&project.id, "frontend/client.ts", 2, 20).unwrap();
+    assert!(deps.api_links.len() >= 2, "{deps:?}");
+
+    let _ = storage::clear(&project.id);
+    let _ = fs::remove_dir_all(&dir);
+}

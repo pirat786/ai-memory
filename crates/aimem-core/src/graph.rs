@@ -1,8 +1,15 @@
+mod arch;
 mod brief;
 mod docs;
 mod memcache;
 mod relevance;
 mod review;
+pub use arch::{
+    architecture, dependencies, explain_file, format_architecture, format_dependencies,
+    format_explain, format_impact, format_trace, impact_analysis, trace, ApiLink,
+    ArchitectureReport, ConfigLink, DependenciesReport, FileExplain, ImpactReport, ModuleSummary,
+    ResolvedRef, TraceEdge, TraceReport,
+};
 pub use memcache::{enable_memory_cache, memory_cache_stats};
 pub use relevance::{related_code, RelatedCode};
 pub use review::{review, verify, Verification};
@@ -67,7 +74,16 @@ fn schema(c: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS file_vecs(file INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE, vec BLOB NOT NULL);
         CREATE TABLE IF NOT EXISTS node_vecs(node_rowid INTEGER PRIMARY KEY, file INTEGER REFERENCES files(id) ON DELETE CASCADE, vec BLOB NOT NULL);
         CREATE TABLE IF NOT EXISTS vocab(term TEXT PRIMARY KEY, df INTEGER NOT NULL);
-        CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5(file_id UNINDEXED, path, symbols, docs, body, tokenize='unicode61');")?;
+        CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5(file_id UNINDEXED, path, symbols, docs, body, tokenize='unicode61');
+        CREATE TABLE IF NOT EXISTS imports(file INTEGER REFERENCES files(id) ON DELETE CASCADE, target TEXT NOT NULL, symbol TEXT NOT NULL DEFAULT '', line INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS import_file ON imports(file);
+        CREATE INDEX IF NOT EXISTS import_target ON imports(target);
+        CREATE TABLE IF NOT EXISTS endpoints(file INTEGER REFERENCES files(id) ON DELETE CASCADE, symbol TEXT NOT NULL DEFAULT '', method TEXT NOT NULL, route TEXT NOT NULL, line INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS endpoint_route ON endpoints(route);
+        CREATE TABLE IF NOT EXISTS api_calls(file INTEGER REFERENCES files(id) ON DELETE CASCADE, symbol TEXT NOT NULL DEFAULT '', method TEXT NOT NULL, route TEXT NOT NULL, line INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS apicall_route ON api_calls(route);
+        CREATE TABLE IF NOT EXISTS config_refs(file INTEGER REFERENCES files(id) ON DELETE CASCADE, key TEXT NOT NULL, line INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS config_key ON config_refs(key);")?;
     Ok(())
 }
 
@@ -162,8 +178,43 @@ fn delete_file_by_path(c: &Connection, path: &str) -> Result<()> {
     Ok(())
 }
 
+fn insert_arch_facts(c: &Connection, file_id: i64, facts: &arch::FileArchFacts) -> Result<()> {
+    if !facts.imports.is_empty() {
+        let mut stmt = c.prepare_cached(
+            "INSERT INTO imports(file, target, symbol, line) VALUES(?1, ?2, ?3, ?4)",
+        )?;
+        for (target, symbol, line) in &facts.imports {
+            stmt.execute(params![file_id, target, symbol, line])?;
+        }
+    }
+    if !facts.endpoints.is_empty() {
+        let mut stmt = c.prepare_cached(
+            "INSERT INTO endpoints(file, symbol, method, route, line) VALUES(?1, ?2, ?3, ?4, ?5)",
+        )?;
+        for (symbol, method, route, line) in &facts.endpoints {
+            stmt.execute(params![file_id, symbol, method, route, line])?;
+        }
+    }
+    if !facts.api_calls.is_empty() {
+        let mut stmt = c.prepare_cached(
+            "INSERT INTO api_calls(file, symbol, method, route, line) VALUES(?1, ?2, ?3, ?4, ?5)",
+        )?;
+        for (symbol, method, route, line) in &facts.api_calls {
+            stmt.execute(params![file_id, symbol, method, route, line])?;
+        }
+    }
+    if !facts.config_refs.is_empty() {
+        let mut stmt =
+            c.prepare_cached("INSERT INTO config_refs(file, key, line) VALUES(?1, ?2, ?3)")?;
+        for (key, line) in &facts.config_refs {
+            stmt.execute(params![file_id, key, line])?;
+        }
+    }
+    Ok(())
+}
+
 fn insert(c: &Connection, p: engine::Parsed, stamp: &str) -> Result<()> {
-    insert_full(c, p, stamp, "", "", None)
+    insert_full(c, p, stamp, "", "", None, None)
 }
 
 fn insert_full(
@@ -172,6 +223,7 @@ fn insert_full(
     stamp: &str,
     docs: &str,
     body: &str,
+    arch_facts: Option<&arch::FileArchFacts>,
     mut encoder: Option<&mut crate::semantic::Encoder>,
 ) -> Result<()> {
     delete_file_by_path(c, &p.file)?;
@@ -206,6 +258,9 @@ fn insert_full(
         "INSERT INTO files_fts(file_id, path, symbols, docs, body) VALUES(?1, ?2, ?3, ?4, ?5)",
         params![id, &p.file, &sym_text, docs, body],
     )?;
+    if let Some(facts) = arch_facts {
+        insert_arch_facts(c, id, facts)?;
+    }
     if let Some(enc) = encoder.as_deref_mut() {
         let embed_text = docs::file_embed_text(&p.file, &node_names, docs);
         if let Some(blob) = enc.encode_quantized(&embed_text) {
@@ -375,10 +430,21 @@ fn refresh(c: &mut Connection, root: &Path, id: &str, force: bool) -> Result<(us
             let tag = tags
                 .remove(&p.file)
                 .ok_or_else(|| fail("Unexpected parser path"))?;
-            let (doc, body) = fs::read_to_string(root.join(&p.file))
-                .map(|src| (docs::extract_docs(&p.file, &src), docs::extract_body_terms(&src)))
+            let sym_lines: Vec<(String, u32)> = p
+                .nodes
+                .iter()
+                .map(|(n, _, _, l)| (n.clone(), *l))
+                .collect();
+            let (doc, body, facts) = fs::read_to_string(root.join(&p.file))
+                .map(|src| {
+                    (
+                        docs::extract_docs(&p.file, &src),
+                        docs::extract_body_terms(&src),
+                        arch::extract_file_facts(&p.file, &src, &sym_lines),
+                    )
+                })
                 .unwrap_or_default();
-            insert_full(&tx, p, tag, &doc, &body, encoder.as_mut())?;
+            insert_full(&tx, p, tag, &doc, &body, Some(&facts), encoder.as_mut())?;
             parsed += 1;
         }
         if let Some(file) = tags.keys().find(|file| parser::supports(file)) {
@@ -406,6 +472,7 @@ fn refresh(c: &mut Connection, root: &Path, id: &str, force: bool) -> Result<(us
         rebuild_vocab(&tx)?;
     }
     tx.execute("INSERT OR REPLACE INTO meta_kv VALUES('search_schema','3')", [])?;
+    tx.execute("INSERT OR REPLACE INTO meta_kv VALUES('arch_schema','1')", [])?;
     tx.execute(
         "INSERT OR REPLACE INTO meta_kv VALUES('vec_model',?1)",
         [&encoder_fp],
@@ -458,6 +525,16 @@ fn needs_search_backfill(id: &str) -> bool {
     if schema_ver.as_deref() != Some("3") {
         return true;
     }
+    let arch_ver: Option<String> = c
+        .query_row(
+            "SELECT value FROM meta_kv WHERE key='arch_schema'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    if arch_ver.as_deref() != Some("1") {
+        return true;
+    }
     if let Some(fp) = crate::semantic::model_fingerprint() {
         let cur: Option<String> = c
             .query_row("SELECT value FROM meta_kv WHERE key='vec_model'", [], |r| {
@@ -488,6 +565,14 @@ fn backfill_search_index(root: &Path, id: &str) -> Result<()> {
         )
         .ok();
     let need_docs = schema_ver.as_deref() != Some("3");
+    let arch_ver: Option<String> = c
+        .query_row(
+            "SELECT value FROM meta_kv WHERE key='arch_schema'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    let need_arch = arch_ver.as_deref() != Some("1");
     let mut encoder = crate::semantic::Encoder::new();
     let encoder_fp = encoder
         .as_ref()
@@ -499,7 +584,7 @@ fn backfill_search_index(root: &Path, id: &str) -> Result<()> {
         })
         .ok();
     let need_vecs = encoder.is_some() && prev_fp.as_deref() != Some(encoder_fp.as_str());
-    if !need_docs && !need_vecs {
+    if !need_docs && !need_arch && !need_vecs {
         return Ok(());
     }
 
@@ -516,12 +601,18 @@ fn backfill_search_index(root: &Path, id: &str) -> Result<()> {
         )?;
         tx.execute("DELETE FROM file_docs", [])?;
     }
+    if need_arch {
+        tx.execute("DELETE FROM imports", [])?;
+        tx.execute("DELETE FROM endpoints", [])?;
+        tx.execute("DELETE FROM api_calls", [])?;
+        tx.execute("DELETE FROM config_refs", [])?;
+    }
     if need_vecs {
         tx.execute("DELETE FROM file_vecs", [])?;
         tx.execute("DELETE FROM node_vecs", [])?;
     }
     {
-        let mut sym_stmt = tx.prepare_cached("SELECT rowid, name FROM nodes WHERE file = ?1")?;
+        let mut sym_stmt = tx.prepare_cached("SELECT rowid, name, line FROM nodes WHERE file = ?1")?;
         let mut doc_read =
             tx.prepare_cached("SELECT COALESCE(docs, '') FROM file_docs WHERE file = ?1")?;
         let mut doc_ins =
@@ -535,13 +626,19 @@ fn backfill_search_index(root: &Path, id: &str) -> Result<()> {
             "INSERT OR REPLACE INTO node_vecs(node_rowid, file, vec) VALUES(?1, ?2, ?3)",
         )?;
         for (fid, rel) in files {
-            let nodes: Vec<(i64, String)> = sym_stmt
-                .query_map([fid], |r| Ok((r.get(0)?, r.get(1)?)))?
+            let nodes: Vec<(i64, String, u32)> = sym_stmt
+                .query_map([fid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            let names: Vec<String> = nodes.iter().map(|(_, n)| n.clone()).collect();
+            let names: Vec<String> = nodes.iter().map(|(_, n, _)| n.clone()).collect();
+            let src_opt = if need_docs || need_arch {
+                fs::read_to_string(root.join(&rel)).ok()
+            } else {
+                None
+            };
             let doc = if need_docs {
-                let (d, b) = fs::read_to_string(root.join(&rel))
-                    .map(|src| (docs::extract_docs(&rel, &src), docs::extract_body_terms(&src)))
+                let (d, b) = src_opt
+                    .as_deref()
+                    .map(|src| (docs::extract_docs(&rel, src), docs::extract_body_terms(src)))
                     .unwrap_or_default();
                 doc_ins.execute(params![fid, &d])?;
                 let syms = names.join(" ");
@@ -552,13 +649,21 @@ fn backfill_search_index(root: &Path, id: &str) -> Result<()> {
                     .query_row([fid], |r| r.get(0))
                     .unwrap_or_default()
             };
+            if need_arch {
+                if let Some(src) = src_opt.as_deref() {
+                    let sym_lines: Vec<(String, u32)> =
+                        nodes.iter().map(|(_, n, l)| (n.clone(), *l)).collect();
+                    let facts = arch::extract_file_facts(&rel, src, &sym_lines);
+                    insert_arch_facts(&tx, fid, &facts)?;
+                }
+            }
             if need_vecs {
                 if let Some(enc) = encoder.as_mut() {
                     let embed = docs::file_embed_text(&rel, &names, &doc);
                     if let Some(blob) = enc.encode_quantized(&embed) {
                         fv_ins.execute(params![fid, blob])?;
                     }
-                    for (rowid, name) in nodes {
+                    for (rowid, name, _) in nodes {
                         if let Some(blob) = enc.encode_quantized(&name) {
                             nv_ins.execute(params![rowid, fid, blob])?;
                         }
@@ -570,6 +675,9 @@ fn backfill_search_index(root: &Path, id: &str) -> Result<()> {
     if need_docs {
         rebuild_vocab(&tx)?;
         tx.execute("INSERT OR REPLACE INTO meta_kv VALUES('search_schema','3')", [])?;
+    }
+    if need_arch {
+        tx.execute("INSERT OR REPLACE INTO meta_kv VALUES('arch_schema','1')", [])?;
     }
     if need_vecs || prev_fp.is_none() {
         tx.execute(
@@ -731,14 +839,25 @@ pub fn index_files(root: &Path, id: &str, rel_paths: &[String]) -> Result<usize>
         let mut new_terms = Vec::new();
         for p in rows {
             if let Some(tag) = tags.remove(&p.file) {
-                let (doc, body) = fs::read_to_string(root.join(&p.file))
-                    .map(|src| (docs::extract_docs(&p.file, &src), docs::extract_body_terms(&src)))
+                let sym_lines: Vec<(String, u32)> = p
+                    .nodes
+                    .iter()
+                    .map(|(n, _, _, l)| (n.clone(), *l))
+                    .collect();
+                let (doc, body, facts) = fs::read_to_string(root.join(&p.file))
+                    .map(|src| {
+                        (
+                            docs::extract_docs(&p.file, &src),
+                            docs::extract_body_terms(&src),
+                            arch::extract_file_facts(&p.file, &src, &sym_lines),
+                        )
+                    })
                     .unwrap_or_default();
                 let syms: Vec<String> = p.nodes.iter().map(|n| n.0.clone()).collect();
                 if rel_paths.len() <= 10 {
                     new_terms.extend(docs::extract_terms(&p.file, &syms, &doc));
                 }
-                insert_full(&tx, p, &tag, &doc, &body, encoder.as_mut())?;
+                insert_full(&tx, p, &tag, &doc, &body, Some(&facts), encoder.as_mut())?;
                 updated_count += 1;
             }
         }

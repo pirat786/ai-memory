@@ -515,7 +515,7 @@ pub(super) fn is_test_path(path: &str) -> bool {
         || lower.starts_with("tests/")
 }
 
-fn is_migration_path(path: &str) -> bool {
+pub(super) fn is_migration_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     lower.contains("alembic/versions")
         || lower.contains("/migrations/")
@@ -546,7 +546,7 @@ pub(super) fn ambiguous_names(c: &Connection) -> Result<HashSet<String>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-fn module_key(path: &str) -> String {
+pub(super) fn module_key(path: &str) -> String {
     let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
     if parts.len() <= 1 {
         return "(root)".to_string();

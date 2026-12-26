@@ -376,6 +376,50 @@ pub fn review(
         "hotspots" => hotspots(&root, &c, limit),
         "unused" => {
             let ambiguous = query::ambiguous_names(&c)?;
+            let has_ep = c
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='endpoints')",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )
+                .unwrap_or(false);
+            let endpoint_syms: std::collections::HashSet<(String, String)> = if has_ep {
+                c.prepare("SELECT f.path, lower(e.symbol) FROM endpoints e JOIN files f ON f.id=e.file")
+                    .ok()
+                    .map(|mut s| {
+                        s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                            .ok()
+                            .into_iter()
+                            .flatten()
+                            .flatten()
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                std::collections::HashSet::new()
+            };
+            let has_imp = c
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='imports')",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )
+                .unwrap_or(false);
+            let imported_syms: std::collections::HashSet<String> = if has_imp {
+                c.prepare("SELECT DISTINCT lower(symbol) FROM imports WHERE symbol != ''")
+                    .ok()
+                    .map(|mut s| {
+                        s.query_map([], |r| r.get::<_, String>(0))
+                            .ok()
+                            .into_iter()
+                            .flatten()
+                            .flatten()
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                std::collections::HashSet::new()
+            };
             let mut stmt = c.prepare(
                 "SELECT path,nodes.line,nodes.name FROM nodes JOIN files ON nodes.file=files.id
                 WHERE kind IN ('function','method') AND name NOT IN ('main','new','init')
@@ -390,9 +434,12 @@ pub fn review(
                 ))
             })? {
                 let (path, line, name) = record?;
+                let lower = name.to_ascii_lowercase();
                 if !query::is_test_path(&path)
                     && !name.starts_with("test_")
-                    && !ambiguous.contains(&name.to_ascii_lowercase())
+                    && !ambiguous.contains(&lower)
+                    && !endpoint_syms.contains(&(path.clone(), lower.clone()))
+                    && !imported_syms.contains(&lower)
                 {
                     rows.push(format!("{path}:{line} {name}"));
                     if rows.len() >= limit {

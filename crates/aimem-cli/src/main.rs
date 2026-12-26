@@ -583,7 +583,11 @@ fn command_telemetry_meta(cmd: &Commands) -> (&'static str, String, Option<Strin
                 code::Action::Find(q) => ("code.find", q.symbol.clone()),
                 code::Action::Callers(q) => ("code.callers", q.symbol.clone()),
                 code::Action::Callees(q) => ("code.callees", q.symbol.clone()),
-                code::Action::Impact(q) => ("code.impact", q.symbol.clone()),
+                code::Action::Impact { symbol, .. } => ("code.impact", symbol.clone()),
+                code::Action::Trace { symbol, .. } => ("code.trace", symbol.clone()),
+                code::Action::Architecture { .. } => ("code.architecture", String::new()),
+                code::Action::Explain { file, .. } => ("code.explain", file.clone()),
+                code::Action::Dependencies { target, .. } => ("code.dependencies", target.clone()),
                 code::Action::Tests { symbol, .. } => {
                     ("code.tests", symbol.clone().unwrap_or_default())
                 }

@@ -50,8 +50,53 @@ pub enum Action {
     Callers(Query),
     /// List possible outgoing calls
     Callees(Query),
-    /// Follow callers up to three levels (bounded)
-    Impact(Query),
+    /// Follow scope-aware callers, affected modules, tests, endpoints, and risk
+    Impact {
+        symbol: String,
+        #[arg(long, default_value_t = 3)]
+        depth: usize,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Trace scope-aware call chains upward and/or downward
+    Trace {
+        symbol: String,
+        #[arg(long, default_value = "both")]
+        direction: String,
+        #[arg(long, default_value_t = 4)]
+        depth: usize,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Summarize project architecture: modules, imports, entry points, API/IPC links, config refs
+    Architecture {
+        #[arg(long, default_value_t = 15)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Explain a file's role, docs, symbols, imports, endpoints, config keys, tests, and memories
+    Explain {
+        file: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show incoming/outgoing import, call, API/IPC, and config dependencies for a file or symbol
+    Dependencies {
+        target: String,
+        #[arg(long, default_value_t = 2)]
+        depth: usize,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
     /// Find possible affected tests via callers
     Tests {
         #[arg(required_unless_present = "changed", conflicts_with = "changed")]
@@ -347,35 +392,94 @@ pub fn run(action: Action, cwd: Option<&std::path::Path>) -> aimem_core::db::Res
                 "Pass --yes to clear the graph".into(),
             ))
         }
-        Action::Find(q) | Action::Callers(q) | Action::Callees(q) | Action::Impact(q) => {
+        Action::Impact {
+            symbol,
+            depth,
+            limit,
+            offset: _,
+            json,
+        } => {
+            if graph::ensure_indexed(&project.root_path, id)? {
+                eprintln!("Auto-indexed local code graph for {id}.");
+            }
+            let report = graph::impact_analysis(id, symbol, *depth, *limit)?;
+            crate::stats::record_results(report.callers.len());
+            let out = if *json {
+                format!("{}\n", serde_json::to_string(&report).unwrap())
+            } else {
+                graph::format_impact(&report)
+            };
+            crate::stats::emit_stdout(&out);
+        }
+        Action::Trace {
+            symbol,
+            direction,
+            depth,
+            limit,
+            json,
+        } => {
+            if graph::ensure_indexed(&project.root_path, id)? {
+                eprintln!("Auto-indexed local code graph for {id}.");
+            }
+            let report = graph::trace(id, symbol, direction, *depth, *limit)?;
+            crate::stats::record_results(report.upstream.len() + report.downstream.len());
+            let out = if *json {
+                format!("{}\n", serde_json::to_string(&report).unwrap())
+            } else {
+                graph::format_trace(&report)
+            };
+            crate::stats::emit_stdout(&out);
+        }
+        Action::Architecture { limit, json } => {
+            if graph::ensure_indexed(&project.root_path, id)? {
+                eprintln!("Auto-indexed local code graph for {id}.");
+            }
+            let report = graph::architecture(&project.root_path, id, *limit)?;
+            crate::stats::record_results(report.modules.len() + report.api_links.len());
+            let out = if *json {
+                format!("{}\n", serde_json::to_string(&report).unwrap())
+            } else {
+                graph::format_architecture(&report)
+            };
+            crate::stats::emit_stdout(&out);
+        }
+        Action::Explain { file, json } => {
+            if graph::ensure_indexed(&project.root_path, id)? {
+                eprintln!("Auto-indexed local code graph for {id}.");
+            }
+            let db = aimem_core::db::Database::open_read_only_default().ok();
+            let report = graph::explain_file(&project.root_path, id, file, db.as_ref())?;
+            crate::stats::record_results(report.symbols.len());
+            let out = if *json {
+                format!("{}\n", serde_json::to_string(&report).unwrap())
+            } else {
+                graph::format_explain(&report)
+            };
+            crate::stats::emit_stdout(&out);
+        }
+        Action::Dependencies {
+            target,
+            depth,
+            limit,
+            json,
+        } => {
+            if graph::ensure_indexed(&project.root_path, id)? {
+                eprintln!("Auto-indexed local code graph for {id}.");
+            }
+            let report = graph::dependencies(id, target, *depth, *limit)?;
+            crate::stats::record_results(report.incoming.len() + report.outgoing_internal.len() + report.callees.len());
+            let out = if *json {
+                format!("{}\n", serde_json::to_string(&report).unwrap())
+            } else {
+                graph::format_dependencies(&report)
+            };
+            crate::stats::emit_stdout(&out);
+        }
+        Action::Find(q) | Action::Callers(q) | Action::Callees(q) => {
             if graph::ensure_indexed(&project.root_path, id)? {
                 eprintln!("Auto-indexed local code graph for {id}.");
             }
             let n = q.limit.clamp(1, 200);
-            if matches!(action, Action::Impact(_)) {
-                let rows =
-                    graph::impact(id, &q.symbol, false, n.saturating_add(q.offset).min(5000))?;
-                let rows = &rows[q.offset.min(rows.len())..];
-                if q.json {
-                    print_json(&rows);
-                } else if rows.is_empty() {
-                    let kind_label = "impact callers";
-                    println!("0 {kind_label} for '{}'.", q.symbol);
-                    if let Ok(view) = graph::view(id, &q.symbol, 5, 0) {
-                        if !view.definitions.is_empty() {
-                            println!("Matching definitions:");
-                            for d in view.definitions.iter().take(5) {
-                                println!("  {} {}  {}:{}", d.kind, d.label, d.file, d.line);
-                            }
-                        }
-                    }
-                } else {
-                    for row in rows {
-                        println!("{row}");
-                    }
-                }
-                return Ok(());
-            }
             let view = graph::view(id, &q.symbol, n, q.offset)?;
             let (rows, total, label) = match action {
                 Action::Callers(_) => (view.callers, view.incoming, "callers"),
