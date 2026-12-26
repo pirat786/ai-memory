@@ -1034,3 +1034,54 @@ fn stage6_memory_verify_conflicts_consolidate_history_bind_and_suggest() {
     let sug = repo.json(&["memory", "suggest", "--json"]);
     assert!(sug["suggestions"].as_array().unwrap().len() >= 1, "{sug}");
 }
+
+#[test]
+fn stage7_checks_detect_diagnose_diff_and_enriched_readiness() {
+    let repo = Repo::new();
+    repo.write("pyproject.toml", "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n[tool.mypy]\nstrict = true\n");
+    repo.write("go.mod", "module example.com/demo\n\ngo 1.22\n");
+    repo.write("src/handler.py", "def handle():\n    return 1\n");
+    repo.write("tests/test_handler.py", "def test_handle():\n    assert True\n");
+    repo.commit();
+
+    let det = repo.json(&["checks", "detect", "--json"]);
+    let cmds: Vec<&str> = det["suites"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["command"].as_str())
+        .collect();
+    assert!(cmds.iter().any(|c| c.contains("pytest")), "{det}");
+    assert!(cmds.iter().any(|c| c.contains("mypy")), "{det}");
+    assert!(cmds.iter().any(|c| c.contains("go test")), "{det}");
+
+    let _ = repo.ok(&[
+        "add",
+        "TypeError in src/handler.py caused by missing None guard before handle()",
+        "--kind",
+        "bug",
+    ]);
+    let log = repo.0.join("fail.log");
+    fs::write(
+        &log,
+        "src/handler.py:12: error: TypeError missing None guard in handle()\n",
+    )
+    .unwrap();
+    let diag = repo.json(&["checks", "diagnose", "--log", &log.to_string_lossy(), "--json"]);
+    assert!(diag["categories"]["type"].as_u64().unwrap_or(0) >= 1, "{diag}");
+    assert!(
+        diag["locations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l.as_str().unwrap_or("").contains("src/handler.py:12")),
+        "{diag}"
+    );
+    assert!(!diag["known_causes"].as_array().unwrap().is_empty(), "{diag}");
+
+    let ready = repo.json(&["release", "readiness", "--advisory"]);
+    assert!(ready.get("risk").is_some(), "{ready}");
+    assert!(ready.get("affected_modules").is_some(), "{ready}");
+    assert!(ready.get("manual_review_files").is_some(), "{ready}");
+    assert_eq!(ready["local_ready"], false, "{ready}");
+}

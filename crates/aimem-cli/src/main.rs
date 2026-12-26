@@ -562,7 +562,10 @@ fn command_telemetry_meta(cmd: &Commands) -> (&'static str, String, Option<Strin
         Commands::Benchmark(_) => ("benchmark", String::new(), None, false),
         Commands::Daemon { .. } => ("daemon", String::new(), None, false),
         Commands::Checks { action } => match action {
+            checks::Action::Detect { .. } => ("checks.detect", String::new(), None, true),
             checks::Action::Run { .. } => ("checks.run", String::new(), None, true),
+            checks::Action::Diagnose { .. } => ("checks.diagnose", String::new(), None, true),
+            checks::Action::Diff { .. } => ("checks.diff", String::new(), None, true),
             checks::Action::History { .. } => ("checks.history", String::new(), None, true),
             checks::Action::Failures => ("checks.failures", String::new(), None, true),
         },
