@@ -1,7 +1,7 @@
 use crate::{checks::local_dir, open_read_store, short_id, tokens};
 use aimem_core::{
     context::inactive,
-    db::{Database, Memory, SearchOptions},
+    db::{Database, Memory},
     graph,
     project::detect_project,
 };
@@ -89,20 +89,29 @@ fn display_fact(m: &Memory) -> String {
     format!("[{}#{}] {}", m.kind, short_id(&m.id), snippet)
 }
 
+fn terms(text: &str) -> HashSet<String> {
+    text.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .flat_map(aimem_core::context::split_camel_and_snake)
+        .filter(|s| !aimem_core::text::is_noise_token(s))
+        .map(|s| s.to_lowercase())
+        .collect()
+}
+
+fn focused_lookup(query: &str, definitions: &[String]) -> bool {
+    let Some(symbol) = definitions.first().and_then(|d| d.split_whitespace().nth(1)) else {
+        return false;
+    };
+    let words = terms(query);
+    let name = terms(symbol);
+    let common = words.intersection(&name).count();
+    query.trim().eq_ignore_ascii_case(symbol)
+        || (common >= 2 && common * 2 >= name.len() && common * 3 >= words.len())
+}
+
 fn relevant_memories(query: &str, id: &str) -> (Vec<String>, Vec<String>) {
     let mut facts = Vec::new();
     let mut bugs = Vec::new();
-    let search = open_read_store().and_then(|store| {
-        store.search_memories_with_options(
-            query,
-            Some(id),
-            16,
-            &SearchOptions {
-                include_inactive: true,
-                ..Default::default()
-            },
-        )
-    });
+    let search = open_read_store().and_then(|store| store.task_memories(query, id, 16));
     match search {
         Ok(results) => {
             let mut seen = BTreeSet::new();
@@ -134,6 +143,9 @@ pub(crate) fn render_task(
     let stats = req.tokens;
     let json = req.json;
     let cwd = req.cwd.as_deref();
+    if req.code_only && (req.full || base.is_some()) {
+        return Err("code_only conflicts with full and base".into());
+    }
     if budget == 0 || query.trim().is_empty() {
         return Err("Expected a query and a positive budget".into());
     }
@@ -142,15 +154,15 @@ pub(crate) fn render_task(
     let project = detect_project(cwd);
     let id = &project.id;
     let root = &project.root_path;
-    let ((facts, bugs, memory_ms), mut code, (changes, git_ms), code_ms) =
+    let ((mut facts, mut bugs, memory_ms), mut code, (changes, git_ms), code_ms) =
         std::thread::scope(|scope| {
-            let memory = scope.spawn(|| {
+            let memory = (!req.code_only).then(|| scope.spawn(|| {
                 let start = std::time::Instant::now();
                 let (f, b) = relevant_memories(query, id);
                 (f, b, start.elapsed().as_millis() as u64)
-            });
+            }));
             let use_prefetched = base.is_none().then_some(prefetched_changes).flatten();
-            let git = use_prefetched.is_none().then(|| {
+            let git = (!req.code_only && use_prefetched.is_none()).then(|| {
                 scope.spawn(|| {
                     let start = std::time::Instant::now();
                     let res = aimem_core::project::changed_since(root, base, false);
@@ -158,10 +170,11 @@ pub(crate) fn render_task(
                 })
             });
             let code_start = std::time::Instant::now();
+            let retrieve = if req.code_only { graph::related_definitions } else { graph::related_code };
             let code = if skip_verify && graph::status(id).ok().flatten().is_some() {
-                graph::related_code(root, id, query)
+                retrieve(root, id, query)
             } else {
-                graph::ensure_indexed(root, id).and_then(|_| graph::related_code(root, id, query))
+                graph::ensure_indexed(root, id).and_then(|_| retrieve(root, id, query))
             };
             let code_ms = code_start.elapsed().as_millis() as u64;
             let changes = match (git, use_prefetched) {
@@ -172,7 +185,10 @@ pub(crate) fn render_task(
                 (None, Some(files)) => (files, 0),
                 (None, None) => (Vec::new(), 0),
             };
-            let memories = memory.join().map_err(|_| "Memory worker failed")?;
+            let memories = match memory {
+                Some(worker) => worker.join().map_err(|_| "Memory worker failed")?,
+                None => Default::default(),
+            };
             Ok::<_, String>((
                 memories,
                 code.unwrap_or_else(|error| graph::RelatedCode {
@@ -184,6 +200,13 @@ pub(crate) fn render_task(
             ))
         })?;
     let mut changes = changes;
+    if !req.code_only && !req.full && base.is_none() && focused_lookup(query, &code.definitions) {
+        facts.truncate(1);
+        bugs.truncate(1);
+        code.tests.truncate(1);
+        code.edges.truncate(1);
+        changes.retain(|file| code.paths.contains(file) || code.tests.contains(file));
+    }
     changes.sort_by_key(|file| !(code.paths.contains(file) || code.tests.contains(file)));
     if changes.len() > 5 {
         let omitted = changes.len() - 5;

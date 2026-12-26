@@ -80,7 +80,15 @@ aimem code status
 aimem code diff-impact --base main
 aimem code tests --changed --base main
 aimem code broken-refs --base main
-aimem code duplicates
+aimem code outline crates/aimem-core/src/graph/inspect.rs
+aimem code outline --min-lines 120 --limit 15
+aimem code search "batch_search" "read_slices" --mode count
+aimem code search "TODO" --glob "*.rs,*.py" --exclude "*test*"
+aimem code slice "crates/aimem-core/src/text.rs:1-40,80-100" --session s1
+aimem code duplicates --tier all --limit 25
+aimem code duplicates --tier ast --limit 20
+aimem code duplicates --tier near --threshold 0.72
+aimem code duplicates --tier drift
 aimem code hotspots
 aimem code unused
 aimem checks run --affected --base main --jobs 2
@@ -101,7 +109,8 @@ aimem inbox setup
 - Point `AIMEM_MODEL_DIR` to a directory containing `model.safetensors` and `tokenizer.json`, or set it to `off` for lexical-only retrieval. Missing files also select lexical search. Compare builds with `python scripts/benchmark_multilingual.py BEFORE AFTER MODEL_DIR`.
 - Text budgets count ordinary `o200k_base` tokens including headings and line breaks. Defaults are 3000 for `task` and 1300 for compact `context`. Use `--budget N` to override. Explicit `--max-chars`, index and full modes disable the default token ceiling. JSON context remains uncut. Add `--tokens` for the count on stderr, or use `aimem tokens` on stdin or a text argument. Counts exclude chat protocol overhead.
 - Verification compares HEAD, paths, sizes and timestamps. Use `code index --rebuild` after restoring timestamps. Base comparisons include local edits plus changes since the merge base.
-- References, affected tests, unused code, age and opposite statements are review hints. Duplicate detection compares exact function bodies of at least 40 bytes. Hotspots combine the last 100 commits with caller counts.
+- References, affected tests, unused code, age and opposite statements are review hints. Duplicate detection runs in 4 tiers from the SQLite `fn_bodies` cache populated during indexing: exact byte-identical bodies (`[exact]`), parameterized Type-2 AST clones (`[ast-clone]`), Type-3 near-clones via inverted 5-shingle Jaccard similarity (`[near-clone XX%]`, default `--threshold 0.72`), and duplicated non-generic helper names across files (`[helper-drift]`). Hotspots combine the last 100 commits with caller counts.
+- `code search` uses a pure-Rust `.gitignore`-aware walker (no `git ls-files` spawn) across source, config, doc, and markup files (`.toml`, `.json`, `.md`, `.html`, `.css`, `.yaml`, `.sql`, `.sh`, `.ps1`, etc.), excluding lockfiles, `secrets/`, and ignored directories. `code slice` enforces root/secret guards and range-scoped session deduplication so rereading the same unchanged slice returns a short marker while reading another line range of the same file works normally.
 - Run checks only in trusted checkouts. The runner executes discovered Cargo, npm, pytest, Ruff and uv suites at the root and one level below. Affected runs select suites by path and linked tests. Local reports include error excerpts. Readiness requires a clean checkout, fresh graph, no flagged references and a successful full run for the same state. It never deploys or checks remote CI.
 - Audits report possible renames without rewriting facts. Test paths are tagged on bugs. Helpful and unhelpful votes stay local. Inbox setup allows queued writes for this project and exports all active memories. Use a private, agent-accessible directory outside the repository, optionally specified by absolute `--directory`.
 
@@ -118,6 +127,14 @@ aimem add "Document the resulting file format" --kind arch --agent claude --queu
 
 The desktop app imports approved projects every five seconds while running, including in the tray. Use **Import saved inbox now** to see how many requests were imported, skipped, or invalid. Requests remain on disk while the app is closed. Import is idempotent. The inbox accepts project memories only. Global preferences still require direct database access. `aimem context` and `aimem search` still read from SQLite.
 
+## Optional MCP Server (`aimem mcp`)
+
+CLI-only usage requires no MCP server. Agents that prefer stdio JSON-RPC 2.0 MCP tools can run `aimem mcp`, which shares the same core, SQLite caches, daemon path, and session read deduplication:
+
+- **Memory & handoffs:** `aimem_context`, `aimem_task`, `aimem_search`, `aimem_add`, `aimem_handoff`, `aimem_session_read`.
+- **Code inspection & graph:** `aimem_code_outline`, `aimem_code_search` (up to 20 queries in one pass with `glob`/`exclude`), `aimem_code_slice` (range-scoped session dedup), `aimem_code_duplicates` (`tier`: `all|exact|ast|near|drift`, `threshold`), `aimem_code_brief`, `aimem_code_architecture`, `aimem_code_trace`, `aimem_code_impact`, `aimem_code_explain`.
+- **Checks & release:** `aimem_checks_diagnose`, `aimem_release_readiness`.
+
 ## Automated Releases (GitHub Actions)
 
 The workflow in [.github/workflows/release.yml](.github/workflows/release.yml) builds, signs, and publishes the NSIS installer, `aimem.exe`, and `latest.json` updater manifest whenever `app/tauri.conf.json` version changes on `main`.
@@ -133,6 +150,15 @@ Required GitHub repository settings (**Settings → Secrets and variables → Ac
 - **Agent-focused code graph commands & accuracy:** `aimem code tree`, `aimem code brief <file|symbol>` (single-shot dossier with defs, callers/callees, impact, affected tests, and linked memories), `aimem code diff-impact`, language-aware cross-module edges, generic builtin noise filtering, and top-level `export const` / API object / Python singleton indexing.
 - **Auto-index, `tree_cache`, non-Git support & hooks:** automatic indexing on first `aimem code ...` / `aimem doctor` call (and detached background indexing on `SessionStart`), safe recursive file walking for non-Git folders, synchronous refresh on Git `HEAD` switches, SQLite `tree_cache` (`meta.updated`-keyed), `Code Map` & `Code Hints` in `aimem hook`, and `aimem doctor --fix`.
 - **Reliable Desktop Auto-Updater:** checks every 30 minutes in the background, on tray reopen (15-minute cooldown), via the tray menu **Check for updates**, and via **Settings → Check for updates**, with an always-visible update button in the top tab bar and startup-race protection.
+
+### Reproducible Rust retrieval A/B test
+
+Run from the repository root with Node.js and ripgrep on PATH. The fixture supplies search roots, queries, unique definition names and reviewed call-site anchors. The benchmark uses your current memory store, index and running daemon. Start a fresh daemon to separate initial requests from cache hits. It reports wall time and o200k_base output tokens, excluding model reasoning and tool overhead. Plain callers output lists sites only. JSON retains linked memories. Focused task queries shorten supporting sections automatically. Use --full for expanded sections or --code-only for definitions.
+
+```sh
+aimem benchmark --ab scripts/ab-suite.json --runs 4 --out target/ab-auto.json
+aimem benchmark --ab scripts/ab-suite.json --runs 4 --code-only --out target/ab-code.json
+```
 
 ### Token & latency benchmarks (with vs. without `aimem`)
 
@@ -151,6 +177,22 @@ Measured on Windows on a **1,491-file** Python + TypeScript/TSX repository (11,8
 | `UserPromptSubmit` hook (relevant / irrelevant prompt) | — | **~520–540 / 1 tok** (`{}`) | zero noise | ~91 / 82 ms |
 
 - With SQLite `tree_cache`, `aimem code tree` sped up from `428.1 ms` to **`81.7 ms` (5.2× faster)** and `hook SessionStart` from `426.9 ms` to **`82.9 ms` (5.1× faster)** — roughly 60 ms of that is `git status --porcelain` freshness checking on Windows.
+
+### Code inspection & 4-tier duplicate detection benchmarks
+
+Measured on Windows (release CLI) on a **180-file** Rust + Python repository (2,138 symbols, 22,318 call sites, 6.06 MiB graph SQLite):
+
+| Command | Time | Notes |
+|---|---:|---|
+| `aimem code index` (cold build) | 1,545 ms | Full native `tree-sitter` + `fn_bodies` cache |
+| `aimem code index` (incremental no-op) | 83.4 ms | Skips ML encoder, vocab & `tree_cache` rewrite |
+| `aimem code outline --min-lines 150` | 18.3 ms | Direct SQLite query on `nodes.end_line` |
+| `aimem code outline <file>` | 16.6 ms | File-scoped call counts + line spans |
+| `aimem code search` (1 query / 10-query batch) | 38.3 / 42.8 ms | Pure-Rust `.gitignore` walker, single pass |
+| `aimem code search --glob "*.json,*.md"` | 19.7 ms | Covers configs, docs, and markup |
+| `aimem code slice` (cold / unchanged range dedup) | 35.4 / 12.6 ms | Range-scoped session dedup |
+| `aimem code duplicates --tier all / ast / drift` | 154.5 / 88.2 / 84.3 ms | Cached `fn_bodies` (no AST re-parse) |
+| `aimem mcp` (5 stdio RPC calls incl. dup + dedup) | 174.2 ms | Single persistent process |
 
 ## What's new in 0.7.1
 

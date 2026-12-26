@@ -65,6 +65,8 @@ fn tool_definitions() -> Value {
                     "properties": {
                         "query": { "type": "string" },
                         "budget": { "type": "integer" },
+                        "code_only": { "type": "boolean" },
+                        "full": { "type": "boolean" },
                         "base": { "type": "string" },
                         "cwd": { "type": "string" },
                         "force": { "type": "boolean" }
@@ -439,6 +441,8 @@ fn call_memory_tool(
             let budget = args.get("budget").and_then(Value::as_u64).unwrap_or(250) as usize;
             let base = args.get("base").and_then(Value::as_str).map(str::to_string);
             let req = TaskRequest {
+                code_only: args["code_only"].as_bool().unwrap_or(false),
+                full: args["full"].as_bool().unwrap_or(false),
                 query,
                 budget,
                 base,

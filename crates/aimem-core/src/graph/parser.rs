@@ -380,6 +380,18 @@ impl<'a> Walker<'a> {
                     return;
                 }
             }
+            // Rust macro arguments are token trees, not call_expression nodes.
+            "token_tree" if node.child(0).is_some_and(|n| n.kind() == "(")
+                && node.parent().is_some_and(|p| p.kind() == "token_tree") =>
+            {
+                let mut prev = node.prev_sibling();
+                while prev.is_some_and(|n| n.is_extra()) {
+                    prev = prev.and_then(|n| n.prev_sibling());
+                }
+                if let Some(name) = prev.filter(|n| n.kind() == "identifier") {
+                    self.emit_call(text(name, self.source), name);
+                }
+            }
             "call_expression" => {
                 if let Some(f) = node.child_by_field_name("function") {
                     if let Some(callee) = self.rust_callee_name(f) {

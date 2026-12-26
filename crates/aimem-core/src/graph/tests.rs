@@ -705,7 +705,12 @@ fn outline_reports_end_lines_and_min_lines_filter() {
     fs::create_dir_all(&dir).unwrap();
     fs::write(
         dir.join("mod.py"),
-        "def short():\n    return 1\n\ndef longer(x):\n    a = x + 1\n    b = a * 2\n    c = b - 3\n    d = c + 4\n    return d\n",
+        "def short():\n    return 1\n\ndef longer(x):\n    a = x + 1\n    b = a * 2\n    c = b - 3\n    d = c + 4\n    return short()\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("other.py"),
+        "def longer(x):\n    short()\n    short()\n    short()\n    short()\n    return x\n",
     )
     .unwrap();
     let project = crate::project::detect_project(Some(&dir));
@@ -718,6 +723,10 @@ fn outline_reports_end_lines_and_min_lines_filter() {
     assert_eq!(longer.line, 4);
     assert!(longer.end_line >= 9, "expected end_line >= 9, got {}", longer.end_line);
     assert!(longer.lines >= 6);
+    assert_eq!(
+        longer.outgoing, 1,
+        "outgoing must be file-scoped, not summed across other.py: {longer:?}"
+    );
 
     let repo_wide = outline(&dir, &project.id, &[], 5, 20).unwrap();
     let all_names: Vec<&str> = repo_wide
@@ -756,6 +765,17 @@ fn ast_duplicates_detect_type2_type3_and_helper_drift() {
     fs::write(
         dir.join("d.py"),
         "def transform_rows(entries):\n    res = []\n    acc = 0\n    for e in entries:\n        if e > 0:\n            item = e * 2\n            res.append(item)\n            acc += item\n        else:\n            res.append(0)\n    count = len(res)\n    return res\n",
+    )
+    .unwrap();
+    // Degenerate repeating struct-literal bodies must not trigger false-positive near-clones.
+    fs::write(
+        dir.join("s1.rs"),
+        "fn default() -> Cfg {\n    Cfg {\n        f1: 1,\n        f2: 2,\n        f3: 3,\n        f4: 4,\n        f5: 5,\n        f6: 6,\n        f7: 7,\n        f8: 8,\n        f9: 9,\n        f10: 10,\n        f11: 11,\n        f12: 12,\n    }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("s2.rs"),
+        "fn limits() -> Lim {\n    Lim {\n        a1: 1,\n        a2: 2,\n        a3: 3,\n        a4: 4,\n        a5: 5,\n        a6: 6,\n    }\n}\n",
     )
     .unwrap();
     let project = crate::project::detect_project(Some(&dir));
@@ -808,6 +828,10 @@ fn ast_duplicates_detect_type2_type3_and_helper_drift() {
     )
     .unwrap();
     assert!(near_only.iter().all(|l| l.contains("[near-clone")), "{near_only:?}");
+    assert!(
+        !near_only.iter().any(|l| l.contains("s1.rs") && l.contains("s2.rs")),
+        "degenerate struct literals falsely flagged as near-clone: {near_only:?}"
+    );
     assert!(!near_only.is_empty(), "{near_only:?}");
     let drift_tier = duplicates_filtered(
         &dir,
@@ -950,4 +974,19 @@ fn batch_search_and_read_slices_respect_filters_and_traversal() {
     assert!(read_slices(&dir, &[parse_slice_spec("../escape.txt:1-1").unwrap()], 1000).is_err());
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rust_macro_arguments_preserve_nested_calls_and_locations() {
+    let parsed = parser::parse_source("src/lib.rs", r#"fn sample() {
+    compare!(
+        io::fetch(prepare()),
+        wrap![client.decode("fake()")],
+        "hidden()"
+    );
+}"#).unwrap();
+    let calls: Vec<_> = parsed.edges.iter()
+        .map(|(from, _, to, line)| (from.as_str(), to.as_str(), *line))
+        .collect();
+    assert_eq!(calls, [("sample", "fetch", 3), ("sample", "prepare", 3), ("sample", "decode", 4)]);
 }

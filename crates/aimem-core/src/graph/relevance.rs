@@ -937,7 +937,15 @@ fn links(
 
 /// Rank files and symbols by independent signals (FTS5 docs/paths/symbols, pre-indexed vectors,
 /// literal/decorator evidence, typo recovery, and graph coherence).
+pub fn related_definitions(root: &Path, id: &str, query: &str) -> Result<RelatedCode> {
+    retrieve(root, id, query, false)
+}
+
 pub fn related_code(root: &Path, id: &str, query: &str) -> Result<RelatedCode> {
+    retrieve(root, id, query, true)
+}
+
+fn retrieve(root: &Path, id: &str, query: &str, details: bool) -> Result<RelatedCode> {
     let root = validate(root, id)?;
     let c = read(&storage::path(id))?;
     let mem = super::memcache::get_or_load(id, &c);
@@ -1027,7 +1035,7 @@ pub fn related_code(root: &Path, id: &str, query: &str) -> Result<RelatedCode> {
             .definitions
             .push(format!("{}:{} {}", hit.file, hit.line, hit.name));
         related.paths.push(hit.file.clone());
-        if related.definitions.len() <= 4 {
+        if details && related.definitions.len() <= 4 {
             links(&c, hit, ambiguous, &mut related, &mut tests)?
         }
         if related.definitions.len() >= 5 {
@@ -1046,7 +1054,7 @@ pub fn related_code(root: &Path, id: &str, query: &str) -> Result<RelatedCode> {
                 .definitions
                 .push(format!("{}:{} {}", hit.file, hit.line, hit.name));
             related.paths.push(hit.file.clone());
-            if related.definitions.len() <= 4 {
+            if details && related.definitions.len() <= 4 {
                 links(&c, hit, ambiguous, &mut related, &mut tests)?
             }
             if related.definitions.len() >= 6 {
@@ -1054,6 +1062,7 @@ pub fn related_code(root: &Path, id: &str, query: &str) -> Result<RelatedCode> {
             }
         }
     }
+    if !details { return Ok(related); }
     // Give tests named after a selected module a chance alongside high-frequency text hits.
     let modules: HashSet<_> = related
         .paths

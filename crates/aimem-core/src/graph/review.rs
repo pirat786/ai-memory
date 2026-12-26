@@ -601,6 +601,22 @@ fn duplicates_with_opts(root: &Path, c: &Connection, opts: &DuplicateOptions) ->
         }
     }
 
+fn shingle_intersection(a: &[u64], b: &[u64]) -> usize {
+    let (mut i, mut j, mut common) = (0usize, 0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                common += 1;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    common
+}
+
     // Tier 3: Type-3 near-clones via inverted 5-shingle index
     if matches!(opts.tier, DuplicateTier::All | DuplicateTier::Near) {
         let mut inv: HashMap<u64, Vec<usize>> = HashMap::new();
@@ -614,7 +630,7 @@ fn duplicates_with_opts(root: &Path, c: &Connection, opts: &DuplicateOptions) ->
         }
         let mut pair_shared: HashMap<(usize, usize), usize> = HashMap::new();
         for posting in inv.values() {
-            if posting.len() < 2 || posting.len() > 25 {
+            if posting.len() < 2 || posting.len() > 64 {
                 continue;
             }
             for a in 0..posting.len() {
@@ -632,8 +648,8 @@ fn duplicates_with_opts(root: &Path, c: &Connection, opts: &DuplicateOptions) ->
             }
         }
         let mut near_clones: Vec<(f64, String)> = Vec::new();
-        for ((i, j), shared) in pair_shared {
-            if shared < 8 {
+        for ((i, j), approx_shared) in pair_shared {
+            if approx_shared < 6 {
                 continue;
             }
             let a = &records[i];
@@ -641,11 +657,29 @@ fn duplicates_with_opts(root: &Path, c: &Connection, opts: &DuplicateOptions) ->
             if a.file == b.file && a.body.line <= b.body.end_line && b.body.line <= a.body.end_line {
                 continue;
             }
-            let union = a.body.shingles.len() + b.body.shingles.len() - shared;
+            let (min_tok, max_tok) = (
+                a.body.token_count.min(b.body.token_count),
+                a.body.token_count.max(b.body.token_count),
+            );
+            if min_tok * 100 < max_tok * 60 {
+                continue;
+            }
+            if a.body.shingles.len() < 10
+                || b.body.shingles.len() < 10
+                || a.body.shingles.len() * 3 < a.body.token_count
+                || b.body.shingles.len() * 3 < b.body.token_count
+            {
+                continue;
+            }
+            let exact_shared = shingle_intersection(&a.body.shingles, &b.body.shingles);
+            if exact_shared < 10 {
+                continue;
+            }
+            let union = a.body.shingles.len() + b.body.shingles.len() - exact_shared;
             if union == 0 {
                 continue;
             }
-            let jac = shared as f64 / union as f64;
+            let jac = exact_shared as f64 / union as f64;
             if jac >= threshold {
                 let pct = (jac * 100.0).round() as usize;
                 near_clones.push((

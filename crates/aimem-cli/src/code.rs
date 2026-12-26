@@ -207,7 +207,7 @@ pub struct Review {
     json: bool,
 }
 
-#[derive(Args)]
+#[derive(Args, Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Query {
     pub(crate) symbol: String,
     #[arg(long, default_value_t = 12)]
@@ -319,6 +319,13 @@ pub(crate) fn parse_search_mode(raw: &str) -> aimem_core::db::Result<graph::Sear
     }
 }
 
+fn format_slice_session_key(rel: &str, ranges: &[(usize, usize)]) -> String {
+    let mut sorted = ranges.to_vec();
+    sorted.sort_unstable();
+    let parts: Vec<String> = sorted.iter().map(|(s, e)| format!("{s}-{e}")).collect();
+    format!("{rel}:{}", parts.join(","))
+}
+
 pub(crate) fn read_slices_with_session(
     root: &std::path::Path,
     id: &str,
@@ -339,11 +346,16 @@ pub(crate) fn read_slices_with_session(
     let mut to_read = Vec::new();
     for spec in parsed {
         let norm_rel = spec.path.trim().replace('\\', "/");
+        let range_key = format_slice_session_key(&norm_rel, &spec.ranges);
         if !force && !read_map.is_empty() {
-            if let Some(prev) = read_map.get(&norm_rel) {
-                let cur = crate::daemon::file_stamp(&root.join(&norm_rel));
-                if *prev == cur && cur != "-" {
+            let cur = crate::daemon::file_stamp(&root.join(&norm_rel));
+            if cur != "-" {
+                if read_map.get(&norm_rel).is_some_and(|prev| *prev == cur) {
                     skipped.push(norm_rel);
+                    continue;
+                }
+                if read_map.get(&range_key).is_some_and(|prev| *prev == cur) {
+                    skipped.push(range_key);
                     continue;
                 }
             }
@@ -356,10 +368,15 @@ pub(crate) fn read_slices_with_session(
         graph::read_slices(root, &to_read, max_chars)?
     };
     if let Some(sess) = session.filter(|s| !s.is_empty()) {
-        for s in &slices {
+        for (idx, s) in slices.iter().enumerate() {
             let st = crate::daemon::file_stamp(&root.join(&s.path));
             if st != "-" {
-                let _ = aimem_core::telemetry::record_file_read(sess, id, &s.path, &st);
+                let ranges: Vec<(usize, usize)> = to_read
+                    .get(idx)
+                    .map(|sp| sp.ranges.clone())
+                    .unwrap_or_else(|| s.chunks.iter().map(|c| (c.start, c.end)).collect());
+                let key = format_slice_session_key(&s.path, &ranges);
+                let _ = aimem_core::telemetry::record_file_read(sess, id, &key, &st);
             }
         }
     }
@@ -478,16 +495,16 @@ fn run_review_action(
     Ok(())
 }
 
-fn run_symbol_query(
+pub(crate) fn render_symbol_query(
     project: &aimem_core::project::DetectedProject,
     action: &Action,
     q: &Query,
-) -> aimem_core::db::Result<()> {
+    skip_verify: bool,
+) -> aimem_core::db::Result<crate::daemon::CapturedOutput> {
+    use std::fmt::Write;
     let id = &project.id;
-    let note = ensure_indexed_if_needed(&project.root_path, id, false)?;
-    if !note.is_empty() {
-        eprint!("{note}");
-    }
+    let stderr = ensure_indexed_if_needed(&project.root_path, id, skip_verify)?;
+    let mut stdout = String::new();
     let n = q.limit.clamp(1, 200);
     let view = graph::view(id, &q.symbol, n, q.offset)?;
     let (rows, total, label) = match action {
@@ -495,8 +512,10 @@ fn run_symbol_query(
         Action::Callees(_) => (view.callees, view.outgoing, "callees"),
         _ => (view.definitions.clone(), view.matches, "definitions"),
     };
-    crate::stats::record_results(rows.len());
-    let linked = if let Ok(db) = aimem_core::db::Database::open_read_only_default() {
+
+    let linked = if matches!(action, Action::Callers(_)) && !q.json {
+        Vec::new()
+    } else if let Ok(db) = aimem_core::db::Database::open_read_only_default() {
         let mut seen_files: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut files: Vec<String> = Vec::new();
         for f in rows
@@ -530,33 +549,36 @@ fn run_symbol_query(
         if !mem_json.is_empty() {
             payload["memories"] = serde_json::Value::Array(mem_json);
         }
-        print_json(&payload);
+        writeln!(stdout, "{payload}").unwrap();
     } else if rows.is_empty() {
-        println!("0 {label} for '{}'.", q.symbol);
+        writeln!(stdout, "0 {label} for '{}'.", q.symbol).unwrap();
         if !matches!(action, Action::Find(_)) && !view.definitions.is_empty() {
-            println!("Matching definitions (retry with exact name):");
+            writeln!(stdout, "Matching definitions (retry with exact name):").unwrap();
             for d in view.definitions.iter().take(5) {
-                println!("  {} {}  {}:{}", d.kind, d.label, d.file, d.line);
+                writeln!(stdout, "  {} {}  {}:{}", d.kind, d.label, d.file, d.line).unwrap();
             }
         }
     } else {
         for row in &rows {
-            println!("{} {}  {}:{}", row.kind, row.label, row.file, row.line);
+            writeln!(stdout, "{} {}  {}:{}", row.kind, row.label, row.file, row.line).unwrap();
         }
         let next = rows.len() + q.offset;
         if next < total {
-            println!("{total} matches. Next: --offset {next}");
+            writeln!(stdout, "{total} matches. Next: --offset {next}").unwrap();
         }
         if !linked.is_empty() {
-            println!("\nLinked memories ({}):", linked.len());
+            writeln!(stdout, "\nLinked memories ({}):", linked.len()).unwrap();
             for (m, reason) in &linked {
                 let sid = aimem_core::text::short_id(&m.id);
                 let snip = aimem_core::text::truncate_chars(&m.content, 140);
-                println!("  - [{}#{}] ({}) {}", m.kind, sid, reason, snip);
+                writeln!(stdout, "  - [{}#{}] ({}) {}", m.kind, sid, reason, snip).unwrap();
             }
         }
     }
-    Ok(())
+    Ok(crate::daemon::CapturedOutput {
+        stdout, stderr, result_count: Some(rows.len()),
+        project_id: Some(id.clone()), ..Default::default()
+    })
 }
 
 fn run_inspect_action(
@@ -677,6 +699,9 @@ fn run_inspect_action(
 impl Action {
     pub(crate) fn daemon_op(&self, cwd: Option<std::path::PathBuf>) -> Option<crate::daemon::DaemonOp> {
         match self {
+            Action::Callers(query) => Some(crate::daemon::DaemonOp::CodeCallers {
+                cwd, query: query.clone(),
+            }),
             Action::Tree { json } => Some(crate::daemon::DaemonOp::CodeTree { cwd, json: *json }),
             Action::Brief {
                 target,
@@ -767,17 +792,19 @@ pub fn run(action: Action, cwd: Option<&std::path::Path>) -> aimem_core::db::Res
         Action::Index { rebuild } => {
             let report = graph::index(&project.root_path, id, *rebuild)?;
             let mut val = serde_json::to_value(&report).unwrap();
-            if let Ok(db) = aimem_core::db::Database::open_default() {
-                if let Ok(link_rep) = db.verify_project_links(id) {
-                    if let Some(obj) = val.as_object_mut() {
-                        obj.insert("links_ok".into(), serde_json::json!(link_rep.links_ok));
-                        obj.insert("links_stale".into(), serde_json::json!(link_rep.links_stale));
-                    }
-                    if link_rep.links_stale > 0 {
-                        eprintln!(
-                            "Warning: {} linked memories reference deleted/renamed symbols or files (run `aimem consolidate`).",
-                            link_rep.links_stale
-                        );
+            if *rebuild || report.parsed > 0 || report.removed > 0 {
+                if let Ok(db) = aimem_core::db::Database::open_default() {
+                    if let Ok(link_rep) = db.verify_project_links(id) {
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert("links_ok".into(), serde_json::json!(link_rep.links_ok));
+                            obj.insert("links_stale".into(), serde_json::json!(link_rep.links_stale));
+                        }
+                        if link_rep.links_stale > 0 {
+                            eprintln!(
+                                "Warning: {} linked memories reference deleted/renamed symbols or files (run `aimem consolidate`).",
+                                link_rep.links_stale
+                            );
+                        }
                     }
                 }
             }
@@ -944,7 +971,7 @@ pub fn run(action: Action, cwd: Option<&std::path::Path>) -> aimem_core::db::Res
             emit_output(*json, &report, || graph::format_dependencies(&report));
         }
         Action::Find(q) | Action::Callers(q) | Action::Callees(q) => {
-            run_symbol_query(&project, &action, q)?;
+            render_symbol_query(&project, &action, q, false)?.emit();
         }
     }
     Ok(())

@@ -16,6 +16,19 @@ pub struct SearchResult {
     pub total_terms: usize,
 }
 
+impl SearchResult {
+    pub fn filter_briefing(&mut self, query: &str) {
+        if self.relaxed {
+            let aliases = load_config().aliases;
+            let words = crate::context::tokenize_with_aliases(query, &aliases);
+            let min_hits = words.len().div_ceil(2).clamp(1, 4);
+            self.memories.retain(|m| {
+                score_with_stems(m, query, &words, &aliases).1 >= min_hits
+            });
+        }
+    }
+}
+
 pub fn content_tokens(s: &str) -> HashSet<String> {
     s.split(|c: char| !c.is_alphanumeric())
         .map(|w| w.to_lowercase())
@@ -181,7 +194,27 @@ impl Database {
         limit: usize,
         opts: &SearchOptions,
     ) -> Result<SearchResult> {
+        self.hybrid_search(query, project_id, limit, opts, false)
+    }
+
+    /// Require stronger evidence for unsolicited facts in a task briefing.
+    pub fn task_memories(&self, query: &str, project_id: &str, limit: usize) -> Result<SearchResult> {
+        let opts = SearchOptions { include_inactive: true, ..Default::default() };
+        self.hybrid_search(query, Some(project_id), limit, &opts, true)
+    }
+
+    fn hybrid_search(
+        &self,
+        query: &str,
+        project_id: Option<&str>,
+        limit: usize,
+        opts: &SearchOptions,
+        briefing: bool,
+    ) -> Result<SearchResult> {
         let mut result = self.lexical_search(query, project_id, limit, opts)?;
+        if briefing {
+            result.filter_briefing(query);
+        }
         let trimmed = query.trim();
         if trimmed.is_empty() || limit == 0 || (!result.relaxed && result.memories.len() >= limit) {
             return Ok(result);
@@ -199,7 +232,8 @@ impl Database {
                     .into_iter()
                     .filter_map(|m| {
                         let (eff, strong) = semantic.memory_similarity(&m);
-                        (eff > 0.0).then_some((eff, strong, m))
+                        let accepted = if briefing { eff >= 0.55 } else { eff > 0.0 };
+                        accepted.then_some((eff, strong, m))
                     })
                     .collect();
                 sem_hits.sort_by(|a, b| {

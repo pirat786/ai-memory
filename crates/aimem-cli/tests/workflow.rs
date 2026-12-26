@@ -913,6 +913,13 @@ fn daemon_lifecycle_cache_invalidation_and_fallback() {
     ]);
     assert_eq!(t1["rendered"], t2["rendered"]);
 
+    let callers = ["code", "callers", "charge_invoice", "--json"];
+    assert_eq!(repo.json(&callers), repo.json(&callers));
+    let compact = repo.json(&["task", "charge invoice", "--code-only", "--json"]);
+    assert_eq!(compact["code"], t1["code"]);
+    for key in ["tests", "dependencies", "memories", "bugs", "git"] {
+        assert_eq!(compact[key], serde_json::json!([]));
+    }
     let status_after = repo.json(&["daemon", "status", "--json"]);
     assert!(status_after["query_cache_hits"].as_u64().unwrap() >= 1, "{status_after}");
 
@@ -1211,6 +1218,11 @@ fn code_inspect_cli_and_mcp_work() {
     assert!(sl1.contains("def compute_alpha"), "{sl1}");
     let sl2 = repo.ok(&["code", "slice", "src/alpha.py:1-3", "--session", "insp1"]);
     assert!(sl2.contains("[already read in session (unchanged)]"), "{sl2}");
+    let sl_other = repo.ok(&["code", "slice", "src/alpha.py:4-8", "--session", "insp1"]);
+    assert!(
+        sl_other.contains("if item > 10") && !sl_other.contains("[already read"),
+        "different range should not be deduped: {sl_other}"
+    );
     let sl3 = repo.ok(&["code", "slice", "src/alpha.py:1-3", "--session", "insp1", "--force"]);
     assert!(sl3.contains("def compute_alpha"), "{sl3}");
 
@@ -1268,4 +1280,25 @@ fn code_inspect_cli_and_mcp_work() {
     assert!(lines[5]["result"]["content"][0]["text"].as_str().unwrap().contains("[already read in session (unchanged)]"));
     let dup_txt = lines[6]["result"]["content"][0]["text"].as_str().unwrap();
     assert!(dup_txt.contains("[ast-clone]"), "expected [ast-clone] in MCP duplicates: {dup_txt}");
+}
+
+#[test]
+fn task_output_modes_and_macro_callers() {
+    let repo = Repo::new();
+    repo.write("src/lib.rs", "fn fetch_metric() -> i32 { 4 }\n");
+    repo.write("src/client.rs", "\nfn report() { check!(fetch_metric()); }\n");
+    repo.commit();
+    repo.ok(&["add", "Fetch metric only after validating the sensor"]);
+    repo.ok(&["add", "Metric dashboard unrelated examples"]);
+    let only = repo.ok(&["task", "fetch_metric", "--code-only"]);
+    assert!(only.contains("fetch_metric") && only.matches("## ").count() == 1, "{only}");
+    assert!(!repo.call(&["task", "fetch_metric", "--code-only", "--full"]).status.success());
+    let full = repo.json(&["task", "fetch_metric", "--full", "--json"]);
+    assert!(full["dependencies"].as_array().unwrap().iter().any(|e| e.as_str().unwrap().contains("report")));
+    let filtered = repo.json(&["task", "fetch metric sensor validation", "--json"]);
+    let facts = filtered["memories"].to_string();
+    assert!(facts.contains("sensor") && !facts.contains("dashboard"), "{facts}");
+    let calls = repo.json(&["code", "callers", "fetch_metric", "--json"]);
+    assert_eq!(calls["total"], 1);
+    assert_eq!(calls["items"][0]["line"], 2);
 }

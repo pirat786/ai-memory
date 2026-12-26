@@ -123,6 +123,10 @@ pub(crate) struct SearchRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct TaskRequest {
+    #[serde(default)]
+    pub code_only: bool,
+    #[serde(default)]
+    pub full: bool,
     pub query: String,
     pub budget: usize,
     pub base: Option<String>,
@@ -168,6 +172,8 @@ pub(crate) struct CodeDuplicatesRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct DaemonInfo {
+    #[serde(default)]
+    extended_queries: bool,
     pid: u32,
     port: u16,
     token: String,
@@ -199,6 +205,7 @@ pub(crate) enum DaemonOp {
     Task(TaskRequest),
     CodeTree { cwd: Option<PathBuf>, json: bool },
     CodeBrief(CodeBriefRequest),
+    CodeCallers { cwd: Option<PathBuf>, query: crate::code::Query },
     CodeOutline(CodeOutlineRequest),
     CodeSearch(CodeSearchRequest),
     CodeDuplicates(CodeDuplicatesRequest),
@@ -531,10 +538,11 @@ fn request_stamp(op: &DaemonOp, state: &ServerState) -> (String, bool, Option<Ve
             let proj = detect_project(req.cwd.as_deref());
             let (dirty, fresh_hint, dirty_files) = register_watched(state, &proj.id, &proj.root_path);
             let gs = file_stamp(&graph::graph_db_path(&proj.id));
+            if req.code_only { return (format!("{gs}|{dirty}"), fresh_hint, None); }
             let prefetched = req.base.is_none().then_some(dirty_files);
             (format!("{mem}|{gs}|{dirty}"), fresh_hint, prefetched)
         }
-        DaemonOp::CodeTree { cwd, .. } => {
+        DaemonOp::CodeTree { cwd, .. } | DaemonOp::CodeCallers { cwd, .. } => {
             let proj = detect_project(cwd.as_deref());
             let (dirty, fresh_hint, _) = register_watched(state, &proj.id, &proj.root_path);
             let gs = file_stamp(&graph::graph_db_path(&proj.id));
@@ -677,6 +685,11 @@ fn execute_op(op: DaemonOp, state: &ServerState) -> DaemonResponse {
         DaemonOp::Context(req) => crate::render_context(req),
         DaemonOp::Search(req) => crate::render_search(req),
         DaemonOp::Task(req) => crate::assistant::render_task(&req, skip_verify, prefetched_changes),
+        DaemonOp::CodeCallers { cwd, query } => {
+            let project = detect_project(cwd.as_deref());
+            crate::code::render_symbol_query(&project, &crate::code::Action::Callers(query.clone()), &query, skip_verify)
+                .map_err(|e| e.to_string())
+        }
         DaemonOp::CodeTree { cwd, json } => {
             crate::code::render_tree(cwd.as_deref(), json, skip_verify).map_err(|e| e.to_string())
         }
@@ -789,6 +802,7 @@ pub fn serve(idle_minutes: u64) -> Result<(), String> {
 
     let token = gen_token();
     let info = DaemonInfo {
+        extended_queries: true,
         pid: std::process::id(),
         port,
         token: token.clone(),
@@ -911,6 +925,10 @@ fn try_call_response(op: &DaemonOp) -> Option<Result<DaemonResponse, String>> {
         return None;
     }
     let info = load_info()?;
+    // Older builds share our package version but silently ignore new task flags.
+    if !info.extended_queries && matches!(op, DaemonOp::Task(_) | DaemonOp::CodeCallers { .. }) {
+        return None;
+    }
     let resp = send_raw(&info, op)?.ok()?;
     if !resp.ok {
         return Some(Err(resp.error.unwrap_or_else(|| "Daemon error".into())));

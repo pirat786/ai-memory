@@ -22,6 +22,12 @@ const SCHEMA_VERSION: u32 = 1;
 
 #[derive(Args, Debug)]
 pub struct BenchmarkArgs {
+    /// Compare Rust source retrieval against ripgrep using a JSON fixture (requires Node.js and rg)
+    #[arg(long, value_name = "FIXTURE", conflicts_with_all = ["suite", "compare", "compare_bin", "export_suite", "use_daemon", "repos", "model", "fail_on_regression"])]
+    pub ab: Option<PathBuf>,
+    /// Measure task --code-only instead of automatic task output in A/B mode
+    #[arg(long, requires = "ab")]
+    pub code_only: bool,
     /// Load benchmark suite from a JSON or JSONL file
     #[arg(long)]
     pub suite: Option<PathBuf>,
@@ -1794,6 +1800,21 @@ fn save_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
 }
 
 pub fn run(args: BenchmarkArgs) -> Result<(), String> {
+    if let Some(fixture) = &args.ab {
+        let mut cmd = Command::new("node");
+        aimem_core::project::no_window(&mut cmd);
+        cmd.args(["-e", include_str!("benchmark_ab.cjs"), "--"])
+            .arg(std::env::current_exe().map_err(|e| e.to_string())?)
+            .arg(fixture)
+            .arg(args.runs.to_string())
+            .arg(args.out.as_deref().unwrap_or(Path::new("")))
+            .arg(if args.code_only { "code" } else { "auto" });
+        if args.json {
+            cmd.arg("--json");
+        }
+        let status = cmd.status().map_err(|e| format!("Cannot start Node.js: {e}"))?;
+        return if status.success() { Ok(()) } else { Err(format!("A/B benchmark failed: {status}")) };
+    }
     // Offline comparison of two saved reports.
     if let (Some(base_path), Some(cand_path)) = (&args.compare, &args.candidate) {
         let baseline = load_report(base_path)?;

@@ -17,7 +17,7 @@ pub use inspect::{
     FileOutline, FileSlice, OutlineSymbol, SearchMode, SliceChunk, SliceSpec,
 };
 pub use memcache::{enable_memory_cache, memory_cache_stats};
-pub use relevance::{related_code, RelatedCode};
+pub use relevance::{related_definitions, related_code, RelatedCode};
 pub use review::{duplicates_filtered, review, verify, DuplicateOptions, DuplicateTier, Verification};
 mod engine;
 mod parser;
@@ -517,7 +517,9 @@ fn stamp(root: &Path, rel: &str) -> Option<(String, u64)> {
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
         .as_nanos();
-    Some((format!("{}-{ns}", m.len()), m.len()))
+    // Invalidate pre-macro Rust edges without rebuilding other languages.
+    let parser = if rel.ends_with(".rs") { "-rs2" } else { "" };
+    Some((format!("{}-{ns}{parser}", m.len()), m.len()))
 }
 
 fn refresh(c: &mut Connection, root: &Path, id: &str, force: bool) -> Result<(usize, usize)> {

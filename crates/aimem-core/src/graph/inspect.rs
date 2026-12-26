@@ -167,7 +167,7 @@ fn load_call_counts(
     let mut outgoing_map = HashMap::new();
     if let Ok(mut stmt) = c.prepare_cached(
         "SELECT calls.src, count(*) FROM calls
-         WHERE calls.src IN (SELECT name FROM nodes WHERE file=?1)
+         WHERE calls.file=?1 AND calls.src IN (SELECT name FROM nodes WHERE file=?1)
          GROUP BY calls.src",
     ) {
         if let Ok(rows) =

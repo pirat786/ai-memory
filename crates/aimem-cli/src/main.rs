@@ -53,6 +53,12 @@ enum Commands {
     /// Build a compact task context with memory, code and tests
     Task {
         query: String,
+        /// Return definitions only, skipping memory, tests, dependencies and git changes
+        #[arg(long, conflicts_with_all = ["full", "base"])]
+        code_only: bool,
+        /// Keep all task sections even for focused lookups
+        #[arg(long)]
+        full: bool,
         #[arg(long, default_value_t = 3000)]
         budget: usize,
         /// Report actual o200k_base count on stderr
@@ -491,6 +497,18 @@ impl ReadStore {
                 .search_memories_with_options(query, project_id, limit, opts)
                 .map_err(|e| e.to_string()),
             Self::Mirror(m, _) => Ok(m.search_memories_with_options(query, project_id, limit, opts)),
+        }
+    }
+
+    fn task_memories(&self, query: &str, id: &str, limit: usize) -> Result<aimem_core::db::SearchResult, String> {
+        match self {
+            Self::Db(db) => db.task_memories(query, id, limit).map_err(|e| e.to_string()),
+            Self::Mirror(m, _) => {
+                let opts = SearchOptions { include_inactive: true, ..Default::default() };
+                let mut result = m.search_memories_with_options(query, Some(id), limit, &opts);
+                result.filter_briefing(query);
+                Ok(result)
+            }
         }
     }
 
@@ -1526,6 +1544,8 @@ fn run(cmd: Commands) -> Result<(), String> {
             println!("{}", tokens::count(&input));
         }
         Commands::Task {
+            code_only,
+            full,
             query,
             budget,
             base,
@@ -1535,6 +1555,8 @@ fn run(cmd: Commands) -> Result<(), String> {
         } => {
             let abs_cwd = cwd.or_else(|| std::env::current_dir().ok());
             let req = daemon::TaskRequest {
+                code_only,
+                full,
                 query,
                 budget,
                 base,
