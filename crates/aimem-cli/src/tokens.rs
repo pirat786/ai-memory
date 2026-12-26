@@ -76,6 +76,18 @@ fn prefix(text: &str, limit: usize) -> &str {
     ""
 }
 
+fn task_section_weight(heading: &str) -> usize {
+    match heading {
+        "Code" => 35,
+        "Memory" => 25,
+        "Bugs" => 15,
+        "Tests" => 12,
+        "Dependencies" => 8,
+        "Git" => 5,
+        _ => 10,
+    }
+}
+
 pub fn task(sections: &[(&str, Vec<String>)], budget: usize) -> String {
     let mut out = String::new();
     let mut remaining = budget;
@@ -88,13 +100,29 @@ pub fn task(sections: &[(&str, Vec<String>)], budget: usize) -> String {
             .join("\n");
         return prefix(&text, budget).to_owned();
     }
+    let tight = budget <= 400;
+    let total_weight: usize = sections
+        .iter()
+        .filter(|(_, rows)| !rows.is_empty())
+        .map(|(h, _)| task_section_weight(h))
+        .sum::<usize>()
+        .max(1);
+    let mut used_weight = 0usize;
     let mut active = sections.iter().filter(|(_, rows)| !rows.is_empty()).count();
     for (heading, rows) in sections {
         if rows.is_empty() {
             continue;
         }
+        let w = task_section_weight(heading);
+        let share = if tight {
+            let rem_w = total_weight.saturating_sub(used_weight).max(w);
+            remaining * w / rem_w
+        } else {
+            remaining / active
+        };
         let first = format!("## {heading}\n{}\n", rows[0]);
-        let allowance = (remaining / active).max(count(&first).min(remaining));
+        let allowance = share.max(count(&first).min(remaining));
+        used_weight += w;
         active -= 1;
         let mut block = format!("## {heading}\n");
         let header_len = block.len();
@@ -123,6 +151,74 @@ pub fn task(sections: &[(&str, Vec<String>)], budget: usize) -> String {
 }
 
 pub const DEFAULT_CONTEXT: usize = 1300;
+pub const SMART_CONTEXT: usize = 500;
+
+/// Strict token budget prioritizing `## Core Context` (up to 75%) before `## Additional Context`.
+pub fn context_smart(
+    preview: &aimem_core::db::ContextPreview,
+    locations: &str,
+    notice: &str,
+    budget: usize,
+) -> String {
+    let rendered = &preview.rendered;
+    let whole = format!("{rendered}{locations}{notice}");
+    if count(&whole) <= budget {
+        return whole;
+    }
+    let Some((first_is_core, first)) = preview.records.first() else {
+        return prefix(&whole, budget).to_owned();
+    };
+    let headings = ["\n## Additional Context\n", "\n## Core Context\n"];
+    let intro_end = first
+        .start
+        .saturating_sub(headings[*first_is_core as usize].len());
+    let intro = &rendered[..intro_end];
+    let code = prefix(locations, budget / 2);
+    let suffix = "\n[Shortened. Use --query or --full.]\n";
+    let available = budget.saturating_sub(count(code) + count(suffix));
+    if available < 24 {
+        return prefix(&whole, budget).to_owned();
+    }
+    let mut out = prefix(intro, available.min(budget / 5)).to_owned();
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    let has_extra = preview.records.iter().any(|(is_core, _)| !*is_core);
+    for is_core in [true, false] {
+        let used = count(&out);
+        let room = available.saturating_sub(used);
+        if room < 8 {
+            break;
+        }
+        let allowance = if is_core && has_extra {
+            (room * 3 / 4).max(room.min(60))
+        } else {
+            room
+        };
+        let heading = headings[is_core as usize];
+        let mut section = String::from(heading);
+        let mut cost = count(heading);
+        for (rec_core, range) in &preview.records {
+            if *rec_core != is_core {
+                continue;
+            }
+            let line = &rendered[range.clone()];
+            let size = count(line);
+            if cost + size <= allowance {
+                section.push_str(line);
+                cost += size;
+            }
+        }
+        if section.len() > heading.len() {
+            out.push_str(&section);
+        }
+    }
+    out.push_str(code);
+    if count(&out) + count(suffix) <= budget {
+        out.push_str(suffix);
+    }
+    prefix(&out, budget).to_owned()
+}
 
 /// Keep complete ranked records and reserve space for project facts and requested code.
 pub fn context(
@@ -227,5 +323,21 @@ mod tests {
         let text = "fn hello_world() { println!(\"Привет\"); }";
         let expected = count(text);
         assert_eq!(measure(text), (expected, true));
+    }
+
+    #[test]
+    fn tight_task_budget_prioritizes_code_and_memory() {
+        let sections = [
+            ("Code", vec!["src/a.rs:10 handle_request".into(), "src/b.rs:20 validate".into()]),
+            ("Tests", vec!["tests/test_a.rs".into()]),
+            ("Dependencies", vec!["main -> handle_request".into()]),
+            ("Memory", vec!["[arch#11111111] Requests must validate auth before write.".into()]),
+            ("Bugs", vec!["[bug#22222222] Fixed race on concurrent token refresh.".into()]),
+            ("Git", vec!["src/a.rs".into()]),
+        ];
+        let out = task(&sections, 250);
+        assert!(count(&out) <= 250, "got {} tokens", count(&out));
+        assert!(out.contains("## Code"), "{out}");
+        assert!(out.contains("## Memory"), "{out}");
     }
 }

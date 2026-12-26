@@ -65,7 +65,7 @@ fn schema(c: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS file_vecs(file INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE, vec BLOB NOT NULL);
         CREATE TABLE IF NOT EXISTS node_vecs(node_rowid INTEGER PRIMARY KEY, file INTEGER REFERENCES files(id) ON DELETE CASCADE, vec BLOB NOT NULL);
         CREATE TABLE IF NOT EXISTS vocab(term TEXT PRIMARY KEY, df INTEGER NOT NULL);
-        CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5(file_id UNINDEXED, path, symbols, docs, tokenize='unicode61');")?;
+        CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5(file_id UNINDEXED, path, symbols, docs, body, tokenize='unicode61');")?;
     Ok(())
 }
 
@@ -161,7 +161,7 @@ fn delete_file_by_path(c: &Connection, path: &str) -> Result<()> {
 }
 
 fn insert(c: &Connection, p: engine::Parsed, stamp: &str) -> Result<()> {
-    insert_full(c, p, stamp, "", None)
+    insert_full(c, p, stamp, "", "", None)
 }
 
 fn insert_full(
@@ -169,6 +169,7 @@ fn insert_full(
     p: engine::Parsed,
     stamp: &str,
     docs: &str,
+    body: &str,
     mut encoder: Option<&mut crate::semantic::Encoder>,
 ) -> Result<()> {
     delete_file_by_path(c, &p.file)?;
@@ -200,8 +201,8 @@ fn insert_full(
         params![id, docs],
     )?;
     c.execute(
-        "INSERT INTO files_fts(file_id, path, symbols, docs) VALUES(?1, ?2, ?3, ?4)",
-        params![id, &p.file, &sym_text, docs],
+        "INSERT INTO files_fts(file_id, path, symbols, docs, body) VALUES(?1, ?2, ?3, ?4, ?5)",
+        params![id, &p.file, &sym_text, docs, body],
     )?;
     if let Some(enc) = encoder.as_deref_mut() {
         let embed_text = docs::file_embed_text(&p.file, &node_names, docs);
@@ -357,10 +358,10 @@ fn refresh(c: &mut Connection, root: &Path, id: &str, force: bool) -> Result<(us
             let tag = tags
                 .remove(&p.file)
                 .ok_or_else(|| fail("Unexpected parser path"))?;
-            let doc = fs::read_to_string(root.join(&p.file))
-                .map(|src| docs::extract_docs(&p.file, &src))
+            let (doc, body) = fs::read_to_string(root.join(&p.file))
+                .map(|src| (docs::extract_docs(&p.file, &src), docs::extract_body_terms(&src)))
                 .unwrap_or_default();
-            insert_full(&tx, p, tag, &doc, encoder.as_mut())?;
+            insert_full(&tx, p, tag, &doc, &body, encoder.as_mut())?;
             parsed += 1;
         }
         if let Some(file) = tags.keys().find(|file| parser::supports(file)) {
@@ -387,7 +388,7 @@ fn refresh(c: &mut Connection, root: &Path, id: &str, force: bool) -> Result<(us
     if parsed > 0 || !old.is_empty() || vocab_empty || force {
         rebuild_vocab(&tx)?;
     }
-    tx.execute("INSERT OR REPLACE INTO meta_kv VALUES('search_schema','2')", [])?;
+    tx.execute("INSERT OR REPLACE INTO meta_kv VALUES('search_schema','3')", [])?;
     tx.execute(
         "INSERT OR REPLACE INTO meta_kv VALUES('vec_model',?1)",
         [&encoder_fp],
@@ -437,7 +438,7 @@ fn needs_search_backfill(id: &str) -> bool {
             |r| r.get(0),
         )
         .ok();
-    if schema_ver.as_deref() != Some("2") {
+    if schema_ver.as_deref() != Some("3") {
         return true;
     }
     if let Some(fp) = crate::semantic::model_fingerprint() {
@@ -469,7 +470,7 @@ fn backfill_search_index(root: &Path, id: &str) -> Result<()> {
             |r| r.get(0),
         )
         .ok();
-    let need_docs = schema_ver.as_deref() != Some("2");
+    let need_docs = schema_ver.as_deref() != Some("3");
     let mut encoder = crate::semantic::Encoder::new();
     let encoder_fp = encoder
         .as_ref()
@@ -491,7 +492,11 @@ fn backfill_search_index(root: &Path, id: &str) -> Result<()> {
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if need_docs {
-        tx.execute("DELETE FROM files_fts", [])?;
+        tx.execute("DROP TABLE IF EXISTS files_fts", [])?;
+        tx.execute(
+            "CREATE VIRTUAL TABLE files_fts USING fts5(file_id UNINDEXED, path, symbols, docs, body, tokenize='unicode61')",
+            [],
+        )?;
         tx.execute("DELETE FROM file_docs", [])?;
     }
     if need_vecs {
@@ -505,7 +510,7 @@ fn backfill_search_index(root: &Path, id: &str) -> Result<()> {
         let mut doc_ins =
             tx.prepare_cached("INSERT OR REPLACE INTO file_docs(file, docs) VALUES(?1, ?2)")?;
         let mut fts_ins = tx.prepare_cached(
-            "INSERT INTO files_fts(file_id, path, symbols, docs) VALUES(?1, ?2, ?3, ?4)",
+            "INSERT INTO files_fts(file_id, path, symbols, docs, body) VALUES(?1, ?2, ?3, ?4, ?5)",
         )?;
         let mut fv_ins =
             tx.prepare_cached("INSERT OR REPLACE INTO file_vecs(file, vec) VALUES(?1, ?2)")?;
@@ -518,12 +523,12 @@ fn backfill_search_index(root: &Path, id: &str) -> Result<()> {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let names: Vec<String> = nodes.iter().map(|(_, n)| n.clone()).collect();
             let doc = if need_docs {
-                let d = fs::read_to_string(root.join(&rel))
-                    .map(|src| docs::extract_docs(&rel, &src))
+                let (d, b) = fs::read_to_string(root.join(&rel))
+                    .map(|src| (docs::extract_docs(&rel, &src), docs::extract_body_terms(&src)))
                     .unwrap_or_default();
                 doc_ins.execute(params![fid, &d])?;
                 let syms = names.join(" ");
-                fts_ins.execute(params![fid, &rel, &syms, &d])?;
+                fts_ins.execute(params![fid, &rel, &syms, &d, &b])?;
                 d
             } else {
                 doc_read
@@ -547,7 +552,7 @@ fn backfill_search_index(root: &Path, id: &str) -> Result<()> {
     }
     if need_docs {
         rebuild_vocab(&tx)?;
-        tx.execute("INSERT OR REPLACE INTO meta_kv VALUES('search_schema','2')", [])?;
+        tx.execute("INSERT OR REPLACE INTO meta_kv VALUES('search_schema','3')", [])?;
     }
     if need_vecs || prev_fp.is_none() {
         tx.execute(

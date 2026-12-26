@@ -781,3 +781,81 @@ fn swappable_64dim_model_works_with_preindexed_vectors() {
         "expected chunked cross-lingual memory hit: {mem}"
     );
 }
+
+#[test]
+fn smart_context_delta_and_tight_task_budget() {
+    let repo = Repo::new();
+    repo.write(
+        "src/orders.py",
+        "def process_order(order_id):\n    return order_id\n",
+    );
+    repo.write(
+        "tests/test_orders.py",
+        "from src.orders import process_order\n\ndef test_order():\n    assert process_order(1) == 1\n",
+    );
+    repo.commit();
+    repo.ok(&[
+        "add",
+        "Always validate order permissions before writing state to SQLite.",
+        "--pin",
+    ]);
+    for i in 0..8 {
+        repo.ok(&[
+            "add",
+            &format!(
+                "Project architecture note {i} explaining background sync retry policies and storage limits. Additional detail {i} repeated for budgeting."
+            ),
+            "--kind",
+            "arch",
+        ]);
+    }
+    // Near-duplicate of note 0 should be removed in --smart mode.
+    repo.ok(&[
+        "add",
+        "Project architecture note 0 explaining background sync retry policies and storage limits.",
+        "--kind",
+        "note",
+    ]);
+
+    let smart_out = repo.call(&["context", "--smart", "--tokens"]);
+    assert!(smart_out.status.success(), "{smart_out:?}");
+    let smart_text = String::from_utf8(smart_out.stdout).unwrap();
+    let smart_tok = tiktoken_rs::o200k_base_singleton().count_ordinary(&smart_text);
+    assert!(smart_tok <= 500, "expected <=500 tokens, got {smart_tok}:\n{smart_text}");
+    assert!(smart_text.contains("## Core Context"), "{smart_text}");
+
+    // Delta workflow: call 1 delivers, call 2 reports no changes, call 3 delivers only new memory.
+    let d1 = repo.ok(&["context", "--smart", "--delta", "--session", "s-test"]);
+    assert!(d1.contains("validate order permissions"), "{d1}");
+    let d2 = repo.ok(&["context", "--smart", "--delta", "--session", "s-test"]);
+    assert!(d2.contains("No context changes"), "{d2}");
+    repo.ok(&[
+        "add",
+        "Brand new decision about idempotent order cancellation tokens.",
+        "--kind",
+        "decision",
+    ]);
+    let d3 = repo.ok(&["context", "--smart", "--delta", "--session", "s-test"]);
+    assert!(d3.contains("order cancellation"), "{d3}");
+    assert!(!d3.contains("validate order permissions"), "{d3}");
+
+    // Reset session restores full smart context.
+    let d4 = repo.ok(&[
+        "context",
+        "--smart",
+        "--delta",
+        "--reset-session",
+        "--session",
+        "s-test",
+    ]);
+    assert!(d4.contains("validate order permissions"), "{d4}");
+
+    // Tight task budget <= 250 tokens keeps Code & Memory.
+    let task_out = repo.call(&["task", "process order permissions", "--budget", "250", "--tokens"]);
+    assert!(task_out.status.success(), "{task_out:?}");
+    let task_text = String::from_utf8(task_out.stdout).unwrap();
+    let task_tok = tiktoken_rs::o200k_base_singleton().count_ordinary(&task_text);
+    assert!(task_tok <= 250, "expected <=250 tokens, got {task_tok}:\n{task_text}");
+    assert!(task_text.contains("## Code"), "{task_text}");
+    assert!(task_text.contains("## Memory"), "{task_text}");
+}

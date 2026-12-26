@@ -9,6 +9,7 @@ pub enum RenderMode {
     Compact,
     Index,
     Full,
+    Smart,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -19,6 +20,10 @@ pub struct RenderOptions {
     pub current_branch: Option<String>,
     pub kind_filter: Option<String>,
     pub tag_filter: Option<String>,
+    /// `memory_id -> updated_at` already delivered in the active session (`--delta`).
+    pub exclude_seen: HashMap<String, String>,
+    /// Remove cross-section near-duplicate entries (Jaccard >= 0.72).
+    pub deduplicate_semantic: bool,
 }
 
 pub fn tags(m: &Memory) -> impl Iterator<Item = &str> {
@@ -355,6 +360,92 @@ pub fn render(
     render_with_options(proj, global, local, query, limit, max, &opts)
 }
 
+fn truncate_word_boundary(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    let prefix: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    if let Some(pos) = prefix.rfind(|c: char| c.is_whitespace()) {
+        if pos * 3 >= prefix.len() {
+            return format!("{}…", prefix[..pos].trim_end());
+        }
+    }
+    format!("{}…", prefix.trim_end())
+}
+
+/// Compress long memories to sentence/clause boundaries, favoring query-relevant clauses.
+fn compress_memory(content: &str, max_chars: usize, query_tokens: &[String]) -> (String, bool) {
+    let flat = content.trim();
+    if flat.chars().count() <= max_chars {
+        return (flat.to_string(), false);
+    }
+    if !query_tokens.is_empty() {
+        let chunks = crate::text::split_chunks(flat);
+        if chunks.len() > 1 {
+            let mut scored: Vec<(usize, usize, &str)> = chunks
+                .into_iter()
+                .enumerate()
+                .map(|(idx, ch)| {
+                    let low = ch.to_lowercase();
+                    let hits = query_tokens.iter().filter(|t| low.contains(t.as_str())).count();
+                    (hits, idx, ch)
+                })
+                .collect();
+            scored.sort_by_key(|(hits, idx, _)| (Reverse(*hits), *idx));
+            let mut picked = String::new();
+            for (_, _, ch) in scored {
+                let need = ch.chars().count() + usize::from(!picked.is_empty()) * 2;
+                if picked.is_empty() {
+                    picked.push_str(&truncate_word_boundary(ch, max_chars));
+                    break;
+                } else if picked.chars().count() + need <= max_chars {
+                    picked.push_str(". ");
+                    picked.push_str(ch);
+                } else {
+                    break;
+                }
+            }
+            if !picked.is_empty() {
+                return (picked, true);
+            }
+        }
+    }
+    let first_line = flat
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or(flat)
+        .trim();
+    (truncate_word_boundary(first_line, max_chars), true)
+}
+
+fn is_semantic_dup(
+    m_tokens: &HashSet<String>,
+    seen_sets: &[HashSet<String>],
+) -> bool {
+    if m_tokens.len() < 4 {
+        return false;
+    }
+    seen_sets
+        .iter()
+        .any(|prev| crate::db::jaccard_similarity(m_tokens, prev) >= 0.72)
+}
+
+fn matches_kind_and_tag(m: &Memory, opts: &RenderOptions) -> bool {
+    if let Some(ref kf) = opts.kind_filter {
+        if !m.kind.eq_ignore_ascii_case(kf.trim()) {
+            return false;
+        }
+    }
+    if let Some(ref tf) = opts.tag_filter {
+        let tf_low = tf.trim().to_lowercase();
+        if !tags(m).any(|t| t.to_lowercase() == tf_low || t.to_lowercase().contains(&tf_low)) {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn render_with_options(
     proj: &Project,
     mut global: Vec<Memory>,
@@ -410,6 +501,22 @@ pub fn render_with_options(
         semantic = None;
     }
 
+    if opts.mode == RenderMode::Smart {
+        return render_smart(
+            proj,
+            global,
+            local,
+            query,
+            limit,
+            cap,
+            opts,
+            &tokens,
+            &custom_aliases,
+            semantic.as_mut(),
+            out,
+        );
+    }
+
     let project_need = local
         .iter()
         .filter(|m| !inactive(m))
@@ -427,25 +534,19 @@ pub fn render_with_options(
 
     let mut reserved = out.used_chars;
     let mut global_reserved = 0;
+    let mut seen_exact: HashSet<String> = HashSet::new();
+    let mut seen_token_sets: Vec<HashSet<String>> = Vec::new();
+    let use_sem_dedup = opts.deduplicate_semantic || opts.mode == RenderMode::Compact;
 
     for (is_global, items, header) in [
         (true, &mut global, "\n## Global Preferences & Rules\n"),
         (false, &mut local, "\n## Project Memory\n"),
     ] {
         let mut included = 0;
-        let mut seen = HashSet::new();
+        let mut section_seen = HashSet::new();
         for m in items {
-            if let Some(ref kf) = opts.kind_filter {
-                if !m.kind.eq_ignore_ascii_case(kf.trim()) {
-                    continue;
-                }
-            }
-            if let Some(ref tf) = opts.tag_filter {
-                let tf_low = tf.trim().to_lowercase();
-                if !tags(m).any(|t| t.to_lowercase() == tf_low || t.to_lowercase().contains(&tf_low))
-                {
-                    continue;
-                }
+            if !matches_kind_and_tag(m, opts) {
+                continue;
             }
 
             let (_, q_hits) = score_memory_with_aliases(
@@ -516,8 +617,30 @@ pub fn render_with_options(
             let chars = line.chars().count();
             let header_len = if included == 0 { header.len() } else { 0 };
             let identity = (&m.project_id, &m.kind, &m.tags, &m.content);
+            let norm_content = m.content.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+            let content_toks = if use_sem_dedup && !is_pinned {
+                crate::db::content_tokens(&m.content)
+            } else {
+                HashSet::new()
+            };
+            let already_seen = opts
+                .exclude_seen
+                .get(&m.id)
+                .is_some_and(|prev_ts| prev_ts == &m.updated_at);
+            if already_seen && opts.mode != RenderMode::Full {
+                seen_exact.insert(norm_content.clone());
+                if use_sem_dedup && content_toks.len() >= 4 {
+                    seen_token_sets.push(content_toks.clone());
+                }
+            }
+            let is_dup = opts.mode != RenderMode::Full
+                && (section_seen.contains(&identity)
+                    || (!is_pinned && seen_exact.contains(&norm_content))
+                    || (use_sem_dedup && !is_pinned && is_semantic_dup(&content_toks, &seen_token_sets)));
             let reason = if inactive(m) {
                 "inactive"
+            } else if already_seen {
+                "seen"
             } else if opts.strict_query
                 && q_non_empty
                 && q_hits == 0
@@ -527,7 +650,7 @@ pub fn render_with_options(
                     .is_some_and(|model| model.memory_score(m) > 0)
             {
                 "irrelevant"
-            } else if opts.mode != RenderMode::Full && seen.contains(&identity) {
+            } else if is_dup {
                 "duplicate"
             } else if included >= limit {
                 "limit"
@@ -549,7 +672,19 @@ pub fn render_with_options(
                 let start = out.rendered.len();
                 out.rendered.push_str(&line);
                 out.records.push((is_global, start..out.rendered.len()));
-                seen.insert(identity);
+                out.delivered_ids.push((m.id.clone(), m.updated_at.clone()));
+                section_seen.insert(identity);
+                seen_exact.insert(norm_content);
+                if use_sem_dedup {
+                    let toks = if content_toks.is_empty() {
+                        crate::db::content_tokens(&m.content)
+                    } else {
+                        content_toks
+                    };
+                    if toks.len() >= 4 {
+                        seen_token_sets.push(toks);
+                    }
+                }
                 reserved += if opts.mode == RenderMode::Full {
                     full_chars + header_len
                 } else {
@@ -582,4 +717,247 @@ pub fn render_with_options(
         }
     }
     out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_smart(
+    proj: &Project,
+    global: Vec<Memory>,
+    local: Vec<Memory>,
+    query: &str,
+    limit: usize,
+    cap: usize,
+    opts: &RenderOptions,
+    tokens: &[String],
+    custom_aliases: &HashMap<String, String>,
+    mut semantic: Option<&mut crate::semantic::Query>,
+    mut out: ContextPreview,
+) -> ContextPreview {
+    let q_non_empty = !query.trim().is_empty();
+    let mut core_items: Vec<(bool, Memory, usize, bool)> = Vec::new();
+    let mut extra_items: Vec<(bool, Memory, usize, bool)> = Vec::new();
+
+    let mut local_core = 0usize;
+    for m in local {
+        if !matches_kind_and_tag(&m, opts) {
+            continue;
+        }
+        let (_, q_hits) = score_memory_with_aliases(
+            &m,
+            query,
+            tokens,
+            &opts.git_hints,
+            opts.current_branch.as_deref(),
+            custom_aliases,
+        );
+        let is_pinned = tags(&m).any(|t| t == "pinned");
+        if inactive(&m) {
+            out.omitted_count += 1;
+            continue;
+        }
+        if is_pinned || q_hits > 0 || local_core < 5 {
+            local_core += 1;
+            core_items.push((false, m, q_hits, is_pinned));
+        } else {
+            extra_items.push((false, m, q_hits, is_pinned));
+        }
+    }
+    for m in global {
+        if !matches_kind_and_tag(&m, opts) {
+            continue;
+        }
+        let (_, q_hits) = score_memory_with_aliases(
+            &m,
+            query,
+            tokens,
+            &opts.git_hints,
+            opts.current_branch.as_deref(),
+            custom_aliases,
+        );
+        let is_pinned = tags(&m).any(|t| t == "pinned");
+        if inactive(&m) {
+            out.omitted_count += 1;
+            continue;
+        }
+        if is_pinned || q_hits > 0 {
+            core_items.push((true, m, q_hits, is_pinned));
+        } else {
+            extra_items.push((true, m, q_hits, is_pinned));
+        }
+    }
+
+    let mut seen_exact: HashSet<String> = HashSet::new();
+    let mut seen_token_sets: Vec<HashSet<String>> = Vec::new();
+    let mut reserved = out.used_chars;
+
+    // `records` flag marks `true` for Core Context, `false` for Additional Context in Smart mode.
+    for (is_core, items, header) in [
+        (true, core_items, "\n## Core Context\n"),
+        (false, extra_items, "\n## Additional Context\n"),
+    ] {
+        let mut included = 0usize;
+        for (is_global, m, q_hits, is_pinned) in items {
+            let norm_content = m
+                .content
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase();
+            let content_toks = crate::db::content_tokens(&m.content);
+            let already_seen = opts
+                .exclude_seen
+                .get(&m.id)
+                .is_some_and(|prev_ts| prev_ts == &m.updated_at);
+            if already_seen {
+                seen_exact.insert(norm_content.clone());
+                if content_toks.len() >= 4 {
+                    seen_token_sets.push(content_toks.clone());
+                }
+            }
+            let is_dup = !is_pinned
+                && (seen_exact.contains(&norm_content)
+                    || is_semantic_dup(&content_toks, &seen_token_sets));
+            let irrelevant = opts.strict_query
+                && q_non_empty
+                && q_hits == 0
+                && !is_pinned
+                && !semantic
+                    .as_mut()
+                    .is_some_and(|model| model.memory_score(&m) > 0);
+            let cap_len = if is_core {
+                if is_pinned && m.content.chars().count() <= 300 {
+                    300
+                } else {
+                    180
+                }
+            } else {
+                90
+            };
+            let (snippet, truncated) = compress_memory(&m.content, cap_len, tokens);
+            let origin = if is_global || m.project_id == proj.id {
+                String::new()
+            } else {
+                format!(" [from: {}]", m.project_id)
+            };
+            let line = format!("- [{}#{}] {}{}\n", m.kind, short_id(&m.id), snippet, origin);
+            let chars = line.chars().count();
+            let header_len = if included == 0 { header.len() } else { 0 };
+            let reason = if already_seen {
+                "seen"
+            } else if irrelevant {
+                "irrelevant"
+            } else if is_dup {
+                "duplicate"
+            } else if included >= limit {
+                "limit"
+            } else if reserved + chars + header_len > cap {
+                "budget"
+            } else {
+                ""
+            };
+            let omitted = !reason.is_empty();
+            if omitted {
+                out.omitted_count += 1;
+            } else {
+                if included == 0 {
+                    out.rendered.push_str(header);
+                }
+                let start = out.rendered.len();
+                out.rendered.push_str(&line);
+                out.records.push((is_core, start..out.rendered.len()));
+                out.delivered_ids.push((m.id.clone(), m.updated_at.clone()));
+                seen_exact.insert(norm_content);
+                if content_toks.len() >= 4 {
+                    seen_token_sets.push(content_toks);
+                }
+                reserved += chars + header_len;
+                out.used_chars += chars + header_len;
+                out.truncated_count += usize::from(truncated);
+                if q_hits > 0 {
+                    out.query_hits += 1;
+                }
+                if is_global {
+                    out.global_used_chars += chars;
+                } else {
+                    out.project_used_chars += chars;
+                }
+                included += 1;
+            }
+            out.entries.push(ContextPreviewEntry {
+                id: m.id,
+                project_id: m.project_id,
+                kind: m.kind,
+                chars,
+                truncated,
+                omitted,
+                snippet,
+                reason: reason.into(),
+            });
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mem(id: &str, pid: &str, kind: &str, content: &str, tags: &str) -> Memory {
+        Memory {
+            id: id.into(),
+            project_id: pid.into(),
+            kind: kind.into(),
+            content: content.into(),
+            tags: tags.into(),
+            source_agent: "test".into(),
+            created_at: "2026-12-26T00:00:00+00:00".into(),
+            updated_at: "2026-12-26T00:00:00+00:00".into(),
+            deleted_at: None,
+        }
+    }
+
+    #[test]
+    fn compress_memory_prefers_query_clause_and_word_boundary() {
+        let long = "General intro text about repository setup. Database rollback uses transactional snapshots safely. Extra unrelated appendix notes here.";
+        let (out, trunc) = compress_memory(long, 60, &["rollback".into()]);
+        assert!(trunc);
+        assert!(out.contains("rollback"), "{out}");
+        assert!(out.chars().count() <= 60, "{out}");
+    }
+
+    #[test]
+    fn smart_mode_separates_core_additional_dedups_and_applies_delta() {
+        let proj = Project {
+            id: "demo".into(),
+            name: "demo".into(),
+            git_remote: None,
+            summary: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let global = vec![
+            mem("g1111111", "global", "pref", "Always reply concisely in Russian without fluff", "pinned"),
+            mem("g2222222", "global", "note", "Always store timestamps in UTC format across backend services", ""),
+        ];
+        let local = vec![
+            mem("l1111111", "demo", "arch", "Always store timestamps in UTC format across backend services", ""),
+            mem("l2222222", "demo", "arch", "Calendar recurrence stores one parent row and builds virtual occurrences", ""),
+        ];
+        let opts = RenderOptions {
+            mode: RenderMode::Smart,
+            deduplicate_semantic: true,
+            ..Default::default()
+        };
+        let first = render_with_options(&proj, global.clone(), local.clone(), "", 30, 4000, &opts);
+        assert!(first.rendered.contains("## Core Context"), "{}", first.rendered);
+        assert_eq!(first.rendered.matches("timestamps in UTC").count(), 1, "{}", first.rendered);
+        assert!(first.delivered_ids.len() >= 3);
+
+        let mut delta_opts = opts.clone();
+        for (id, ts) in &first.delivered_ids {
+            delta_opts.exclude_seen.insert(id.clone(), ts.clone());
+        }
+        let second = render_with_options(&proj, global, local, "", 30, 4000, &delta_opts);
+        assert!(second.delivered_ids.is_empty(), "{:?}", second.delivered_ids);
+    }
 }

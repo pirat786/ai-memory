@@ -164,15 +164,31 @@ fn run_inner(platform: HookPlatform, cwd_override: Option<&std::path::Path>) -> 
         }
         parts.join("\n\n")
     } else {
-        let mut out = crate::tokens::context(&preview, "", "", crate::tokens::DEFAULT_CONTEXT);
-        if graph_ready {
-            if let Some(map) = aimem_core::graph::compact_map(pid, 600) {
-                if !out.ends_with('\n') {
-                    out.push('\n');
+        let map_text = if graph_ready {
+            aimem_core::graph::compact_map(pid, 600)
+        } else {
+            None
+        };
+        let map_cost = map_text
+            .as_deref()
+            .map(|m| crate::tokens::count(m) + 4)
+            .unwrap_or(0)
+            .min(180);
+        let mem_budget = crate::tokens::DEFAULT_CONTEXT.saturating_sub(map_cost).max(200);
+        let mut out = crate::tokens::context(&preview, "", "", mem_budget);
+        if let Some(map) = map_text {
+            let room = crate::tokens::DEFAULT_CONTEXT.saturating_sub(crate::tokens::count(&out) + 2);
+            if room >= 20 {
+                let mut candidate = out.clone();
+                if !candidate.ends_with('\n') {
+                    candidate.push('\n');
                 }
-                out.push('\n');
-                out.push_str(&map);
-                out.push('\n');
+                candidate.push('\n');
+                candidate.push_str(&map);
+                candidate.push('\n');
+                if crate::tokens::count(&candidate) <= crate::tokens::DEFAULT_CONTEXT {
+                    out = candidate;
+                }
             }
         } else if pid != "global"
             && detected.root_path.is_dir()

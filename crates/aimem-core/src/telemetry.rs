@@ -219,7 +219,16 @@ fn open_db(path: &Path) -> Result<Connection, rusqlite::Error> {
              version TEXT NOT NULL DEFAULT ''
          );
          CREATE INDEX IF NOT EXISTS idx_command_runs_ts ON command_runs(ts);
-         CREATE INDEX IF NOT EXISTS idx_command_runs_project_ts ON command_runs(project_id, ts);",
+         CREATE INDEX IF NOT EXISTS idx_command_runs_project_ts ON command_runs(project_id, ts);
+         CREATE TABLE IF NOT EXISTS session_seen (
+             session_key TEXT NOT NULL,
+             project_id TEXT NOT NULL,
+             memory_id TEXT NOT NULL,
+             updated_at TEXT NOT NULL,
+             delivered_at TEXT NOT NULL,
+             PRIMARY KEY (session_key, project_id, memory_id)
+         );
+         CREATE INDEX IF NOT EXISTS idx_session_seen_delivered ON session_seen(delivered_at);",
     )?;
     Ok(conn)
 }
@@ -483,6 +492,106 @@ pub fn query_stats_at(path: &Path, filter: &StatsFilter) -> Result<StatsReport, 
     Ok(report)
 }
 
+pub fn session_seen_map(session_key: &str, project_id: &str) -> std::collections::HashMap<String, String> {
+    session_seen_map_at(&telemetry_db_path(), session_key, project_id)
+}
+
+pub fn session_seen_map_at(
+    path: &Path,
+    session_key: &str,
+    project_id: &str,
+) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    if !path.exists() {
+        return out;
+    }
+    let Ok(conn) = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return out;
+    };
+    let _ = conn.busy_timeout(StdDuration::from_secs(2));
+    let cutoff = (Utc::now() - Duration::hours(12)).to_rfc3339();
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT memory_id, updated_at FROM session_seen
+         WHERE session_key = ?1 AND project_id = ?2 AND delivered_at >= ?3",
+    ) else {
+        return out;
+    };
+    if let Ok(rows) = stmt.query_map(params![session_key, project_id, cutoff], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    }) {
+        for row in rows.flatten() {
+            out.insert(row.0, row.1);
+        }
+    }
+    out
+}
+
+pub fn record_session_delivered(
+    session_key: &str,
+    project_id: &str,
+    items: &[(String, String)],
+) -> Result<(), rusqlite::Error> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    record_session_delivered_at(&telemetry_db_path(), session_key, project_id, items)
+}
+
+pub fn record_session_delivered_at(
+    path: &Path,
+    session_key: &str,
+    project_id: &str,
+    items: &[(String, String)],
+) -> Result<(), rusqlite::Error> {
+    let mut conn = open_db(path)?;
+    let now = Utc::now().to_rfc3339();
+    let tx = conn.transaction()?;
+    {
+        let mut stmt = tx.prepare(
+            "INSERT INTO session_seen (session_key, project_id, memory_id, updated_at, delivered_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(session_key, project_id, memory_id)
+             DO UPDATE SET updated_at = excluded.updated_at, delivered_at = excluded.delivered_at",
+        )?;
+        for (mem_id, updated_at) in items {
+            stmt.execute(params![session_key, project_id, mem_id, updated_at, &now])?;
+        }
+    }
+    let cutoff = (Utc::now() - Duration::hours(24)).to_rfc3339();
+    let _ = tx.execute("DELETE FROM session_seen WHERE delivered_at < ?1", params![cutoff]);
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn reset_session(session_key: &str, project_id: Option<&str>) -> Result<usize, rusqlite::Error> {
+    reset_session_at(&telemetry_db_path(), session_key, project_id)
+}
+
+pub fn reset_session_at(
+    path: &Path,
+    session_key: &str,
+    project_id: Option<&str>,
+) -> Result<usize, rusqlite::Error> {
+    if !path.exists() {
+        return Ok(0);
+    }
+    let conn = open_db(path)?;
+    let deleted = match project_id {
+        Some(pid) => conn.execute(
+            "DELETE FROM session_seen WHERE session_key = ?1 AND project_id = ?2",
+            params![session_key, pid],
+        )?,
+        None => conn.execute(
+            "DELETE FROM session_seen WHERE session_key = ?1",
+            params![session_key],
+        )?,
+    };
+    Ok(deleted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -610,5 +719,30 @@ mod tests {
         assert_eq!(percentile_u64(&[42], 0.95), 42);
         assert_eq!(percentile_u64(&[10, 20, 30, 40], 0.5), 20);
         assert_eq!(percentile_u64(&[10, 20, 30, 40], 0.95), 40);
+    }
+
+    #[test]
+    fn session_delta_tracks_updates_and_resets() {
+        let dir = temp_dir();
+        let path = dir.join("telemetry.db");
+        assert!(session_seen_map_at(&path, "s1", "p1").is_empty());
+        record_session_delivered_at(
+            &path,
+            "s1",
+            "p1",
+            &[("m1".into(), "t1".into()), ("m2".into(), "t1".into())],
+        )
+        .unwrap();
+        let seen = session_seen_map_at(&path, "s1", "p1");
+        assert_eq!(seen.get("m1").map(String::as_str), Some("t1"));
+        assert_eq!(seen.len(), 2);
+        record_session_delivered_at(&path, "s1", "p1", &[("m1".into(), "t2".into())]).unwrap();
+        assert_eq!(
+            session_seen_map_at(&path, "s1", "p1").get("m1").map(String::as_str),
+            Some("t2")
+        );
+        assert_eq!(reset_session_at(&path, "s1", Some("p1")).unwrap(), 2);
+        assert!(session_seen_map_at(&path, "s1", "p1").is_empty());
+        let _ = fs::remove_dir_all(dir);
     }
 }

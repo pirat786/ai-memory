@@ -37,6 +37,7 @@ enum ContextMode {
     Compact,
     Index,
     Full,
+    Smart,
 }
 
 #[derive(Subcommand)]
@@ -132,6 +133,18 @@ enum Commands {
         /// Report actual o200k_base count on stderr
         #[arg(long)]
         tokens: bool,
+        /// Use smart priority-compressed context (Core/Additional, default budget 500 tokens)
+        #[arg(long, conflicts_with = "full")]
+        smart: bool,
+        /// Emit only memories not yet delivered in this session
+        #[arg(long)]
+        delta: bool,
+        /// Session identifier for --delta (defaults to AIMEM_SESSION_ID or "default")
+        #[arg(long)]
+        session: Option<String>,
+        /// Clear stored --delta state for this session/project before rendering
+        #[arg(long)]
+        reset_session: bool,
         #[arg(long)]
         json: bool,
     },
@@ -691,14 +704,26 @@ fn run(cmd: Commands) -> Result<(), String> {
             max_chars,
             token_budget,
             tokens,
+            smart,
+            delta,
+            session,
+            reset_session,
             json,
         } => {
             if token_budget == Some(0) {
                 return Err("Expected a positive token budget".into());
             }
-            let compact = matches!(mode, ContextMode::Compact) && !full;
-            let ceiling = token_budget
-                .or_else(|| (compact && max_chars.is_none()).then_some(tokens::DEFAULT_CONTEXT));
+            let is_smart = smart || matches!(mode, ContextMode::Smart);
+            let compact = matches!(mode, ContextMode::Compact) && !full && !is_smart;
+            let ceiling = token_budget.or_else(|| {
+                if is_smart && max_chars.is_none() {
+                    Some(tokens::SMART_CONTEXT)
+                } else if compact && max_chars.is_none() {
+                    Some(tokens::DEFAULT_CONTEXT)
+                } else {
+                    None
+                }
+            });
             let tokenizer = (ceiling.is_some() || tokens)
                 .then(|| std::thread::spawn(tiktoken_rs::o200k_base_singleton));
             let limit = limit.unwrap_or(if code { 5 } else { 30 });
@@ -706,6 +731,18 @@ fn run(cmd: Commands) -> Result<(), String> {
             let detected = detect_project(cwd.as_deref());
             let pid = project.unwrap_or_else(|| detected.id.clone());
             stats::set_project(&pid);
+            let session_key = session
+                .or_else(|| std::env::var("AIMEM_SESSION_ID").ok())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "default".to_string());
+            if reset_session {
+                let _ = aimem_core::telemetry::reset_session(&session_key, Some(&pid));
+            }
+            let exclude_seen = if delta {
+                aimem_core::telemetry::session_seen_map(&session_key, &pid)
+            } else {
+                std::collections::HashMap::new()
+            };
             let proj = store.get_project(&pid)?.unwrap_or_else(|| Project {
                 id: pid.clone(),
                 name: detected.name.clone(),
@@ -769,11 +806,14 @@ fn run(cmd: Commands) -> Result<(), String> {
             };
             let render_mode = if full {
                 RenderMode::Full
+            } else if is_smart {
+                RenderMode::Smart
             } else {
                 match mode {
                     ContextMode::Compact => RenderMode::Compact,
                     ContextMode::Index => RenderMode::Index,
                     ContextMode::Full => RenderMode::Full,
+                    ContextMode::Smart => RenderMode::Smart,
                 }
             };
             let render_opts = RenderOptions {
@@ -783,6 +823,8 @@ fn run(cmd: Commands) -> Result<(), String> {
                 current_branch: current_branch.clone(),
                 kind_filter: kind,
                 tag_filter: tag,
+                exclude_seen,
+                deduplicate_semantic: !full,
             };
             if let Some(worker) = tokenizer {
                 worker.join().map_err(|_| "Tokenizer failed")?;
@@ -831,6 +873,13 @@ fn run(cmd: Commands) -> Result<(), String> {
                 if code {
                     out["code"] = locations.into();
                 }
+                if delta && !preview.delivered_ids.is_empty() {
+                    let _ = aimem_core::telemetry::record_session_delivered(
+                        &session_key,
+                        &pid,
+                        &preview.delivered_ids,
+                    );
+                }
                 tokens::emit(&format!("{out}\n"), tokens);
             } else {
                 let preview = render_with_options(
@@ -848,6 +897,11 @@ fn run(cmd: Commands) -> Result<(), String> {
                 } else {
                     preview.query_hits
                 });
+                if delta && preview.delivered_ids.is_empty() && locations.is_empty() {
+                    let text = "[No context changes since last check in this session.]\n";
+                    tokens::emit(text, tokens);
+                    return Ok(());
+                }
                 let mut notice = String::new();
                 if preview.omitted_count > 0 || preview.truncated_count > 0 {
                     notice = format!(
@@ -859,9 +913,29 @@ fn run(cmd: Commands) -> Result<(), String> {
                     notice.push_str("[No direct matches. Try aimem search.]\n");
                 }
                 let text = match ceiling {
+                    Some(limit) if is_smart => {
+                        tokens::context_smart(&preview, &locations, &notice, limit)
+                    }
                     Some(limit) => tokens::context(&preview, &locations, &notice, limit),
                     None => format!("{}{locations}{notice}", preview.rendered),
                 };
+                if delta && !preview.delivered_ids.is_empty() {
+                    // Only mark entries that survived token-budget trimming as delivered.
+                    let actually_sent: Vec<(String, String)> = preview
+                        .delivered_ids
+                        .iter()
+                        .filter(|(id, _)| {
+                            let sid = short_id(id);
+                            text.contains(&format!("#{sid}]")) || text.contains(&format!("id: {sid}"))
+                        })
+                        .cloned()
+                        .collect();
+                    let _ = aimem_core::telemetry::record_session_delivered(
+                        &session_key,
+                        &pid,
+                        &actually_sent,
+                    );
+                }
                 tokens::emit(&text, tokens);
             }
         }

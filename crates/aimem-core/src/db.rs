@@ -124,6 +124,9 @@ pub struct ContextPreview {
     /// Byte ranges of whole rendered memories. User Markdown may itself contain section headings.
     #[serde(skip)]
     pub records: Vec<(bool, std::ops::Range<usize>)>,
+    /// `(memory_id, updated_at)` of included entries for session `--delta` tracking.
+    #[serde(skip)]
+    pub delivered_ids: Vec<(String, String)>,
     pub rendered: String,
     pub used_chars: usize,
     pub saved_chars: usize,
@@ -152,7 +155,7 @@ mod search;
 mod snapshot;
 pub use links::{extract_code_refs, LinkSyncReport, MemoryLink};
 pub use maintenance::{ConsolidationPacket, Health};
-pub use search::{SearchOptions, SearchResult};
+pub use search::{content_tokens, jaccard_similarity, SearchOptions, SearchResult};
 
 pub struct Database {
     conn: Connection,

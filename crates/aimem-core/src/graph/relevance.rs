@@ -274,14 +274,29 @@ fn build_files_fts_scores(c: &Connection, concepts: &[Concept]) -> HashMap<i64, 
         return scores;
     }
 
+    let has_body_col = c
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='files_fts'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .is_ok_and(|sql| sql.contains("body"));
+    let sql = if has_body_col {
+        "SELECT file_id, bm25(files_fts, 3.5, 2.5, 1.5, 0.9)
+         FROM files_fts
+         WHERE files_fts MATCH ?1
+         ORDER BY bm25(files_fts, 3.5, 2.5, 1.5, 0.9)
+         LIMIT 80"
+    } else {
+        "SELECT file_id, bm25(files_fts, 3.0, 2.0, 1.2)
+         FROM files_fts
+         WHERE files_fts MATCH ?1
+         ORDER BY bm25(files_fts, 3.0, 2.0, 1.2)
+         LIMIT 80"
+    };
+
     let run_query = |q: &str, bonus: i32, map: &mut HashMap<i64, i32>| {
-        if let Ok(mut stmt) = c.prepare_cached(
-            "SELECT file_id, bm25(files_fts, 3.0, 2.0, 1.2)
-             FROM files_fts
-             WHERE files_fts MATCH ?1
-             ORDER BY bm25(files_fts, 3.0, 2.0, 1.2)
-             LIMIT 80",
-        ) {
+        if let Ok(mut stmt) = c.prepare_cached(sql) {
             if let Ok(rows) = stmt.query_map([q], |r| Ok(r.get::<_, i64>(0)?)) {
                 for (rank, fid) in rows.flatten().enumerate() {
                     let rrf = ((bonus as f32) * 35.0 / (25.0 + rank as f32)).round() as i32;
@@ -294,10 +309,10 @@ fn build_files_fts_scores(c: &Connection, concepts: &[Concept]) -> HashMap<i64, 
 
     if clauses.len() > 1 {
         let and_q = clauses.join(" AND ");
-        run_query(&and_q, 42, &mut scores);
+        run_query(&and_q, 50, &mut scores);
     }
     let or_q = clauses.join(" OR ");
-    run_query(&or_q, 20, &mut scores);
+    run_query(&or_q, 26, &mut scores);
     scores
 }
 

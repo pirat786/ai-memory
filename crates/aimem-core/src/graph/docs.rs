@@ -209,6 +209,50 @@ pub(super) fn file_embed_text(path: &str, symbols: &[String], docs: &str) -> Str
     out
 }
 
+const MAX_BODY_CHARS: usize = 2400;
+
+/// Extract unique normalized identifier/word tokens from source code for FTS5 body search.
+pub(super) fn extract_body_terms(source: &str) -> String {
+    let mut out = String::new();
+    let mut seen = HashSet::new();
+    for raw in source.split(|c: char| !c.is_alphanumeric() && c != '_') {
+        if raw.is_empty() || raw.len() > 64 {
+            continue;
+        }
+        let mut push_tok = |tok: &str| {
+            let lower = tok.to_lowercase();
+            let lc = lower.chars().count();
+            if !(3..=40).contains(&lc) || crate::text::is_noise_token(&lower) {
+                return true;
+            }
+            if !lower.chars().any(char::is_alphabetic) {
+                return true;
+            }
+            if !seen.insert(lower.clone()) {
+                return true;
+            }
+            let need = lower.len() + usize::from(!out.is_empty());
+            if out.len() + need > MAX_BODY_CHARS {
+                return false;
+            }
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(&lower);
+            true
+        };
+        if !push_tok(raw) {
+            break;
+        }
+        for part in split_camel_and_snake(raw) {
+            if !push_tok(&part) {
+                return out;
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
