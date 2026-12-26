@@ -1,4 +1,5 @@
 mod brief;
+mod docs;
 mod relevance;
 mod review;
 pub use relevance::{related_code, RelatedCode};
@@ -59,7 +60,12 @@ fn schema(c: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS node_file ON nodes(file);
         CREATE INDEX IF NOT EXISTS call_src ON calls(src);
         CREATE INDEX IF NOT EXISTS call_dst ON calls(dst);
-        CREATE INDEX IF NOT EXISTS call_file ON calls(file);")?;
+        CREATE INDEX IF NOT EXISTS call_file ON calls(file);
+        CREATE TABLE IF NOT EXISTS file_docs(file INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE, docs TEXT NOT NULL DEFAULT '');
+        CREATE TABLE IF NOT EXISTS file_vecs(file INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE, vec BLOB NOT NULL);
+        CREATE TABLE IF NOT EXISTS node_vecs(node_rowid INTEGER PRIMARY KEY, file INTEGER REFERENCES files(id) ON DELETE CASCADE, vec BLOB NOT NULL);
+        CREATE TABLE IF NOT EXISTS vocab(term TEXT PRIMARY KEY, df INTEGER NOT NULL);
+        CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5(file_id UNINDEXED, path, symbols, docs, tokenize='unicode61');")?;
     Ok(())
 }
 
@@ -139,20 +145,106 @@ pub fn resolve_refs(
     Ok(Some(out))
 }
 
+fn delete_file_search_rows(c: &Connection, file_id: i64) -> Result<()> {
+    let _ = c.execute("DELETE FROM files_fts WHERE file_id = ?1", [file_id]);
+    Ok(())
+}
+
+fn delete_file_by_path(c: &Connection, path: &str) -> Result<()> {
+    if let Ok(file_id) = c.query_row("SELECT id FROM files WHERE path=?1", [path], |r| {
+        r.get::<_, i64>(0)
+    }) {
+        delete_file_search_rows(c, file_id)?;
+    }
+    c.execute("DELETE FROM files WHERE path=?1", [path])?;
+    Ok(())
+}
+
 fn insert(c: &Connection, p: engine::Parsed, stamp: &str) -> Result<()> {
-    c.execute("DELETE FROM files WHERE path=?1", [&p.file])?;
+    insert_full(c, p, stamp, "", None)
+}
+
+fn insert_full(
+    c: &Connection,
+    p: engine::Parsed,
+    stamp: &str,
+    docs: &str,
+    mut encoder: Option<&mut crate::semantic::Encoder>,
+) -> Result<()> {
+    delete_file_by_path(c, &p.file)?;
     c.execute(
         "INSERT INTO files(path,stamp) VALUES(?,?)",
         params![p.file, stamp],
     )?;
     let id = c.last_insert_rowid();
-    let mut node = c.prepare_cached("INSERT INTO nodes VALUES(?,?,?,?,?)")?;
-    for (name, label, kind, line) in p.nodes {
-        node.execute(params![id, name, label, kind, line])?;
+    let mut node_names = Vec::with_capacity(p.nodes.len());
+    let mut node_rows = Vec::with_capacity(p.nodes.len());
+    {
+        let mut node = c.prepare_cached("INSERT INTO nodes VALUES(?,?,?,?,?)")?;
+        for (name, label, kind, line) in p.nodes {
+            node.execute(params![id, &name, label, kind, line])?;
+            let rowid = c.last_insert_rowid();
+            node_names.push(name.clone());
+            node_rows.push((rowid, name));
+        }
     }
-    let mut edge = c.prepare_cached("INSERT INTO calls VALUES(?,?,?,?,?)")?;
-    for (src, label, dst, line) in p.edges {
-        edge.execute(params![id, src, label, dst, line])?;
+    {
+        let mut edge = c.prepare_cached("INSERT INTO calls VALUES(?,?,?,?,?)")?;
+        for (src, label, dst, line) in p.edges {
+            edge.execute(params![id, src, label, dst, line])?;
+        }
+    }
+    let sym_text = node_names.join(" ");
+    c.execute(
+        "INSERT OR REPLACE INTO file_docs(file, docs) VALUES(?1, ?2)",
+        params![id, docs],
+    )?;
+    c.execute(
+        "INSERT INTO files_fts(file_id, path, symbols, docs) VALUES(?1, ?2, ?3, ?4)",
+        params![id, &p.file, &sym_text, docs],
+    )?;
+    if let Some(enc) = encoder.as_deref_mut() {
+        let embed_text = docs::file_embed_text(&p.file, &node_names, docs);
+        if let Some(blob) = enc.encode_quantized(&embed_text) {
+            c.execute(
+                "INSERT OR REPLACE INTO file_vecs(file, vec) VALUES(?1, ?2)",
+                params![id, blob],
+            )?;
+        }
+        let mut nv = c.prepare_cached(
+            "INSERT OR REPLACE INTO node_vecs(node_rowid, file, vec) VALUES(?1, ?2, ?3)",
+        )?;
+        for (rowid, name) in node_rows {
+            if let Some(blob) = enc.encode_quantized(&name) {
+                nv.execute(params![rowid, id, blob])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn rebuild_vocab(c: &Connection) -> Result<()> {
+    let mut dfs: HashMap<String, u32> = HashMap::new();
+    let files: Vec<(i64, String, String)> = c
+        .prepare(
+            "SELECT f.id, f.path, COALESCE(d.docs, '')
+             FROM files f LEFT JOIN file_docs d ON d.file = f.id",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut syms_stmt = c.prepare_cached("SELECT name FROM nodes WHERE file = ?1")?;
+    for (fid, path, doc) in files {
+        let syms: Vec<String> = syms_stmt
+            .query_map([fid], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for term in docs::extract_terms(&path, &syms, &doc) {
+            *dfs.entry(term).or_default() += 1;
+        }
+    }
+    c.execute("DELETE FROM vocab", [])?;
+    let mut ins = c.prepare_cached("INSERT INTO vocab(term, df) VALUES(?1, ?2)")?;
+    for (term, df) in dfs {
+        ins.execute(params![term, df])?;
     }
     Ok(())
 }
@@ -239,8 +331,13 @@ fn refresh(c: &mut Connection, root: &Path, id: &str, force: bool) -> Result<(us
     }
     let tx = c.transaction()?;
     for deleted in old.keys() {
-        tx.execute("DELETE FROM files WHERE path=?", [deleted])?;
+        delete_file_by_path(&tx, deleted)?;
     }
+    let mut encoder = crate::semantic::Encoder::new();
+    let encoder_fp = encoder
+        .as_ref()
+        .map(|e| e.fingerprint().to_string())
+        .unwrap_or_default();
     let mut parsed = 0;
     let mut start = 0;
     while start < changes.len() {
@@ -260,7 +357,10 @@ fn refresh(c: &mut Connection, root: &Path, id: &str, force: bool) -> Result<(us
             let tag = tags
                 .remove(&p.file)
                 .ok_or_else(|| fail("Unexpected parser path"))?;
-            insert(&tx, p, tag)?;
+            let doc = fs::read_to_string(root.join(&p.file))
+                .map(|src| docs::extract_docs(&p.file, &src))
+                .unwrap_or_default();
+            insert_full(&tx, p, tag, &doc, encoder.as_mut())?;
             parsed += 1;
         }
         if let Some(file) = tags.keys().find(|file| parser::supports(file)) {
@@ -269,7 +369,7 @@ fn refresh(c: &mut Connection, root: &Path, id: &str, force: bool) -> Result<(us
             )));
         }
         for file in tags.keys() {
-            tx.execute("DELETE FROM files WHERE path=?", [file])?;
+            delete_file_by_path(&tx, file)?;
         }
         skipped += tags.len();
         start += batch.len();
@@ -279,6 +379,19 @@ fn refresh(c: &mut Connection, root: &Path, id: &str, force: bool) -> Result<(us
             "No changed files could be parsed. Previous index retained.",
         ));
     }
+    let vocab_empty: bool = tx
+        .query_row("SELECT NOT EXISTS(SELECT 1 FROM vocab LIMIT 1)", [], |r| {
+            r.get(0)
+        })
+        .unwrap_or(true);
+    if parsed > 0 || !old.is_empty() || vocab_empty || force {
+        rebuild_vocab(&tx)?;
+    }
+    tx.execute("INSERT OR REPLACE INTO meta_kv VALUES('search_schema','2')", [])?;
+    tx.execute(
+        "INSERT OR REPLACE INTO meta_kv VALUES('vec_model',?1)",
+        [&encoder_fp],
+    )?;
     let updated = chrono::Utc::now().to_rfc3339();
     tx.execute("DELETE FROM meta", [])?;
     tx.execute(
@@ -309,15 +422,158 @@ fn update_tree_cache(c: &Connection, updated: &str) -> Result<()> {
     Ok(())
 }
 
+fn needs_search_backfill(id: &str) -> bool {
+    let path = storage::path(id);
+    if !path.is_file() {
+        return false;
+    }
+    let Ok(c) = read(&path) else {
+        return false;
+    };
+    let schema_ver: Option<String> = c
+        .query_row(
+            "SELECT value FROM meta_kv WHERE key='search_schema'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    if schema_ver.as_deref() != Some("2") {
+        return true;
+    }
+    if let Some(fp) = crate::semantic::model_fingerprint() {
+        let cur: Option<String> = c
+            .query_row("SELECT value FROM meta_kv WHERE key='vec_model'", [], |r| {
+                r.get(0)
+            })
+            .ok();
+        if cur.as_deref() != Some(fp.as_str()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn backfill_search_index(root: &Path, id: &str) -> Result<()> {
+    let _lock = storage::lock()?;
+    let path = storage::path(id);
+    if !path.is_file() {
+        return Ok(());
+    }
+    let mut c = Connection::open(&path)?;
+    c.busy_timeout(std::time::Duration::from_secs(5))?;
+    schema(&c)?;
+    let schema_ver: Option<String> = c
+        .query_row(
+            "SELECT value FROM meta_kv WHERE key='search_schema'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    let need_docs = schema_ver.as_deref() != Some("2");
+    let mut encoder = crate::semantic::Encoder::new();
+    let encoder_fp = encoder
+        .as_ref()
+        .map(|e| e.fingerprint().to_string())
+        .unwrap_or_default();
+    let prev_fp: Option<String> = c
+        .query_row("SELECT value FROM meta_kv WHERE key='vec_model'", [], |r| {
+            r.get(0)
+        })
+        .ok();
+    let need_vecs = encoder.is_some() && prev_fp.as_deref() != Some(encoder_fp.as_str());
+    if !need_docs && !need_vecs {
+        return Ok(());
+    }
+
+    let tx = c.transaction()?;
+    let files: Vec<(i64, String)> = tx
+        .prepare("SELECT id, path FROM files")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if need_docs {
+        tx.execute("DELETE FROM files_fts", [])?;
+        tx.execute("DELETE FROM file_docs", [])?;
+    }
+    if need_vecs {
+        tx.execute("DELETE FROM file_vecs", [])?;
+        tx.execute("DELETE FROM node_vecs", [])?;
+    }
+    {
+        let mut sym_stmt = tx.prepare_cached("SELECT rowid, name FROM nodes WHERE file = ?1")?;
+        let mut doc_read =
+            tx.prepare_cached("SELECT COALESCE(docs, '') FROM file_docs WHERE file = ?1")?;
+        let mut doc_ins =
+            tx.prepare_cached("INSERT OR REPLACE INTO file_docs(file, docs) VALUES(?1, ?2)")?;
+        let mut fts_ins = tx.prepare_cached(
+            "INSERT INTO files_fts(file_id, path, symbols, docs) VALUES(?1, ?2, ?3, ?4)",
+        )?;
+        let mut fv_ins =
+            tx.prepare_cached("INSERT OR REPLACE INTO file_vecs(file, vec) VALUES(?1, ?2)")?;
+        let mut nv_ins = tx.prepare_cached(
+            "INSERT OR REPLACE INTO node_vecs(node_rowid, file, vec) VALUES(?1, ?2, ?3)",
+        )?;
+        for (fid, rel) in files {
+            let nodes: Vec<(i64, String)> = sym_stmt
+                .query_map([fid], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let names: Vec<String> = nodes.iter().map(|(_, n)| n.clone()).collect();
+            let doc = if need_docs {
+                let d = fs::read_to_string(root.join(&rel))
+                    .map(|src| docs::extract_docs(&rel, &src))
+                    .unwrap_or_default();
+                doc_ins.execute(params![fid, &d])?;
+                let syms = names.join(" ");
+                fts_ins.execute(params![fid, &rel, &syms, &d])?;
+                d
+            } else {
+                doc_read
+                    .query_row([fid], |r| r.get(0))
+                    .unwrap_or_default()
+            };
+            if need_vecs {
+                if let Some(enc) = encoder.as_mut() {
+                    let embed = docs::file_embed_text(&rel, &names, &doc);
+                    if let Some(blob) = enc.encode_quantized(&embed) {
+                        fv_ins.execute(params![fid, blob])?;
+                    }
+                    for (rowid, name) in nodes {
+                        if let Some(blob) = enc.encode_quantized(&name) {
+                            nv_ins.execute(params![rowid, fid, blob])?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if need_docs {
+        rebuild_vocab(&tx)?;
+        tx.execute("INSERT OR REPLACE INTO meta_kv VALUES('search_schema','2')", [])?;
+    }
+    if need_vecs || prev_fp.is_none() {
+        tx.execute(
+            "INSERT OR REPLACE INTO meta_kv VALUES('vec_model',?1)",
+            [&encoder_fp],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 /// Refresh before returning results so that reads never race a background rebuild.
 pub fn ensure_indexed(root: &Path, id: &str) -> Result<bool> {
     let root = validate(root, id)?;
     let new = status(id)?.is_none_or(|st| Path::new(&st.root) != root);
     if new || !verify(&root, id)?.fresh {
+        crate::telemetry::record_cache(crate::telemetry::CacheKind::GraphIndex, false);
         let report = index(&root, id, false)?;
         if report.stats.skipped > 0 {
             eprintln!("Index incomplete: {} skipped files", report.stats.skipped);
         }
+    } else if needs_search_backfill(id) {
+        crate::telemetry::record_cache(crate::telemetry::CacheKind::GraphIndex, false);
+        let _ = backfill_search_index(&root, id);
+    } else {
+        crate::telemetry::record_cache(crate::telemetry::CacheKind::GraphIndex, true);
     }
     Ok(new)
 }
@@ -337,6 +593,47 @@ pub fn ensure_fresh(root: &Path, id: &str) -> bool {
         }
         _ => false,
     }
+}
+
+pub fn sample_benchmark_data(
+    project_id: &str,
+    data_root: &Path,
+) -> Result<(Vec<(String, String)>, Vec<(String, String, String)>)> {
+    use sha2::{Digest, Sha256};
+    let hash = format!("{:x}", Sha256::digest(project_id.as_bytes()));
+    let db_path = data_root.join("graphs").join(format!("{hash}.sqlite"));
+    if !db_path.is_file() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let conn = read(&db_path)?;
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT n.name, f.path
+         FROM nodes n JOIN files f ON n.file = f.id
+         WHERE length(n.name) >= 5
+         ORDER BY f.path, n.line",
+    )?;
+    let nodes = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut tstmt = conn.prepare(
+        "SELECT DISTINCT c.dst, pf.path, tf.path
+         FROM calls c
+         JOIN files tf ON c.file = tf.id
+         JOIN nodes n ON lower(n.name) = lower(c.dst)
+         JOIN files pf ON n.file = pf.id
+         WHERE pf.path != tf.path AND length(c.dst) >= 5
+         LIMIT 200",
+    )?;
+    let test_edges = tstmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok((nodes, test_edges))
 }
 
 pub fn index(root: &Path, id: &str, force: bool) -> Result<Report> {

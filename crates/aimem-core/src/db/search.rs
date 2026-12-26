@@ -188,17 +188,72 @@ impl Database {
         opts: &SearchOptions,
     ) -> Result<SearchResult> {
         let mut result = self.lexical_search(query, project_id, limit, opts)?;
-        if result.memories.len() < limit {
-            if let Some(mut semantic) = crate::semantic::Query::new(query) {
-                let mut candidates = self.list_memories(project_id, 10000)?;
+        let trimmed = query.trim();
+        if trimmed.is_empty() || limit == 0 || (!result.relaxed && result.memories.len() >= limit) {
+            return Ok(result);
+        }
+        if let Some(mut semantic) = crate::semantic::Query::new(trimmed) {
+            if semantic.confidence >= 0.35 {
+                let mut candidates = self.list_memories(project_id, 500)?;
                 if project_id.is_some_and(|id| id != "global") {
-                    candidates.extend(self.list_memories(Some("global"), 10000)?);
+                    candidates.extend(self.list_memories(Some("global"), 500)?);
                 }
-                semantic.supplement(
-                    &mut result,
-                    candidates.iter().filter(|m| matches_filters(m, opts)),
-                    limit,
-                );
+                let mut seen_cand = HashSet::new();
+                candidates.retain(|m| matches_filters(m, opts) && seen_cand.insert(m.id.clone()));
+
+                let mut sem_hits: Vec<(f32, usize, Memory)> = candidates
+                    .into_iter()
+                    .filter_map(|m| {
+                        let (eff, strong) = semantic.memory_similarity(&m);
+                        (eff > 0.0).then_some((eff, strong, m))
+                    })
+                    .collect();
+                sem_hits.sort_by(|a, b| {
+                    b.0.total_cmp(&a.0).then_with(|| b.1.cmp(&a.1))
+                });
+                sem_hits.truncate((limit.saturating_mul(2)).min(20));
+
+                if result.memories.is_empty() {
+                    if !sem_hits.is_empty() {
+                        result.relaxed = true;
+                        result.memories = sem_hits
+                            .into_iter()
+                            .take(limit.min(8))
+                            .map(|(_, _, m)| m)
+                            .collect();
+                    }
+                } else if !result.relaxed {
+                    // Keep strict lexical hits first, append strong semantic extras up to limit.
+                    let mut existing: HashSet<String> =
+                        result.memories.iter().map(|m| m.id.clone()).collect();
+                    for (_, _, m) in sem_hits.into_iter().take(5) {
+                        if result.memories.len() >= limit {
+                            break;
+                        }
+                        if existing.insert(m.id.clone()) {
+                            result.memories.push(m);
+                        }
+                    }
+                } else if !sem_hits.is_empty() {
+                    // Fuse relaxed lexical and semantic hits with weighted Reciprocal Rank Fusion.
+                    let mut by_id: HashMap<String, Memory> = HashMap::new();
+                    let mut rrf: HashMap<String, f64> = HashMap::new();
+                    for (rank, m) in result.memories.into_iter().enumerate() {
+                        *rrf.entry(m.id.clone()).or_default() += 1.0 / (40.0 + rank as f64);
+                        by_id.insert(m.id.clone(), m);
+                    }
+                    for (rank, (_, _, m)) in sem_hits.into_iter().enumerate() {
+                        *rrf.entry(m.id.clone()).or_default() += 0.9 / (40.0 + rank as f64);
+                        by_id.entry(m.id.clone()).or_insert(m);
+                    }
+                    let mut fused: Vec<(f64, Memory)> = by_id
+                        .into_iter()
+                        .map(|(id, m)| (rrf.get(&id).copied().unwrap_or(0.0), m))
+                        .collect();
+                    fused.sort_by(|a, b| b.0.total_cmp(&a.0));
+                    fused.truncate(limit);
+                    result.memories = fused.into_iter().map(|(_, m)| m).collect();
+                }
             }
         }
         Ok(result)
@@ -226,11 +281,29 @@ impl Database {
 
         let custom_aliases = load_config().aliases;
         let tokens = crate::context::tokenize_with_aliases(trimmed, &custom_aliases);
+        let sig_tokens: Vec<String> = {
+            let filtered: Vec<String> = tokens
+                .iter()
+                .filter(|t| !crate::text::is_noise_token(t))
+                .cloned()
+                .collect();
+            if filtered.is_empty() {
+                tokens.clone()
+            } else {
+                filtered
+            }
+        };
         let total_terms = tokens.len();
+        let ws_terms = trimmed.split_whitespace().count();
+        let min_hits = if ws_terms == 1 && sig_tokens.len() > 2 {
+            min_relaxed_hits(sig_tokens.len())
+        } else {
+            min_relaxed_hits(ws_terms)
+        };
         let fetch_limit = (limit.saturating_mul(4)).max(40) as i64;
 
         // Stage 1: strict FTS5 AND with weighted bm25(content=1.0, tags=2.5, kind=0.5)
-        let fts_and = build_fts_query_from_tokens(&tokens, " AND ", &custom_aliases);
+        let fts_and = build_fts_query_from_tokens(&sig_tokens, " AND ", &custom_aliases, false);
         if !fts_and.is_empty() {
             let mut rows = self.run_fts_query(&fts_and, project_id, trimmed, fetch_limit)?;
             rows.retain(|m| matches_filters(m, opts));
@@ -245,29 +318,30 @@ impl Database {
             }
         }
 
-        // Stage 2: relaxed FTS5 OR when multi-term AND yielded nothing
-        if tokens.len() > 1 {
-            let fts_or = build_fts_query_from_tokens(&tokens, " OR ", &custom_aliases);
+        // Stage 2: relaxed FTS5 OR (with secondary stemming) gated by minimum term coverage
+        if sig_tokens.len() > 1 {
+            let fts_or = build_fts_query_from_tokens(&sig_tokens, " OR ", &custom_aliases, true);
             if !fts_or.is_empty() {
                 let mut rows = self.run_fts_query(&fts_or, project_id, trimmed, fetch_limit)?;
                 rows.retain(|m| matches_filters(m, opts));
-                if !rows.is_empty() {
-                    let mut max_hits = 0usize;
-                    rows.sort_by_cached_key(|m| {
-                        let (score, hits) = crate::context::score_memory_with_aliases(
-                            m,
+                let mut scored: Vec<(usize, i32, Memory)> = rows
+                    .into_iter()
+                    .filter_map(|m| {
+                        let (score, hits) = score_with_stems(
+                            &m,
                             trimmed,
-                            &tokens,
-                            &[],
-                            None,
+                            &sig_tokens,
                             &custom_aliases,
                         );
-                        max_hits = max_hits.max(hits);
-                        std::cmp::Reverse((hits, score))
-                    });
-                    rows.truncate(limit);
+                        (hits >= min_hits).then_some((hits, score, m))
+                    })
+                    .collect();
+                if !scored.is_empty() {
+                    let max_hits = scored.iter().map(|(h, _, _)| *h).max().unwrap_or(0);
+                    scored.sort_by_key(|(hits, score, _)| std::cmp::Reverse((*hits, *score)));
+                    scored.truncate(limit);
                     return Ok(SearchResult {
-                        memories: rows,
+                        memories: scored.into_iter().map(|(_, _, m)| m).collect(),
                         relaxed: true,
                         matched_terms: max_hits.min(total_terms),
                         total_terms,
@@ -289,35 +363,83 @@ impl Database {
             });
         }
 
-        // Stage 4: per-token LIKE fallback for substrings inside identifiers/punctuation
-        if !tokens.is_empty() {
+        // Stage 4: per-token LIKE fallback gated by minimum term coverage
+        if !sig_tokens.is_empty() {
             let mut seen = HashSet::new();
             let mut merged = Vec::new();
-            for tok in &tokens {
+            for tok in &sig_tokens {
                 for m in self.run_like_query(tok, project_id, fetch_limit)? {
                     if matches_filters(&m, opts) && seen.insert(m.id.clone()) {
                         merged.push(m);
                     }
                 }
             }
-            if !merged.is_empty() {
-                let mut max_hits = 0usize;
-                merged.sort_by_cached_key(|m| {
-                    let (score, hits) = crate::context::score_memory_with_aliases(
-                        m,
-                        trimmed,
-                        &tokens,
-                        &[],
-                        None,
-                        &custom_aliases,
-                    );
-                    max_hits = max_hits.max(hits);
-                    std::cmp::Reverse((hits, score))
-                });
-                merged.truncate(limit);
+            let mut scored: Vec<(usize, i32, Memory)> = merged
+                .into_iter()
+                .filter_map(|m| {
+                    let (score, hits) =
+                        score_with_stems(&m, trimmed, &sig_tokens, &custom_aliases);
+                    (hits >= min_hits).then_some((hits, score, m))
+                })
+                .collect();
+            if !scored.is_empty() {
+                let max_hits = scored.iter().map(|(h, _, _)| *h).max().unwrap_or(0);
+                scored.sort_by_key(|(hits, score, _)| std::cmp::Reverse((*hits, *score)));
+                scored.truncate(limit);
                 return Ok(SearchResult {
-                    memories: merged,
-                    relaxed: tokens.len() > 1,
+                    memories: scored.into_iter().map(|(_, _, m)| m).collect(),
+                    relaxed: sig_tokens.len() > 1,
+                    matched_terms: max_hits.min(total_terms),
+                    total_terms,
+                });
+            }
+        }
+
+        // Stage 5: bounded Damerau-Levenshtein typo recovery when lexical stages found nothing
+        let typo_terms: Vec<&str> = sig_tokens
+            .iter()
+            .map(String::as_str)
+            .filter(|t| t.chars().count() >= 4)
+            .collect();
+        if !typo_terms.is_empty() {
+            let mut candidates = self.list_memories(project_id, 1000)?;
+            if project_id.is_some_and(|id| id != "global") {
+                candidates.extend(self.list_memories(Some("global"), 1000)?);
+            }
+            let mut seen = HashSet::new();
+            let mut scored: Vec<(usize, Memory)> = Vec::new();
+            for m in candidates {
+                if !matches_filters(&m, opts) || !seen.insert(m.id.clone()) {
+                    continue;
+                }
+                let doc_words: HashSet<String> = format!("{} {}", m.content, m.tags)
+                    .to_lowercase()
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|w| w.chars().count() >= 4)
+                    .map(str::to_string)
+                    .collect();
+                let mut hits = 0usize;
+                for tok in &typo_terms {
+                    let max_d = if tok.chars().count() >= 7 { 2 } else { 1 };
+                    if doc_words.contains(*tok)
+                        || doc_words
+                            .iter()
+                            .any(|w| crate::text::damerau_levenshtein(tok, w, max_d).is_some())
+                    {
+                        hits += 1;
+                    }
+                }
+                if hits >= min_relaxed_hits(typo_terms.len()) {
+                    scored.push((hits, m));
+                }
+            }
+            if !scored.is_empty() {
+                let max_hits = scored.iter().map(|(h, _)| *h).max().unwrap_or(0);
+                scored.sort_by_key(|(h, _)| std::cmp::Reverse(*h));
+                scored.truncate(limit);
+                return Ok(SearchResult {
+                    memories: scored.into_iter().map(|(_, m)| m).collect(),
+                    relaxed: true,
                     matched_terms: max_hits.min(total_terms),
                     total_terms,
                 });
@@ -393,24 +515,68 @@ impl Database {
     }
 }
 
+fn min_relaxed_hits(total: usize) -> usize {
+    if total <= 2 {
+        1
+    } else {
+        (total * 2).div_ceil(5).max(2)
+    }
+}
+
+fn score_with_stems(
+    m: &Memory,
+    trimmed: &str,
+    tokens: &[String],
+    custom_aliases: &HashMap<String, String>,
+) -> (i32, usize) {
+    let (mut score, mut hits) = crate::context::score_memory_with_aliases(
+        m,
+        trimmed,
+        tokens,
+        &[],
+        None,
+        custom_aliases,
+    );
+    let text = format!("{} {}", m.content.to_lowercase(), m.tags.to_lowercase());
+    let mut stem_hits = 0usize;
+    for tok in tokens {
+        if text.contains(tok.as_str()) {
+            continue;
+        }
+        if let Some(stem) = crate::text::stem_prefix(tok) {
+            if text.contains(&stem) {
+                stem_hits += 1;
+                score += 6;
+            }
+        }
+    }
+    hits += stem_hits;
+    (score, hits)
+}
+
 fn build_fts_query_from_tokens(
     tokens: &[String],
     joiner: &str,
     custom: &HashMap<String, String>,
+    include_stems: bool,
 ) -> String {
     tokens
         .iter()
         .filter(|s| s.chars().any(char::is_alphanumeric))
         .map(|s| {
             let term = format!("\"{}\"*", s.replace('"', "\"\""));
-            let aliases = crate::context::expand_aliases(s, custom);
-            if aliases.is_empty() {
-                term
-            } else {
-                let mut parts = vec![term];
-                for a in aliases {
-                    parts.push(format!("\"{}\"*", a.replace('"', "\"\"")));
+            let mut parts = vec![term];
+            if include_stems {
+                if let Some(stem) = crate::text::stem_prefix(s) {
+                    parts.push(format!("\"{}\"*", stem.replace('"', "\"\"")));
                 }
+            }
+            for a in crate::context::expand_aliases(s, custom) {
+                parts.push(format!("\"{}\"*", a.replace('"', "\"\"")));
+            }
+            if parts.len() == 1 {
+                parts.pop().unwrap()
+            } else {
                 format!("({})", parts.join(" OR "))
             }
         })

@@ -492,3 +492,292 @@ fn rare_literals_outrank_repeated_prefixes() {
         "{result}"
     );
 }
+
+#[test]
+fn telemetry_stats_task_json_and_opt_out() {
+    let repo = Repo::new();
+    repo.write(
+        "src/ledger.py",
+        "def reconcile_accounts(entries):\n    return sum(entries)\n",
+    );
+    repo.write(
+        "tests/test_ledger.py",
+        "from src.ledger import reconcile_accounts\n\ndef test_reconcile():\n    assert reconcile_accounts([1, 2]) == 3\n",
+    );
+    repo.commit();
+
+    let added = repo.ok(&[
+        "add",
+        "Ledger reconciliation must remain idempotent.",
+        "--kind",
+        "arch",
+    ]);
+    let mem_id = added.split_whitespace().nth(2).unwrap_or("").to_string();
+    repo.ok(&["code", "index"]);
+    repo.ok(&["code", "tree"]);
+    repo.ok(&["context"]);
+    repo.ok(&["search", "ledger reconciliation", "--project-only"]);
+
+    let task_json = repo.json(&[
+        "task",
+        "reconcile accounts",
+        "--cwd",
+        &repo.root().to_string_lossy(),
+        "--json",
+    ]);
+    assert_eq!(task_json["query"], "reconcile accounts");
+    assert!(task_json["tokens"].as_u64().unwrap() > 0);
+    assert!(task_json["timings_ms"]["total"].is_u64());
+    assert!(task_json["code"].as_array().unwrap().iter().any(|v| v.as_str().unwrap_or("").contains("reconcile_accounts")));
+    assert!(task_json["rendered"].as_str().unwrap().contains("## Code"));
+
+    if !mem_id.is_empty() {
+        let short = mem_id.trim_matches(|c: char| !c.is_alphanumeric());
+        if short.len() >= 6 {
+            let _ = repo.call(&[
+                "memory",
+                "feedback",
+                short,
+                "--agent",
+                "tester",
+                "--helpful",
+            ]);
+        }
+    }
+
+    let tel_db = repo.0.join("data").join("telemetry.db");
+    assert!(tel_db.is_file(), "telemetry.db should be created separately from memory.db");
+
+    let stats_json = repo.json(&["stats", "--today", "--json"]);
+    assert_eq!(stats_json["window"], "today");
+    assert!(stats_json["total_calls"].as_u64().unwrap() >= 4);
+    assert!(stats_json["total_cache_hits"].as_u64().unwrap() >= 1);
+    let cmds = stats_json["commands"].as_array().unwrap();
+    assert!(cmds.iter().any(|c| c["command"] == "task"));
+    assert!(cmds.iter().any(|c| c["command"] == "context"));
+    assert!(cmds.iter().any(|c| c["command"] == "search"));
+    assert!(cmds.iter().any(|c| c["command"] == "code.tree"));
+
+    let before_calls = stats_json["total_calls"].as_u64().unwrap();
+    let suppressed = Command::new(env!("CARGO_BIN_EXE_aimem"))
+        .current_dir(repo.root())
+        .env("AIMEM_DATA_DIR", repo.0.join("data"))
+        .env("AIMEM_NO_TELEMETRY", "1")
+        .env_remove("AIMEM_INBOX_DIR")
+        .args(["search", "ledger", "--project-only"])
+        .output()
+        .unwrap();
+    assert!(suppressed.status.success());
+    let stats_after = repo.json(&["stats", "--today", "--json"]);
+    assert_eq!(stats_after["total_calls"].as_u64().unwrap(), before_calls);
+
+    let text = repo.ok(&["stats", "--today"]);
+    assert!(text.contains("AI Memory Stats (today"), "{text}");
+}
+
+#[test]
+fn benchmark_auto_generate_suite_and_compare() {
+    let repo = Repo::new();
+    repo.write(
+        "src/inventory.py",
+        "def sync_warehouse_stock(items):\n    return len(items)\n\ndef calculate_reorder_point(rate, days):\n    return rate * days\n",
+    );
+    repo.write(
+        "src/auth.py",
+        "def refresh_session_token(tok):\n    return tok\n\ndef revoke_expired_sessions(xs):\n    return xs\n",
+    );
+    repo.write(
+        "tests/test_inventory.py",
+        "from src.inventory import sync_warehouse_stock\n\ndef test_sync():\n    assert sync_warehouse_stock([1]) == 1\n",
+    );
+    repo.commit();
+
+    let suite_path = repo.0.join("suite.json");
+    let baseline_path = repo.0.join("baseline.json");
+    let regressed_path = repo.0.join("regressed.json");
+
+    let run = repo.json(&[
+        "benchmark",
+        "--repo",
+        &repo.root().to_string_lossy(),
+        "--auto-generate",
+        "10",
+        "--export-suite",
+        &suite_path.to_string_lossy(),
+        "--out",
+        &baseline_path.to_string_lossy(),
+        "--warmup",
+        "0",
+        "--model",
+        "off",
+        "--json",
+    ]);
+    assert!(suite_path.is_file());
+    assert!(baseline_path.is_file());
+    assert!(run["summary"]["total_cases"].as_u64().unwrap() >= 6);
+    assert!(run["summary"]["retrieval_cases"].as_u64().unwrap() >= 1);
+
+    // Re-run from exported suite and compare against identical baseline.
+    let cmp_ok = repo.json(&[
+        "benchmark",
+        "--suite",
+        &suite_path.to_string_lossy(),
+        "--compare",
+        &baseline_path.to_string_lossy(),
+        "--warmup",
+        "0",
+        "--model",
+        "off",
+        "--json",
+    ]);
+    assert!(cmp_ok["report"]["summary"]["total_cases"].as_u64().unwrap() >= 6);
+    assert!(cmp_ok["comparison"]["deltas"].is_array());
+
+    // Offline self-comparison must pass with zero regressions.
+    let self_cmp = repo.json(&[
+        "benchmark",
+        "--compare",
+        &baseline_path.to_string_lossy(),
+        "--candidate",
+        &baseline_path.to_string_lossy(),
+        "--fail-on-regression",
+        "--json",
+    ]);
+    assert_eq!(self_cmp["has_regression"], false);
+
+    // Synthetic regressed report must fail with --fail-on-regression.
+    let mut regressed: Value = serde_json::from_str(&fs::read_to_string(&baseline_path).unwrap()).unwrap();
+    regressed["summary"]["hit_at_1"] = serde_json::json!(0.0);
+    regressed["summary"]["mrr"] = serde_json::json!(0.0);
+    regressed["summary"]["task_tokens_avg"] = serde_json::json!(9999.0);
+    fs::write(&regressed_path, serde_json::to_string_pretty(&regressed).unwrap()).unwrap();
+
+    let fail_out = repo.call(&[
+        "benchmark",
+        "--compare",
+        &baseline_path.to_string_lossy(),
+        "--candidate",
+        &regressed_path.to_string_lossy(),
+        "--fail-on-regression",
+    ]);
+    assert!(!fail_out.status.success(), "expected regression exit error: {fail_out:?}");
+}
+
+#[test]
+fn typo_tolerance_doc_search_and_negative_rejection() {
+    let repo = Repo::new();
+    repo.write(
+        "src/billing.py",
+        "\"\"\"Handle invoice reconciliation and settlement rollbacks.\"\"\"\ndef execute_batch(rows):\n    return len(rows)\n",
+    );
+    repo.write(
+        "src/scheduler.ts",
+        "// Calendar recurrence exception handling for deleted occurrences\nexport function expandSeries(items: string[]) { return items; }\n",
+    );
+    repo.commit();
+    repo.ok(&[
+        "add",
+        "Recurring calendar events store a single parent row and handle exceptions separately.",
+        "--kind",
+        "arch",
+    ]);
+    repo.ok(&["code", "index"]);
+
+    // Typo recovery in both code task and memory search (no hardcoding).
+    let typo_task = repo.ok(&["task", "reconciliaton settlement"]);
+    assert!(
+        typo_task.contains("billing.py"),
+        "expected billing.py from docstring + typo: {typo_task}"
+    );
+    let typo_mem = repo.json(&["search", "calender recurrense", "--project-only", "--json"]);
+    assert!(
+        !typo_mem["items"].as_array().unwrap().is_empty(),
+        "expected typo-recovered memory: {typo_mem}"
+    );
+
+    // Generic function name found strictly via its comment/docstring.
+    let doc_task = repo.ok(&["task", "settlement rollbacks invoice"]);
+    assert!(doc_task.contains("billing.py"), "{doc_task}");
+
+    // Negative/gibberish queries with digits & generic suffix must return zero false positives.
+    let neg = repo.json(&[
+        "search",
+        "zzqqxx_nonexistent_token_0_0_flux",
+        "--project-only",
+        "--json",
+    ]);
+    assert!(
+        neg["items"].as_array().unwrap().is_empty(),
+        "expected 0 false positives on gibberish query, got: {neg}"
+    );
+}
+
+#[test]
+fn swappable_64dim_model_works_with_preindexed_vectors() {
+    let repo = Repo::new();
+    repo.write(
+        "src/archive.py",
+        "def compress_stream(data):\n    return data\n\ndef paint_canvas(x):\n    return x\n",
+    );
+    repo.commit();
+
+    let model_dir = repo.0.join("model64");
+    fs::create_dir_all(&model_dir).unwrap();
+    let vocab = serde_json::json!({
+        "model": {
+            "vocab": [
+                ["▁архив", -1.0],
+                ["▁compress", -1.0],
+                ["▁stream", -1.0],
+                ["▁paint", -1.0],
+                ["▁canvas", -1.0]
+            ]
+        }
+    });
+    fs::write(model_dir.join("tokenizer.json"), vocab.to_string()).unwrap();
+    let header = serde_json::json!({
+        "embeddings": {"dtype": "F32", "shape": [5, 64], "data_offsets": [0, 1280]}
+    })
+    .to_string();
+    let mut data = (header.len() as u64).to_le_bytes().to_vec();
+    data.extend(header.as_bytes());
+    for axis in [0usize, 0, 0, 1, 1] {
+        let mut row = vec![0.0f32; 64];
+        row[axis] = 1.0;
+        for v in row {
+            data.extend(v.to_le_bytes());
+        }
+    }
+    fs::write(model_dir.join("model.safetensors"), &data).unwrap();
+
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_aimem"))
+            .current_dir(repo.root())
+            .env("AIMEM_DATA_DIR", repo.0.join("data"))
+            .env("AIMEM_MODEL_DIR", &model_dir)
+            .env_remove("AIMEM_INBOX_DIR")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    run(&[
+        "add",
+        "First unrelated startup paragraph. Second note explains archive compression pipeline. Third note about UI icons.",
+        "--kind",
+        "arch",
+    ]);
+    run(&["code", "index"]);
+    let task = run(&["task", "архив"]);
+    assert!(
+        task.contains("compress_stream"),
+        "expected 64-dim pre-indexed vector hit: {task}"
+    );
+    let mem = run(&["search", "архив", "--project-only"]);
+    assert!(
+        mem.contains("compression pipeline"),
+        "expected chunked cross-lingual memory hit: {mem}"
+    );
+}

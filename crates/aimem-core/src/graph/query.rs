@@ -576,9 +576,11 @@ pub fn tree(id: &str) -> Result<ProjectTree> {
         |r| r.get::<_, String>(0),
     ) {
         if let Ok(cached) = serde_json::from_str::<ProjectTree>(&raw) {
+            crate::telemetry::record_cache(crate::telemetry::CacheKind::TreeCache, true);
             return Ok(cached);
         }
     }
+    crate::telemetry::record_cache(crate::telemetry::CacheKind::TreeCache, false);
     build_tree(&tx)
 }
 

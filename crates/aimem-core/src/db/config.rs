@@ -36,6 +36,8 @@ pub struct AppConfig {
     pub aliases: HashMap<String, String>,
     #[serde(default)]
     pub last_consolidated_at: Option<String>,
+    #[serde(default)]
+    pub model_dir: Option<String>,
     #[serde(skip)]
     pub loaded_hash: Option<Vec<u8>>,
 }
@@ -64,6 +66,7 @@ impl Default for AppConfig {
             context_links: HashMap::new(),
             aliases: HashMap::new(),
             last_consolidated_at: None,
+            model_dir: None,
             loaded_hash: None,
         }
     }

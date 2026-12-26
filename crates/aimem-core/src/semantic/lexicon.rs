@@ -33,10 +33,12 @@ impl Lexicon {
                     && data[8..40] == key[..]
                     && data[40..HEADER] == Sha256::digest(&data[HEADER..])[..]
                 {
+                    crate::telemetry::record_cache(crate::telemetry::CacheKind::LexiconCache, true);
                     return Some(Self { data, slots, rows });
                 }
             }
         }
+        crate::telemetry::record_cache(crate::telemetry::CacheKind::LexiconCache, false);
         let tokenizer: Tokenizer = serde_json::from_slice(&source).ok()?;
         if tokenizer.model.vocab.len() != rows {
             return None;

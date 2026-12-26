@@ -17,14 +17,108 @@ struct Concept {
     literals: HashMap<String, Vec<u32>>,
 }
 
-// Use the local corpus, including comments and docstrings. Rare matches carry more weight.
-fn concepts(root: &Path, query: &str) -> Vec<Concept> {
+struct VocabInfo {
+    file_count: usize,
+    dfs: HashMap<String, usize>,
+    has_vocab: bool,
+}
+
+fn load_vocab(c: &Connection, terms: &[String]) -> VocabInfo {
+    let file_count = c
+        .query_row("SELECT count(*) FROM files", [], |r| r.get::<_, usize>(0))
+        .unwrap_or(0);
+    let has_vocab = c
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='vocab')
+             AND EXISTS(SELECT 1 FROM vocab LIMIT 1)",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(false);
+    let mut dfs = HashMap::new();
+    if has_vocab {
+        if let Ok(mut stmt) = c.prepare_cached("SELECT df FROM vocab WHERE term = ?1") {
+            for t in terms {
+                if let Ok(df) = stmt.query_row([t], |r| r.get::<_, usize>(0)) {
+                    dfs.insert(t.clone(), df);
+                }
+            }
+        }
+    }
+    VocabInfo {
+        file_count,
+        dfs,
+        has_vocab,
+    }
+}
+
+fn recover_typo(c: &Connection, term: &str) -> Option<String> {
+    if !term.is_ascii() {
+        return None;
+    }
+    let len = term.chars().count();
+    if len < 4 {
+        return None;
+    }
+    let first = term.chars().next()?.to_string();
+    let max_dist = if len >= 7 { 2 } else { 1 };
+    let lo = len.saturating_sub(max_dist) as i64;
+    let hi = (len + max_dist) as i64;
+    let mut stmt = c
+        .prepare_cached(
+            "SELECT term, df FROM vocab
+             WHERE length(term) BETWEEN ?1 AND ?2 AND substr(term, 1, 1) = ?3
+             ORDER BY df DESC LIMIT 250",
+        )
+        .ok()?;
+    let rows = stmt
+        .query_map(params![lo, hi, first], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, usize>(1)?))
+        })
+        .ok()?;
+    let mut best: Option<(usize, usize, String)> = None;
+    for row in rows.flatten() {
+        let (cand, df) = row;
+        if let Some(d) = crate::text::damerau_levenshtein(term, &cand, max_dist) {
+            let take = match &best {
+                None => true,
+                Some((bd, bdf, _)) => d < *bd || (d == *bd && df > *bdf),
+            };
+            if take {
+                best = Some((d, df, cand));
+            }
+        }
+    }
+    best.map(|(_, _, w)| w)
+}
+
+fn build_concepts(c: &Connection, root: &Path, query: &str) -> (Vec<Concept>, VocabInfo) {
     let custom = crate::db::load_config().aliases;
-    let mut groups: Vec<_> = tokenize_with_aliases(query, &custom)
+    let raw_terms = tokenize_with_aliases(query, &custom);
+    let vocab = load_vocab(c, &raw_terms);
+
+    let mut groups: Vec<_> = raw_terms
         .into_iter()
         .map(|term| {
             let mut aliases = expand_aliases(&term, &custom);
-            aliases.insert(0, term);
+            aliases.insert(0, term.clone());
+            if let Some(stem) = crate::text::stem_prefix(&term) {
+                if !aliases.contains(&stem) {
+                    aliases.push(stem);
+                }
+            }
+            if vocab.has_vocab
+                && vocab.dfs.len() < 2
+                && !vocab.dfs.contains_key(&term)
+                && term.is_ascii()
+                && term.chars().count() >= 4
+            {
+                if let Some(fixed) = recover_typo(c, &term) {
+                    if !aliases.contains(&fixed) {
+                        aliases.push(fixed);
+                    }
+                }
+            }
             Concept {
                 aliases,
                 evidence: HashMap::new(),
@@ -33,6 +127,7 @@ fn concepts(root: &Path, query: &str) -> Vec<Concept> {
             }
         })
         .collect();
+
     let prefixes: Vec<String> = groups
         .iter()
         .map(|group| {
@@ -51,15 +146,38 @@ fn concepts(root: &Path, query: &str) -> Vec<Concept> {
                 .collect()
         })
         .collect();
-    let needles: Vec<_> = prefixes
+
+    let mut ranked_needles: Vec<(usize, &str)> = prefixes
         .iter()
-        .map(String::as_str)
-        .filter(|s| !s.is_empty())
+        .zip(&groups)
+        .filter(|(p, _)| !p.is_empty())
+        .map(|(p, g)| {
+            let df = vocab.dfs.get(&g.aliases[0]).copied().unwrap_or(0);
+            (df, p.as_str())
+        })
         .collect();
-    let paths = engine::matching_any(root, &needles);
-    if paths.len() > 512 {
-        return groups;
+    ranked_needles.sort_by_key(|(df, _)| *df);
+
+    // Only grep rare needles; let files_fts + pre-indexed vectors handle broad matches.
+    let active_needles: Vec<&str> = ranked_needles
+        .iter()
+        .filter(|(df, _)| !vocab.has_vocab || *df <= 32)
+        .map(|(_, s)| *s)
+        .collect();
+
+    let paths = if active_needles.is_empty() {
+        Vec::new()
+    } else {
+        engine::matching_any(root, &active_needles)
+    };
+
+    if paths.len() > 64 && vocab.has_vocab {
+        return (groups, vocab);
     }
+    if paths.len() > 512 {
+        return (groups, vocab);
+    }
+
     for path in paths {
         if stamp(root, &path).is_none() {
             continue;
@@ -119,7 +237,107 @@ fn concepts(root: &Path, query: &str) -> Vec<Concept> {
             *weight += rarity;
         }
     }
-    groups
+    (groups, vocab)
+}
+
+fn build_files_fts_scores(c: &Connection, concepts: &[Concept]) -> HashMap<i64, i32> {
+    let mut scores = HashMap::new();
+    let has_fts = c
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='files_fts')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(false);
+    if !has_fts || concepts.is_empty() {
+        return scores;
+    }
+
+    let clauses: Vec<String> = concepts
+        .iter()
+        .filter(|g| !crate::text::is_noise_token(&g.aliases[0]))
+        .map(|g| {
+            let mut parts: Vec<String> = Vec::new();
+            for a in g.aliases.iter().take(4) {
+                if a.chars().any(char::is_alphanumeric) {
+                    parts.push(format!("\"{}\"*", a.replace('"', "\"\"")));
+                }
+            }
+            if parts.len() == 1 {
+                parts.pop().unwrap()
+            } else {
+                format!("({})", parts.join(" OR "))
+            }
+        })
+        .collect();
+    if clauses.is_empty() {
+        return scores;
+    }
+
+    let run_query = |q: &str, bonus: i32, map: &mut HashMap<i64, i32>| {
+        if let Ok(mut stmt) = c.prepare_cached(
+            "SELECT file_id, bm25(files_fts, 3.0, 2.0, 1.2)
+             FROM files_fts
+             WHERE files_fts MATCH ?1
+             ORDER BY bm25(files_fts, 3.0, 2.0, 1.2)
+             LIMIT 80",
+        ) {
+            if let Ok(rows) = stmt.query_map([q], |r| Ok(r.get::<_, i64>(0)?)) {
+                for (rank, fid) in rows.flatten().enumerate() {
+                    let rrf = ((bonus as f32) * 35.0 / (25.0 + rank as f32)).round() as i32;
+                    let slot = map.entry(fid).or_default();
+                    *slot = (*slot).max(rrf);
+                }
+            }
+        }
+    };
+
+    if clauses.len() > 1 {
+        let and_q = clauses.join(" AND ");
+        run_query(&and_q, 42, &mut scores);
+    }
+    let or_q = clauses.join(" OR ");
+    run_query(&or_q, 20, &mut scores);
+    scores
+}
+
+fn load_preindexed_vectors(
+    c: &Connection,
+    model: &crate::semantic::Query,
+) -> Option<(HashMap<i64, f32>, HashMap<i64, f32>)> {
+    let stored_fp: String = c
+        .query_row("SELECT value FROM meta_kv WHERE key='vec_model'", [], |r| {
+            r.get(0)
+        })
+        .ok()?;
+    if stored_fp != model.fingerprint() {
+        return None;
+    }
+    let qv = model.query_vector();
+    let mut file_sims = HashMap::new();
+    {
+        let mut stmt = c.prepare_cached("SELECT file, vec FROM file_vecs").ok()?;
+        let mut rows = stmt.query([]).ok()?;
+        while let Ok(Some(r)) = rows.next() {
+            let id: i64 = r.get(0).ok()?;
+            let blob = r.get_ref(1).ok()?.as_blob().ok()?;
+            file_sims.insert(id, crate::semantic::dot_quantized(qv, blob));
+        }
+    }
+    if file_sims.is_empty() {
+        return None;
+    }
+    let mut node_sims = HashMap::new();
+    {
+        let mut stmt = c.prepare_cached("SELECT node_rowid, vec FROM node_vecs").ok()?;
+        let mut rows = stmt.query([]).ok()?;
+        while let Ok(Some(r)) = rows.next() {
+            let id: i64 = r.get(0).ok()?;
+            let blob = r.get_ref(1).ok()?.as_blob().ok()?;
+            node_sims.insert(id, crate::semantic::dot_quantized(qv, blob));
+        }
+    }
+    Some((file_sims, node_sims))
 }
 
 fn strength(text: &str, terms: &[String]) -> i32 {
@@ -159,29 +377,38 @@ struct Hit {
 fn candidates(
     c: &Connection,
     concepts: &[Concept],
+    vocab: &VocabInfo,
+    fts_scores: &HashMap<i64, i32>,
     literal: &str,
     ambiguous: &HashSet<String>,
 ) -> Result<Vec<Hit>> {
-    let mut semantic = crate::semantic::Query::new(literal);
+    let mut semantic = crate::semantic::Query::new(literal).filter(|q| q.confidence >= 0.35);
+    let preindexed = semantic
+        .as_ref()
+        .and_then(|model| load_preindexed_vectors(c, model));
     let mut file_similarity = HashMap::new();
     let mut scores = HashMap::new();
     let mut next_line = HashMap::new();
     let mut stmt = c.prepare(
-        "SELECT path,name,line FROM nodes JOIN files ON nodes.file=files.id ORDER BY path,line DESC,name",
+        "SELECT f.id, f.path, n.rowid, n.name, n.line
+         FROM nodes n JOIN files f ON n.file = f.id
+         ORDER BY f.path, n.line DESC, n.name",
     )?;
     let rows = stmt.query_map([], |r| {
         Ok((
-            r.get::<_, String>(0)?,
+            r.get::<_, i64>(0)?,
             r.get::<_, String>(1)?,
-            r.get::<_, u32>(2)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, u32>(4)?,
         ))
     })?;
-    let file_count = c.query_row("SELECT count(*) FROM files", [], |row| {
-        row.get::<_, usize>(0)
-    })?;
+    let file_count = vocab.file_count;
     let mut hits = Vec::new();
+    let mut cov_candidates: Vec<usize> = Vec::new();
+
     for row in rows {
-        let (file, name, line) = row?;
+        let (file_id, file, node_rowid, name, line) = row?;
         // The index stores starts only. Stop at the next definition in this file.
         let end = next_line.insert(file.clone(), line).unwrap_or(u32::MAX);
         let path_scores = scores.entry(file.clone()).or_insert_with(|| {
@@ -229,11 +456,25 @@ fn candidates(
                 score = start_score + ((score - start_score) as f32 / (1. + fraction * 4.)) as i32;
             }
         }
-        if lower == literal || file.eq_ignore_ascii_case(literal) {
-            score += 200
+        if let Some(&fts_bonus) = fts_scores.get(&file_id) {
+            score += fts_bonus;
         }
-        if let Some(model) = semantic.as_mut() {
-            let (path, parts) = file_similarity.entry(file.clone()).or_insert_with(|| {
+        let exact_literal = lower == literal || file.eq_ignore_ascii_case(literal);
+        if exact_literal {
+            score += 200;
+        }
+        if let Some((ref fvecs, ref nvecs)) = preindexed {
+            let p_sim = fvecs.get(&file_id).copied().unwrap_or(0.0);
+            let s_sim = nvecs.get(&node_rowid).copied().unwrap_or(0.0);
+            let sim = (s_sim * 0.72 + p_sim * 0.28).max(p_sim * 0.88);
+            if sim >= 0.33 {
+                score += ((sim - 0.25) * 210.) as i32;
+                cov_candidates.push(hits.len());
+            } else if score > 0 && p_sim >= 0.25 {
+                cov_candidates.push(hits.len());
+            }
+        } else if let Some(model) = semantic.as_mut() {
+            let (path_sim, parts) = file_similarity.entry(file.clone()).or_insert_with(|| {
                 let path = Path::new(&file).with_extension("");
                 let parts: Vec<_> = path
                     .iter()
@@ -244,24 +485,25 @@ fn candidates(
                 let label = parts.join(" ");
                 (model.similarity(&label), model.coverage(&label, Vec::new()))
             });
-            let symbol = model.similarity(&name);
-            let similarity = (symbol * 0.75 + *path * 0.25).max(*path * 0.85);
-            let coverage = model.coverage(&name, parts.clone());
-            let matching: Vec<_> = coverage
-                .iter()
-                .copied()
-                .filter(|value| *value >= 0.4)
-                .collect();
+            let symbol_sim = model.similarity(&name);
+            let similarity = (symbol_sim * 0.75 + *path_sim * 0.25).max(*path_sim * 0.85);
+            let cov = model.coverage(&name, parts.clone());
+            let matching: Vec<_> = cov.iter().copied().filter(|value| *value >= 0.4).collect();
             if matching.len() >= 2 {
-                score += (matching.iter().sum::<f32>() * 100. / coverage.len() as f32) as i32;
+                score += (matching.iter().sum::<f32>() * 100. / cov.len() as f32) as i32;
             }
             if similarity >= 0.33 {
                 score += ((similarity - 0.25) * 210.) as i32;
             }
         }
         score += coverage * 18;
-        if ambiguous.contains(&lower.to_ascii_lowercase()) {
-            score -= 5
+        if !exact_literal {
+            if ambiguous.contains(&lower.to_ascii_lowercase()) {
+                score -= 10;
+            }
+            if lower.len() <= 3 {
+                score -= 10;
+            }
         }
         let test = query::is_test_path(&file);
         hits.push(Hit {
@@ -272,6 +514,39 @@ fn candidates(
             test,
         });
     }
+
+    // Apply late-interaction term coverage only to the top candidates on the pre-indexed fast path.
+    if preindexed.is_some() {
+        if let Some(model) = semantic.as_mut() {
+            cov_candidates.sort_by_key(|&i| std::cmp::Reverse(hits[i].score));
+            cov_candidates.truncate(120);
+            let mut path_parts_cache: HashMap<String, Vec<f32>> = HashMap::new();
+            for idx in cov_candidates {
+                let hit = &mut hits[idx];
+                let parts = path_parts_cache
+                    .entry(hit.file.clone())
+                    .or_insert_with(|| {
+                        let path = Path::new(&hit.file).with_extension("");
+                        let label = path
+                            .iter()
+                            .rev()
+                            .take(3)
+                            .filter_map(|s| s.to_str())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        model.ensure_words_cached(&label);
+                        model.coverage(&label, Vec::new())
+                    });
+                model.ensure_words_cached(&hit.name);
+                let cov = model.coverage(&hit.name, parts.clone());
+                let matching: Vec<_> = cov.iter().copied().filter(|v| *v >= 0.4).collect();
+                if matching.len() >= 2 {
+                    hit.score += (matching.iter().sum::<f32>() * 100. / cov.len() as f32) as i32;
+                }
+            }
+        }
+    }
+
     hits.sort_by_key(|h| (std::cmp::Reverse(h.score), h.line));
     Ok(hits)
 }
@@ -355,6 +630,52 @@ fn test_evidence(
     Ok(evidence)
 }
 
+fn dependency_coherence_neighbors(
+    c: &Connection,
+    hits: &[Hit],
+    ambiguous: &HashSet<String>,
+) -> HashSet<(String, &'static str)> {
+    let mut neighbors = HashSet::new();
+    let mut out_stmt = c
+        .prepare_cached(
+            "SELECT DISTINCT dst FROM calls JOIN files ON calls.file=files.id
+             WHERE path=?1 AND src=?2 LIMIT 24",
+        )
+        .ok();
+    let mut in_stmt = c
+        .prepare_cached(
+            "SELECT DISTINCT label FROM calls JOIN files ON calls.file=files.id
+             WHERE dst=?1 AND path!=?2 LIMIT 24",
+        )
+        .ok();
+    for seed in hits.iter().filter(|h| !h.test && h.score > 20).take(6) {
+        let fam = query::lang_family(&seed.file);
+        if let Some(stmt) = out_stmt.as_mut() {
+            if let Ok(rows) = stmt.query_map(params![seed.file, seed.name], |r| r.get::<_, String>(0)) {
+                for dst in rows.flatten() {
+                    let key = dst.to_ascii_lowercase();
+                    if !ambiguous.contains(&key) {
+                        neighbors.insert((key, fam));
+                    }
+                }
+            }
+        }
+        if !ambiguous.contains(&seed.name.to_ascii_lowercase()) {
+            if let Some(stmt) = in_stmt.as_mut() {
+                if let Ok(rows) = stmt.query_map(params![seed.name, seed.file], |r| r.get::<_, String>(0)) {
+                    for src in rows.flatten() {
+                        let key = src.to_ascii_lowercase();
+                        if !ambiguous.contains(&key) {
+                            neighbors.insert((key, fam));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    neighbors
+}
+
 fn links(
     c: &Connection,
     hit: &Hit,
@@ -413,13 +734,22 @@ fn links(
     Ok(())
 }
 
-/// Rank files and symbols by independent concepts, then expand through imports and call sites.
+/// Rank files and symbols by independent signals (FTS5 docs/paths/symbols, pre-indexed vectors,
+/// literal/decorator evidence, typo recovery, and graph coherence).
 pub fn related_code(root: &Path, id: &str, query: &str) -> Result<RelatedCode> {
     let root = validate(root, id)?;
     let c = read(&storage::path(id))?;
-    let concepts = concepts(&root, query);
+    let (concepts, vocab) = build_concepts(&c, &root, query);
+    let fts_scores = build_files_fts_scores(&c, &concepts);
     let ambiguous = query::ambiguous_names(&c)?;
-    let mut hits = candidates(&c, &concepts, &query.trim().to_lowercase(), &ambiguous)?;
+    let mut hits = candidates(
+        &c,
+        &concepts,
+        &vocab,
+        &fts_scores,
+        &query.trim().to_lowercase(),
+        &ambiguous,
+    )?;
     let evidence = test_evidence(&c, &root, &hits, &concepts)?;
     let mut tests = BTreeMap::new();
     let mut module_scores = HashMap::new();
@@ -457,6 +787,20 @@ pub fn related_code(root: &Path, id: &str, query: &str) -> Result<RelatedCode> {
             }
         }
     }
+
+    // Mild 1-hop same-language coherence bonus for neighbors that already match the query.
+    let coherence = dependency_coherence_neighbors(&c, &hits, &ambiguous);
+    if !coherence.is_empty() {
+        for hit in &mut hits {
+            if !hit.test
+                && hit.score > 0
+                && coherence.contains(&(hit.name.to_ascii_lowercase(), query::lang_family(&hit.file)))
+            {
+                hit.score += 12;
+            }
+        }
+    }
+
     hits.retain(|hit| hit.score > 0);
     hits.sort_by_key(|h| std::cmp::Reverse(h.score));
     let mut related = RelatedCode::default();

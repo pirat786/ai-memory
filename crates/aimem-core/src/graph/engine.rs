@@ -48,7 +48,12 @@ fn capture(mut cmd: Command, input: Option<Vec<u8>>) -> Option<String> {
                 }
             }
             Ok(None) if start.elapsed() < Duration::from_secs(timeout) => {
-                std::thread::sleep(Duration::from_millis(20))
+                let sleep_ms = if start.elapsed() < Duration::from_millis(80) {
+                    2
+                } else {
+                    10
+                };
+                std::thread::sleep(Duration::from_millis(sleep_ms));
             }
             _ => {
                 let _ = child.kill();

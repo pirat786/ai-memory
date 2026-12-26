@@ -98,7 +98,7 @@ pub struct Review {
 
 #[derive(Args)]
 pub struct Query {
-    symbol: String,
+    pub(crate) symbol: String,
     #[arg(long, default_value_t = 12)]
     limit: usize,
     #[arg(long, default_value_t = 0)]
@@ -108,12 +108,14 @@ pub struct Query {
 }
 
 fn print_json<T: serde::Serialize>(value: &T) {
-    println!("{}", serde_json::to_string(value).unwrap());
+    let text = format!("{}\n", serde_json::to_string(value).unwrap());
+    crate::stats::emit_stdout(&text);
 }
 
 pub fn run(action: Action, cwd: Option<&std::path::Path>) -> aimem_core::db::Result<()> {
     let project = detect_project(cwd);
     let id = &project.id;
+    crate::stats::set_project(id);
     match &action {
         Action::Index { rebuild } => {
             let report = graph::index(&project.root_path, id, *rebuild)?;
@@ -163,28 +165,30 @@ pub fn run(action: Action, cwd: Option<&std::path::Path>) -> aimem_core::db::Res
                 eprintln!("Auto-indexed local code graph for {id}.");
             }
             let t = graph::tree(id)?;
+            crate::stats::record_results(t.total_symbols);
             if *json {
                 print_json(&t);
             } else {
-                println!(
-                    "Project tree: {} files, {} symbols, {} call sites",
+                let mut out = format!(
+                    "Project tree: {} files, {} symbols, {} call sites\n",
                     t.total_files, t.total_symbols, t.total_calls
                 );
                 if !t.module_edges.is_empty() {
-                    println!("\nCross-module calls:");
+                    out.push_str("\nCross-module calls:\n");
                     for e in t.module_edges.iter().take(12) {
-                        println!("  {} -> {} ({})", e.from, e.to, e.count);
+                        out.push_str(&format!("  {} -> {} ({})\n", e.from, e.to, e.count));
                     }
                 }
                 if !t.hubs.is_empty() {
-                    println!("\nKey symbols:");
+                    out.push_str("\nKey symbols:\n");
                     for h in &t.hubs {
-                        println!(
-                            "  {} {}  {}:{}  (in {}, out {})",
+                        out.push_str(&format!(
+                            "  {} {}  {}:{}  (in {}, out {})\n",
                             h.kind, h.label, h.file, h.line, h.incoming, h.outgoing
-                        );
+                        ));
                     }
                 }
+                crate::stats::emit_stdout(&out);
             }
         }
         Action::Brief {
@@ -197,10 +201,12 @@ pub fn run(action: Action, cwd: Option<&std::path::Path>) -> aimem_core::db::Res
             }
             let db = aimem_core::db::Database::open_read_only_default().ok();
             let b = graph::brief(id, target, db.as_ref(), *limit)?;
+            crate::stats::record_results(b.definitions.len() + b.file_symbols.len());
             if *json {
                 print_json(&b);
             } else {
-                println!("{}", graph::format_brief(&b));
+                let text = format!("{}\n", graph::format_brief(&b));
+                crate::stats::emit_stdout(&text);
             }
         }
         Action::Verify => {
@@ -254,12 +260,15 @@ pub fn run(action: Action, cwd: Option<&std::path::Path>) -> aimem_core::db::Res
                 graph::impact(id, symbol.as_deref().unwrap_or_default(), true, n)?
             };
             let rows: Vec<_> = rows.into_iter().skip(*offset).take(*limit).collect();
+            crate::stats::record_results(rows.len());
             if *json {
                 print_json(&rows)
             } else {
+                let mut out = String::new();
                 for row in rows {
-                    println!("{row}")
+                    out.push_str(&format!("{row}\n"));
                 }
+                crate::stats::emit_stdout(&out);
             }
         }
         Action::DiffImpact { limit, json, base } => {
@@ -268,10 +277,12 @@ pub fn run(action: Action, cwd: Option<&std::path::Path>) -> aimem_core::db::Res
             }
             let db = aimem_core::db::Database::open_read_only_default().ok();
             let d = graph::diff_from(&project.root_path, id, db.as_ref(), *limit, base.as_deref())?;
+            crate::stats::record_results(d.changed_files.len());
             if *json {
                 print_json(&d);
             } else {
-                println!("{}", graph::format_diff_impact(&d));
+                let text = format!("{}\n", graph::format_diff_impact(&d));
+                crate::stats::emit_stdout(&text);
             }
         }
         Action::Clear { yes: true } => graph::clear(id)?,
@@ -315,6 +326,7 @@ pub fn run(action: Action, cwd: Option<&std::path::Path>) -> aimem_core::db::Res
                 Action::Callees(_) => (view.callees, view.outgoing, "callees"),
                 _ => (view.definitions.clone(), view.matches, "definitions"),
             };
+            crate::stats::record_results(rows.len());
             let linked = if let Ok(db) = aimem_core::db::Database::open_read_only_default() {
                 let mut files: Vec<String> = rows.iter().map(|r| r.file.clone()).collect();
                 for d in &view.definitions {

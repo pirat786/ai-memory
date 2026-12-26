@@ -63,6 +63,8 @@ fn run_inner(platform: HookPlatform, cwd_override: Option<&std::path::Path>) -> 
     let store = crate::open_read_store()?;
     let detected = detect_project(cwd.as_deref());
     let pid = &detected.id;
+    crate::stats::set_project(pid);
+    crate::stats::record_input(&prompt);
     let proj = store.get_project(pid)?.unwrap_or_else(|| Project {
         id: pid.clone(),
         name: detected.name.clone(),
@@ -203,16 +205,18 @@ fn run_inner(platform: HookPlatform, cwd_override: Option<&std::path::Path>) -> 
                     "additionalContext": text
                 }
             });
-            println!("{}", serde_json::to_string(&payload).unwrap());
+            let out = format!("{}\n", serde_json::to_string(&payload).unwrap());
+            crate::stats::emit_stdout(&out);
         }
         HookPlatform::Cursor => {
             let payload = serde_json::json!({
                 "additional_context": text
             });
-            println!("{}", serde_json::to_string(&payload).unwrap());
+            let out = format!("{}\n", serde_json::to_string(&payload).unwrap());
+            crate::stats::emit_stdout(&out);
         }
         HookPlatform::Codex => {
-            print!("{text}");
+            crate::stats::emit_stdout(&text);
         }
     }
     Ok(())

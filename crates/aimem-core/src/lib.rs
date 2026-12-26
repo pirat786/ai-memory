@@ -5,5 +5,7 @@ pub mod importer;
 pub mod inbox;
 pub mod project;
 pub mod rules;
-mod semantic;
+pub mod semantic;
 pub mod sync;
+pub mod telemetry;
+pub(crate) mod text;

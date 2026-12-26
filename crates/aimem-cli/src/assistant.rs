@@ -83,33 +83,54 @@ fn relevant_memories(query: &str, id: &str) -> (Vec<String>, Vec<String>) {
     (facts, bugs)
 }
 
-pub fn task(query: &str, budget: usize, base: Option<&str>, stats: bool) -> Result<(), String> {
+pub fn task(
+    query: &str,
+    budget: usize,
+    base: Option<&str>,
+    stats: bool,
+    json: bool,
+    cwd: Option<&Path>,
+) -> Result<(), String> {
     if budget == 0 || query.trim().is_empty() {
         return Err("Expected a query and a positive budget".into());
     }
+    let total_start = std::time::Instant::now();
     let tokenizer = std::thread::spawn(tiktoken_rs::o200k_base_singleton);
-    let project = detect_project(None);
+    let project = detect_project(cwd);
     let id = &project.id;
     let root = &project.root_path;
-    let ((facts, bugs), mut code, changes) = std::thread::scope(|scope| {
-        let memory = scope.spawn(|| relevant_memories(query, id));
-        let git = scope.spawn(|| aimem_core::project::changed_since(root, base, false));
-        let code =
-            graph::ensure_indexed(root, id).and_then(|_| graph::related_code(root, id, query));
-        let changes = git
-            .join()
-            .map_err(|_| "Git worker failed")?
-            .map_err(|e| e.to_string())?;
-        let memories = memory.join().map_err(|_| "Memory worker failed")?;
-        Ok::<_, String>((
-            memories,
-            code.unwrap_or_else(|error| graph::RelatedCode {
-                definitions: vec![format!("Index unavailable: {error}")],
-                ..Default::default()
-            }),
-            changes,
-        ))
-    })?;
+    crate::stats::set_project(id);
+    let ((facts, bugs, memory_ms), mut code, (changes, git_ms), code_ms) =
+        std::thread::scope(|scope| {
+            let memory = scope.spawn(|| {
+                let start = std::time::Instant::now();
+                let (f, b) = relevant_memories(query, id);
+                (f, b, start.elapsed().as_millis() as u64)
+            });
+            let git = scope.spawn(|| {
+                let start = std::time::Instant::now();
+                let res = aimem_core::project::changed_since(root, base, false);
+                res.map(|c| (c, start.elapsed().as_millis() as u64))
+            });
+            let code_start = std::time::Instant::now();
+            let code =
+                graph::ensure_indexed(root, id).and_then(|_| graph::related_code(root, id, query));
+            let code_ms = code_start.elapsed().as_millis() as u64;
+            let changes = git
+                .join()
+                .map_err(|_| "Git worker failed")?
+                .map_err(|e| e.to_string())?;
+            let memories = memory.join().map_err(|_| "Memory worker failed")?;
+            Ok::<_, String>((
+                memories,
+                code.unwrap_or_else(|error| graph::RelatedCode {
+                    definitions: vec![format!("Index unavailable: {error}")],
+                    ..Default::default()
+                }),
+                changes,
+                code_ms,
+            ))
+        })?;
     let mut changes = changes;
     changes.sort_by_key(|file| !(code.paths.contains(file) || code.tests.contains(file)));
     if changes.len() > 5 {
@@ -119,6 +140,10 @@ pub fn task(query: &str, budget: usize, base: Option<&str>, stats: bool) -> Resu
     }
     let mut seen = BTreeSet::new();
     code.edges.retain(|edge| seen.insert(edge.clone()));
+    let mut paths: Vec<String> = code.paths.into_iter().collect();
+    paths.sort();
+    let result_count = code.definitions.len() + facts.len() + bugs.len();
+    crate::stats::record_results(result_count);
     let sections = [
         ("Code", code.definitions),
         ("Tests", code.tests),
@@ -127,9 +152,42 @@ pub fn task(query: &str, budget: usize, base: Option<&str>, stats: bool) -> Resu
         ("Bugs", bugs),
         ("Git", changes),
     ];
+    let format_start = std::time::Instant::now();
     tokenizer.join().map_err(|_| "Tokenizer failed")?;
+    tokens::mark_loaded();
     let output = tokens::task(&sections, budget);
-    tokens::emit(&output, stats);
+    let format_ms = format_start.elapsed().as_millis() as u64;
+    if json {
+        let tok = tokens::count(&output);
+        if stats {
+            eprintln!("o200k_base: {tok} tokens");
+        }
+        let payload = serde_json::json!({
+            "query": query,
+            "project_id": id,
+            "budget": budget,
+            "tokens": tok,
+            "timings_ms": {
+                "total": total_start.elapsed().as_millis() as u64,
+                "memory": memory_ms,
+                "code": code_ms,
+                "git": git_ms,
+                "format": format_ms,
+            },
+            "code": sections[0].1,
+            "paths": paths,
+            "tests": sections[1].1,
+            "dependencies": sections[2].1,
+            "memories": sections[3].1,
+            "bugs": sections[4].1,
+            "git": sections[5].1,
+            "rendered": output,
+        });
+        let text = format!("{}\n", serde_json::to_string(&payload).unwrap());
+        crate::stats::emit_stdout(&text);
+    } else {
+        tokens::emit(&output, stats);
+    }
     Ok(())
 }
 

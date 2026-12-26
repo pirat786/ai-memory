@@ -1,7 +1,45 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use tiktoken_rs::o200k_base_singleton;
+
+static LOADED: AtomicBool = AtomicBool::new(false);
+
+pub fn is_loaded() -> bool {
+    LOADED.load(Ordering::Relaxed)
+}
+
+pub fn mark_loaded() {
+    LOADED.store(true, Ordering::Relaxed);
+}
+
+/// Fast deterministic token estimate used for telemetry when o200k_base is not yet loaded.
+pub fn estimate(text: &str) -> usize {
+    let mut ascii_bytes = 0usize;
+    let mut non_ascii_chars = 0usize;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            ascii_bytes += 1;
+        } else {
+            non_ascii_chars += 1;
+        }
+    }
+    ascii_bytes.div_ceil(4) + non_ascii_chars.div_ceil(2)
+}
+
+/// Return `(tokens, exact)` without triggering cold o200k_base initialization.
+pub fn measure(text: &str) -> (usize, bool) {
+    if text.is_empty() {
+        return (0, true);
+    }
+    if is_loaded() {
+        (count(text), true)
+    } else {
+        (estimate(text), false)
+    }
+}
 
 /// Count ordinary text, including whitespace and special-token-looking user input.
 pub fn count(text: &str) -> usize {
+    LOADED.store(true, Ordering::Relaxed);
     o200k_base_singleton().count_ordinary(text)
 }
 
@@ -9,6 +47,7 @@ pub fn emit(text: &str, stats: bool) {
     if stats {
         eprintln!("o200k_base: {} tokens", count(text))
     }
+    crate::stats::record_output(text);
     print!("{text}");
 }
 
@@ -17,6 +56,7 @@ fn prefix(text: &str, limit: usize) -> &str {
     if limit == 0 {
         return "";
     }
+    LOADED.store(true, Ordering::Relaxed);
     let encoder = o200k_base_singleton();
     let ids = encoder.encode_ordinary(text);
     if ids.len() <= limit {
@@ -177,5 +217,15 @@ mod tests {
             let result = task(&sections, size);
             assert!(count(&result) <= size);
         }
+    }
+
+    #[test]
+    fn measure_uses_exact_count_once_loaded() {
+        assert_eq!(measure(""), (0, true));
+        assert!(estimate("hello world example") > 0);
+        assert!(estimate("привет мир") > 0);
+        let text = "fn hello_world() { println!(\"Привет\"); }";
+        let expected = count(text);
+        assert_eq!(measure(text), (expected, true));
     }
 }

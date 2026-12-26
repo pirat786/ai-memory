@@ -8,7 +8,7 @@ use std::path::PathBuf;
 #[derive(Args)]
 pub struct AddArgs {
     /// Memory content (omit when using --stdin or --content-file)
-    content: Option<String>,
+    pub(crate) content: Option<String>,
     /// Read memory content from stdin (avoids shell quoting issues)
     #[arg(long)]
     stdin: bool,
@@ -24,7 +24,7 @@ pub struct AddArgs {
     #[arg(long)]
     global: bool,
     #[arg(long)]
-    project: Option<String>,
+    pub(crate) project: Option<String>,
     /// Detect project from this directory instead of current working directory
     #[arg(long)]
     cwd: Option<PathBuf>,

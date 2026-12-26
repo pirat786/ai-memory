@@ -49,7 +49,7 @@ pub fn expand_aliases(word: &str, custom: &HashMap<String, String>) -> Vec<Strin
         .collect()
 }
 
-pub(crate) fn split_camel_and_snake(tok: &str) -> Vec<String> {
+pub fn split_camel_and_snake(tok: &str) -> Vec<String> {
     let mut parts = Vec::new();
     for seg in tok.split('_').filter(|s| !s.is_empty()) {
         let mut cur = String::new();
@@ -275,12 +275,29 @@ pub fn score_memory_with_aliases(
     score += git_bonus;
 
     score += if is_pinned {
-        if q_low.is_empty() { 80 } else { 60 }
+        if q_low.is_empty() { 140 } else { 120 }
     } else {
         0
     };
 
     (score, query_hits)
+}
+
+fn rank_with_hints_shared(
+    items: &mut [Memory],
+    query: &str,
+    git_hints: &[String],
+    current_branch: Option<&str>,
+    custom: &HashMap<String, String>,
+    mut semantic: Option<&mut crate::semantic::Query>,
+) {
+    let tokens = tokenize_with_aliases(query, custom);
+    items.sort_by_cached_key(|m| {
+        let (score, hits) =
+            score_memory_with_aliases(m, query, &tokens, git_hints, current_branch, custom);
+        let bonus = semantic.as_mut().map_or(0, |model| model.memory_score(m));
+        Reverse((score + bonus, hits))
+    });
 }
 
 pub fn rank_with_hints(
@@ -290,14 +307,8 @@ pub fn rank_with_hints(
     current_branch: Option<&str>,
 ) {
     let custom = crate::db::load_config().aliases;
-    let tokens = tokenize_with_aliases(query, &custom);
     let mut semantic = crate::semantic::Query::new(query);
-    items.sort_by_cached_key(|m| {
-        let (score, hits) =
-            score_memory_with_aliases(m, query, &tokens, git_hints, current_branch, &custom);
-        let bonus = semantic.as_mut().map_or(0, |model| model.memory_score(m));
-        Reverse((score + bonus, hits))
-    });
+    rank_with_hints_shared(items, query, git_hints, current_branch, &custom, semantic.as_mut());
 }
 
 pub fn rank(items: &mut [Memory], query: &str) {
@@ -374,22 +385,30 @@ pub fn render_with_options(
     let custom_aliases = crate::db::load_config().aliases;
     let tokens = tokenize_with_aliases(query, &custom_aliases);
     let q_non_empty = !query.trim().is_empty();
-    let mut semantic = opts
-        .strict_query
-        .then(|| crate::semantic::Query::new(query))
-        .flatten();
-    rank_with_hints(
+    let mut semantic = if q_non_empty {
+        crate::semantic::Query::new(query)
+    } else {
+        None
+    };
+    rank_with_hints_shared(
         &mut local,
         query,
         &opts.git_hints,
         opts.current_branch.as_deref(),
+        &custom_aliases,
+        semantic.as_mut(),
     );
-    rank_with_hints(
+    rank_with_hints_shared(
         &mut global,
         query,
         &opts.git_hints,
         opts.current_branch.as_deref(),
+        &custom_aliases,
+        semantic.as_mut(),
     );
+    if !opts.strict_query {
+        semantic = None;
+    }
 
     let project_need = local
         .iter()

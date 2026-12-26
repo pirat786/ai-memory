@@ -1,8 +1,10 @@
 mod add;
 mod assistant;
+mod benchmark;
 mod checks;
 mod code;
 mod hook;
+mod stats;
 mod tokens;
 use aimem_core::context::{render_with_options, RenderMode, RenderOptions};
 use aimem_core::graph;
@@ -51,7 +53,17 @@ enum Commands {
         tokens: bool,
         #[arg(long)]
         base: Option<String>,
+        /// Emit structured JSON with sections, paths, tokens and timings
+        #[arg(long)]
+        json: bool,
+        /// Detect project from this directory instead of current working directory
+        #[arg(long)]
+        cwd: Option<PathBuf>,
     },
+    /// Show CLI usage, latency, token and cache telemetry
+    Stats(stats::StatsArgs),
+    /// Run reproducible multi-project retrieval and latency benchmarks
+    Benchmark(Box<benchmark::BenchmarkArgs>),
     /// Run local checks and inspect recorded outcomes
     Checks {
         #[command(subcommand)]
@@ -438,6 +450,10 @@ pub(crate) fn open_read_store() -> Result<ReadStore, String> {
 
     if let Some(dir) = configured_inbox_dir() {
         if let Ok(mirror) = load_mirror(&dir) {
+            aimem_core::telemetry::record_cache(
+                aimem_core::telemetry::CacheKind::MirrorFallback,
+                true,
+            );
             eprintln!("Using read-only mirror ({})", mirror.exported_at);
             return Ok(ReadStore::Mirror(mirror, dir));
         }
@@ -514,16 +530,124 @@ fn main() {
     run_cli();
 }
 
+fn command_telemetry_meta(cmd: &Commands) -> (&'static str, String, Option<String>, bool) {
+    match cmd {
+        Commands::Tokens { text } => (
+            "tokens",
+            text.clone().unwrap_or_default(),
+            None,
+            true,
+        ),
+        Commands::Task { query, .. } => ("task", query.clone(), None, true),
+        Commands::Stats(_) => ("stats", String::new(), None, false),
+        Commands::Benchmark(_) => ("benchmark", String::new(), None, false),
+        Commands::Checks { action } => match action {
+            checks::Action::Run { .. } => ("checks.run", String::new(), None, true),
+            checks::Action::History { .. } => ("checks.history", String::new(), None, true),
+            checks::Action::Failures => ("checks.failures", String::new(), None, true),
+        },
+        Commands::Release { .. } => ("release.readiness", String::new(), None, true),
+        Commands::Memory { action } => match action {
+            assistant::Action::Audit { .. } => ("memory.audit", String::new(), None, true),
+            assistant::Action::LinkTest { .. } => ("memory.link-test", String::new(), None, true),
+            assistant::Action::Feedback { .. } => ("memory.feedback", String::new(), None, true),
+            assistant::Action::Stats => ("memory.stats", String::new(), None, true),
+        },
+        Commands::Code { action, .. } => {
+            let (name, input) = match action {
+                code::Action::Index { .. } => ("code.index", String::new()),
+                code::Action::Tree { .. } => ("code.tree", String::new()),
+                code::Action::Brief { target, .. } => ("code.brief", target.clone()),
+                code::Action::DiffImpact { .. } => ("code.diff-impact", String::new()),
+                code::Action::Show { symbol, .. } => ("code.show", symbol.clone()),
+                code::Action::Find(q) => ("code.find", q.symbol.clone()),
+                code::Action::Callers(q) => ("code.callers", q.symbol.clone()),
+                code::Action::Callees(q) => ("code.callees", q.symbol.clone()),
+                code::Action::Impact(q) => ("code.impact", q.symbol.clone()),
+                code::Action::Tests { symbol, .. } => {
+                    ("code.tests", symbol.clone().unwrap_or_default())
+                }
+                code::Action::BrokenRefs(_) => ("code.broken-refs", String::new()),
+                code::Action::Duplicates(_) => ("code.duplicates", String::new()),
+                code::Action::Hotspots(_) => ("code.hotspots", String::new()),
+                code::Action::Unused(_) => ("code.unused", String::new()),
+                code::Action::Status => ("code.status", String::new()),
+                code::Action::Verify => ("code.verify", String::new()),
+                code::Action::Storage => ("code.storage", String::new()),
+                code::Action::Clear { .. } => ("code.clear", String::new()),
+            };
+            (name, input, None, true)
+        }
+        Commands::Context { query, project, .. } => {
+            ("context", query.clone(), project.clone(), true)
+        }
+        Commands::Add(args) => ("add", args.content.clone().unwrap_or_default(), args.project.clone(), true),
+        Commands::Search { query, project, .. } => {
+            ("search", query.clone(), project.clone(), true)
+        }
+        Commands::Show { id, .. } => ("show", id.clone(), None, true),
+        Commands::List { project, .. } => ("list", String::new(), project.clone(), true),
+        Commands::Edit { id, .. } => ("edit", id.clone(), None, true),
+        Commands::Resolve { id } => ("resolve", id.clone(), None, true),
+        Commands::Archive { id } => ("archive", id.clone(), None, true),
+        Commands::Rm { id } => ("rm", id.clone(), None, true),
+        Commands::Merge { target_id, .. } => ("merge", target_id.clone(), None, true),
+        Commands::Consolidate { project, .. } => {
+            ("consolidate", String::new(), project.clone(), true)
+        }
+        Commands::ProjectSummary { project, .. } => {
+            ("project-summary", String::new(), project.clone(), true)
+        }
+        Commands::Hook { platform, .. } => {
+            let name = match platform {
+                hook::HookPlatform::Claude => "hook.claude",
+                hook::HookPlatform::Gemini => "hook.gemini",
+                hook::HookPlatform::Cursor => "hook.cursor",
+                hook::HookPlatform::Codex => "hook.codex",
+            };
+            (name, String::new(), None, true)
+        }
+        Commands::Auth { .. } => ("auth", String::new(), None, false),
+        Commands::Sync => ("sync", String::new(), None, true),
+        Commands::Alias { .. } => ("alias", String::new(), None, true),
+        Commands::Setup { .. } => ("setup", String::new(), None, false),
+        Commands::InstallRules { .. } => ("install-rules", String::new(), None, false),
+        Commands::Import { .. } => ("import", String::new(), None, true),
+        Commands::Gc { .. } => ("gc", String::new(), None, true),
+        Commands::Compact { .. } => ("compact", String::new(), None, true),
+        Commands::Inbox { .. } => ("inbox", String::new(), None, true),
+        Commands::Doctor { .. } => ("doctor", String::new(), None, false),
+        Commands::Health => ("health", String::new(), None, true),
+        Commands::Backup => ("backup", String::new(), None, true),
+        Commands::Link { .. } => ("link", String::new(), None, true),
+        Commands::Unlink { .. } => ("unlink", String::new(), None, true),
+        Commands::Status { .. } => ("status", String::new(), None, true),
+    }
+}
+
 fn run_cli() {
     let cli = Cli::parse();
-    if let Err(err) = run(cli.command) {
-        eprintln!("Error: {err}");
-        std::process::exit(1);
+    let (cmd_name, input_text, explicit_project, should_record) =
+        command_telemetry_meta(&cli.command);
+    aimem_core::telemetry::reset_cache_counters();
+    stats::begin_run(cmd_name, &input_text, explicit_project, should_record);
+    let started = std::time::Instant::now();
+    match run(cli.command) {
+        Ok(()) => {
+            stats::finish_run(0, started.elapsed().as_millis() as u64);
+        }
+        Err(err) => {
+            stats::finish_run(1, started.elapsed().as_millis() as u64);
+            eprintln!("Error: {err}");
+            std::process::exit(1);
+        }
     }
 }
 
 fn run(cmd: Commands) -> Result<(), String> {
     match cmd {
+        Commands::Stats(args) => stats::run(args)?,
+        Commands::Benchmark(args) => benchmark::run(*args)?,
         Commands::Checks { action } => checks::run(action)?,
         Commands::Release { action } => checks::readiness(action)?,
         Commands::Memory { action } => assistant::memory(action)?,
@@ -545,7 +669,9 @@ fn run(cmd: Commands) -> Result<(), String> {
             budget,
             base,
             tokens,
-        } => assistant::task(&query, budget, base.as_deref(), tokens)?,
+            json,
+            cwd,
+        } => assistant::task(&query, budget, base.as_deref(), tokens, json, cwd.as_deref())?,
         Commands::Code { cwd, action } => {
             code::run(action, cwd.as_deref()).map_err(|e| e.to_string())?
         }
@@ -579,6 +705,7 @@ fn run(cmd: Commands) -> Result<(), String> {
             let store = open_read_store()?;
             let detected = detect_project(cwd.as_deref());
             let pid = project.unwrap_or_else(|| detected.id.clone());
+            stats::set_project(&pid);
             let proj = store.get_project(&pid)?.unwrap_or_else(|| Project {
                 id: pid.clone(),
                 name: detected.name.clone(),
@@ -659,6 +786,7 @@ fn run(cmd: Commands) -> Result<(), String> {
             };
             if let Some(worker) = tokenizer {
                 worker.join().map_err(|_| "Tokenizer failed")?;
+                tokens::mark_loaded();
             }
             if json {
                 let preview = render_with_options(
@@ -686,6 +814,12 @@ fn run(cmd: Commands) -> Result<(), String> {
                     .filter(|m| included_ids.contains(m.id.as_str()))
                     .map(compact_memory_json)
                     .collect();
+                let rendered_count = preview.entries.iter().filter(|e| !e.omitted).count();
+                stats::record_results(if query.trim().is_empty() {
+                    rendered_count
+                } else {
+                    preview.query_hits
+                });
                 let mut out = serde_json::json!({
                     "project": { "id": proj.id, "name": proj.name, "summary": proj.summary },
                     "global": global_out,
@@ -708,6 +842,12 @@ fn run(cmd: Commands) -> Result<(), String> {
                     budget.saturating_sub(locations.chars().count()),
                     &render_opts,
                 );
+                let rendered_count = preview.entries.iter().filter(|e| !e.omitted).count();
+                stats::record_results(if query.trim().is_empty() {
+                    rendered_count
+                } else {
+                    preview.query_hits
+                });
                 let mut notice = String::new();
                 if preview.omitted_count > 0 || preview.truncated_count > 0 {
                     notice = format!(
@@ -756,6 +896,10 @@ fn run(cmd: Commands) -> Result<(), String> {
                 tag: tag.clone(),
             };
             let res = store.search_memories_with_options(&query, pid.as_deref(), limit, &opts)?;
+            if let Some(ref p) = pid {
+                stats::set_project(p);
+            }
+            stats::record_results(res.memories.len());
             if json {
                 let items: Vec<_> = res.memories.iter().map(compact_memory_json).collect();
                 let payload = serde_json::json!({
@@ -764,20 +908,21 @@ fn run(cmd: Commands) -> Result<(), String> {
                     "total_terms": res.total_terms,
                     "items": items
                 });
-                println!("{}", serde_json::to_string(&payload).unwrap());
+                let text = format!("{}\n", serde_json::to_string(&payload).unwrap());
+                stats::emit_stdout(&text);
                 return Ok(());
             }
             if res.memories.is_empty() {
-                println!("No matches for \"{query}\".");
+                let mut out = format!("No matches for \"{query}\".\n");
                 if pid.is_some() {
                     if let Ok(global_res) =
                         store.search_memories_with_options(&query, None, 5, &opts)
                     {
                         if !global_res.memories.is_empty() {
-                            println!(
-                                "Hint: {} matches exist across other projects — retry without --project-only.",
+                            out.push_str(&format!(
+                                "Hint: {} matches exist across other projects — retry without --project-only.\n",
                                 global_res.memories.len()
-                            );
+                            ));
                         }
                     }
                 }
@@ -791,20 +936,22 @@ fn run(cmd: Commands) -> Result<(), String> {
                         store.search_memories_with_options(&query, pid.as_deref(), 5, &inc_opts)
                     {
                         if !inc_res.memories.is_empty() {
-                            println!(
-                                "Hint: {} inactive/resolved matches found — retry with --include-inactive.",
+                            out.push_str(&format!(
+                                "Hint: {} inactive/resolved matches found — retry with --include-inactive.\n",
                                 inc_res.memories.len()
-                            );
+                            ));
                         }
                     }
                 }
+                stats::emit_stdout(&out);
                 return Ok(());
             }
+            let mut out = String::new();
             if res.relaxed {
-                println!(
-                    "[relaxed: matched {}/{} terms]",
+                out.push_str(&format!(
+                    "[relaxed: matched {}/{} terms]\n",
                     res.matched_terms, res.total_terms
-                );
+                ));
             }
             for m in res.memories {
                 let tags_part = if m.tags.trim().is_empty() {
@@ -822,38 +969,39 @@ fn run(cmd: Commands) -> Result<(), String> {
                         .chars()
                         .take(100)
                         .collect();
-                    println!(
-                        "[{}#{}] ({}){} — {}",
+                    out.push_str(&format!(
+                        "[{}#{}] ({}){} — {}\n",
                         m.kind,
                         short_id(&m.id),
                         m.project_id,
                         tags_part,
                         first_line
-                    );
+                    ));
                 } else if full {
-                    println!(
-                        "[{}#{}] ({}){} — {}",
+                    out.push_str(&format!(
+                        "[{}#{}] ({}){} — {}\n",
                         m.kind,
                         short_id(&m.id),
                         m.project_id,
                         tags_part,
                         m.content
-                    );
+                    ));
                 } else {
                     let mut snip: String = m.content.chars().take(260).collect();
                     if snip.chars().count() < m.content.chars().count() {
                         snip.push('…');
                     }
-                    println!(
-                        "[{}#{}] ({}){} — {}",
+                    out.push_str(&format!(
+                        "[{}#{}] ({}){} — {}\n",
                         m.kind,
                         short_id(&m.id),
                         m.project_id,
                         tags_part,
                         snip
-                    );
+                    ));
                 }
             }
+            stats::emit_stdout(&out);
         }
         Commands::Show { id, json } => {
             let db = Database::open_read_only_default().map_err(|e| e.to_string())?;
@@ -1043,6 +1191,7 @@ fn run(cmd: Commands) -> Result<(), String> {
         Commands::ProjectSummary { set, project, cwd } => {
             let detected = detect_project(cwd.as_deref());
             let pid = project.unwrap_or_else(|| detected.id.clone());
+            stats::set_project(&pid);
             if let Some(summary) = set {
                 let db = Database::open_default().map_err(|e| e.to_string())?;
                 if pid != "global" {
