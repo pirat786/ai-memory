@@ -101,10 +101,11 @@ fn snapshot(root: &Path, file: &str, symbol: Option<&str>) -> Result<(Anchor, Ve
     } else {
         (1, usize::MAX, None)
     };
+    let start = line.saturating_sub(1);
     let lines: Vec<_> = source
         .lines()
-        .skip(line - 1)
-        .take(end - (line - 1))
+        .skip(start)
+        .take(end.saturating_sub(start))
         .map(str::to_owned)
         .collect();
     if lines.len() > 50_000 {
@@ -300,7 +301,9 @@ fn report(
     }
 }
 
-pub fn save_verified_handoff(
+#[allow(clippy::too_many_arguments)]
+fn save_verified_handoff_at(
+    db_path: &Path,
     project: &DetectedProject,
     title: &str,
     summary: &str,
@@ -317,6 +320,7 @@ pub fn save_verified_handoff(
     }
     let mut anchors = Vec::new();
     let mut paths = Vec::new();
+    let mut seen_targets = std::collections::HashSet::new();
     let mut count = 0;
     let symbols = std::mem::take(&mut notes.symbols);
     for (raw, is_symbol) in files
@@ -331,6 +335,9 @@ pub fn save_verified_handoff(
             (raw.as_str(), None)
         };
         let (anchor, _) = snapshot(&project.root_path, file, name)?;
+        if !seen_targets.insert((anchor.path.clone(), anchor.symbol.clone())) {
+            continue;
+        }
         count += anchor.hashes.len();
         if count > 100_000 {
             return Err("Too many lines, select fewer handoff targets".into());
@@ -349,8 +356,10 @@ pub fn save_verified_handoff(
         anchors,
     };
     let json = serde_json::to_string(&context).map_err(|e| e.to_string())?;
-    let mut conn = connect(&telemetry_db_path()).map_err(|e| e.to_string())?;
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let mut conn = connect(db_path).map_err(|e| e.to_string())?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
     let task = insert_handoff(&tx, &project.id, title, summary, next, &paths, agent.trim())
         .map_err(|e| e.to_string())?;
     tx.execute(
@@ -361,6 +370,27 @@ pub fn save_verified_handoff(
     let overlap = conflicts(&tx, &task, &context.notes)?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(report(&project.root_path, task, context, overlap))
+}
+
+pub fn save_verified_handoff(
+    project: &DetectedProject,
+    title: &str,
+    summary: &str,
+    next: &str,
+    files: &[String],
+    agent: &str,
+    notes: HandoffNotes,
+) -> Result<HandoffReport> {
+    save_verified_handoff_at(
+        &telemetry_db_path(),
+        project,
+        title,
+        summary,
+        next,
+        files,
+        agent,
+        notes,
+    )
 }
 
 pub fn inspect_handoff(project: &DetectedProject, prefix: &str) -> Result<HandoffReport> {
@@ -520,5 +550,37 @@ mod tests {
         fs::write(&file, "def renamed(): pass\n").unwrap();
         assert_eq!(a.compare(&dir).unwrap().status, "unavailable");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn save_verified_handoff_deduplicates_repeated_targets() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let repo = dir.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(repo.join("mod.py"), "def alpha():\n    return 1\n").unwrap();
+        let project = DetectedProject {
+            id: format!("test-dedup-{}", uuid::Uuid::new_v4()),
+            name: "repo".into(),
+            git_remote: None,
+            root_path: repo,
+        };
+        let report = save_verified_handoff_at(
+            &dir.join("telemetry.db"),
+            &project,
+            "dedup",
+            "",
+            "",
+            &["mod.py".into(), "mod.py".into()],
+            "agent-a",
+            HandoffNotes {
+                symbols: vec!["mod.py#alpha".into(), "mod.py#alpha".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(report.verified_targets, 2);
+        assert_eq!(report.task.files, vec!["mod.py"]);
+        assert_eq!(report.notes.symbols, vec!["mod.py#alpha"]);
+        let _ = fs::remove_dir_all(dir);
     }
 }

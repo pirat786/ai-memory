@@ -22,7 +22,8 @@ fn state_stamp(cwd: Option<&Path>) -> String {
     let proj = detect_project(cwd);
     let head = git_head_rev(&proj.root_path).unwrap_or_default();
     let gs = file_stamp(&graph::graph_db_path(&proj.id));
-    format!("{}|{gs}|{head}", memory_stamp())
+    let ranking = crate::assistant::ranking_stamp(&proj.id);
+    format!("{}|{gs}|{head}|{ranking}", memory_stamp())
 }
 
 fn default_session_key(args: &Value) -> String {
@@ -70,6 +71,8 @@ fn tool_definitions() -> Value {
                         "query": { "type": "string" },
                         "budget": { "type": "integer" },
                         "session": { "type": "string" },
+                        "trial": { "type": "string" },
+                        "omit_memory": { "type": "string" },
                         "code_only": { "type": "boolean" },
                         "full": { "type": "boolean" },
                         "base": { "type": "string" },
@@ -121,7 +124,6 @@ fn tool_definitions() -> Value {
                         "target": { "type": "string" },
                         "limit": { "type": "integer" },
                         "cwd": { "type": "string" },
-                        "session": { "type": "string" },
                         "force": { "type": "boolean" }
                     }
                 }
@@ -178,7 +180,6 @@ fn tool_definitions() -> Value {
                     "properties": {
                         "file": { "type": "string" },
                         "cwd": { "type": "string" },
-                        "session": { "type": "string" },
                         "force": { "type": "boolean" }
                     }
                 }
@@ -289,8 +290,37 @@ fn tool_definitions() -> Value {
                 }
             },
             {
+                "name": "aimem_checks_regressions",
+                "description": "Inspect, register, or remove local regression watches bound to test, file, symbol, and environment.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "test": { "type": "string" },
+                        "file": { "type": "string" },
+                        "symbol": { "type": "string" },
+                        "test_file": { "type": "string" },
+                        "suite": { "type": "string" },
+                        "bug": { "type": "string" },
+                        "cause": { "type": "string" },
+                        "fix": { "type": "string" },
+                        "remove": { "type": "string" },
+                        "cwd": { "type": "string" }
+                    }
+                }
+            },
+            {
+                "name": "aimem_memory_utility",
+                "description": "Report empirical memory usage, check outcomes, and paired A/B utility rankings for the current project.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "cwd": { "type": "string" }
+                    }
+                }
+            },
+            {
                 "name": "aimem_handoff",
-                "description": "Save, list, claim, or complete unfinished task handoffs shared across agents.",
+                "description": "Save, list, inspect, claim, or complete unfinished task handoffs shared across agents.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["action"],
@@ -450,10 +480,29 @@ fn call_memory_tool(
                 .to_string();
             let budget = args.get("budget").and_then(Value::as_u64).unwrap_or(250) as usize;
             let base = args.get("base").and_then(Value::as_str).map(str::to_string);
+            let trial = args
+                .get("trial")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let omit_memory = args
+                .get("omit_memory")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let session = args
+                .get("session")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| {
+                    if trial.is_some() {
+                        Some(default_session_key(args))
+                    } else {
+                        std::env::var("AIMEM_SESSION_ID").ok()
+                    }
+                });
             let req = TaskRequest {
-                session: args["session"].as_str().map(str::to_owned).or_else(|| std::env::var("AIMEM_SESSION_ID").ok()),
-                trial: None,
-                omit_memory: None,
+                session,
+                trial,
+                omit_memory,
                 track: !aimem_core::telemetry::is_disabled(),
                 code_only: args["code_only"].as_bool().unwrap_or(false),
                 full: args["full"].as_bool().unwrap_or(false),
@@ -681,6 +730,18 @@ fn call_code_tool(
     }
 }
 
+fn arg_str_list(args: &Value, key: &str) -> Vec<String> {
+    args.get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn call_ops_tool(
     name: &str,
     args: &Value,
@@ -724,6 +785,8 @@ fn call_ops_tool(
                 Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
             }
         }
+        "aimem_checks_regressions" => crate::checks::mcp_regressions(cwd, args),
+        "aimem_memory_utility" => crate::assistant::utility_report_json(cwd),
         "aimem_handoff" => {
             let action = args
                 .get("action")
@@ -739,18 +802,14 @@ fn call_ops_tool(
                     let summary = args.get("summary").and_then(Value::as_str).unwrap_or("");
                     let next_steps = args.get("next_steps").and_then(Value::as_str).unwrap_or("");
                     let agent = args.get("agent").and_then(Value::as_str).unwrap_or("mcp");
-                    let files: Vec<String> = args
-                        .get("files")
-                        .and_then(Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_string)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let notes = serde_json::from_value::<telemetry::HandoffNotes>(args.clone())
-                        .map_err(|e| e.to_string())?;
+                    let files = arg_str_list(args, "files");
+                    let notes = telemetry::HandoffNotes {
+                        symbols: arg_str_list(args, "symbols"),
+                        facts: arg_str_list(args, "facts"),
+                        decisions: arg_str_list(args, "decisions"),
+                        attempts: arg_str_list(args, "attempts"),
+                        tests: arg_str_list(args, "tests"),
+                    };
                     let h = telemetry::save_verified_handoff(
                         &proj, title, summary, next_steps, &files, agent, notes,
                     )?;
@@ -828,7 +887,8 @@ fn call_tool(
     let cwd_buf = arg_cwd(args);
     let cwd = cwd_buf.as_deref();
     let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
-    let dedupable = is_dedupable_read(name);
+    let dedupable = is_dedupable_read(name)
+        && !(name == "aimem_task" && args.get("trial").and_then(Value::as_str).is_some());
     let stamp = dedupable.then(|| state_stamp(cwd));
     let cache_key = dedupable.then(|| (name.to_string(), canonical_args(args)));
 

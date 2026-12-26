@@ -789,7 +789,7 @@ fn merge_ranges(mut ranges: Vec<(usize, usize)>, total_lines: usize) -> Vec<(usi
     merged
 }
 
-pub(crate) fn read_guarded_source(root: &Path, raw: &str) -> Result<(String, String)> {
+pub fn read_guarded_source(root: &Path, raw: &str) -> Result<(String, String)> {
     let (abs, rel) = resolve_safe_file(&root.canonicalize()?, raw)?;
     if fs::metadata(&abs)?.len() > 2 * 1024 * 1024 {
         return Err(fail(format!("File too large for slice (>2 MiB): {rel}")));

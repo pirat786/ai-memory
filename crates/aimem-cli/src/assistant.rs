@@ -1,6 +1,11 @@
 mod learning;
 pub(crate) use learning::{ranking_stamp, record_check_evidence};
 
+pub(crate) fn utility_report_json(cwd: Option<&Path>) -> Result<String, String> {
+    let project = detect_project(cwd);
+    Ok(learning::report_value(&project.id)?.to_string())
+}
+
 use crate::{checks::local_dir, open_read_store, short_id, tokens};
 use aimem_core::{
     context::inactive,

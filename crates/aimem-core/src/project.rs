@@ -113,12 +113,13 @@ pub fn detect_project(start_dir: Option<&Path>) -> DetectedProject {
         .as_deref()
         .and_then(read_origin_url)
         .or_else(|| run_git(&root_path, &["config", "--get", "remote.origin.url"]));
+    let sanitized_remote = raw_remote.as_deref().and_then(sanitize_git_remote);
     if let Some(ref remote) = raw_remote {
         if let Some(norm) = normalize_git_remote(remote) {
             return DetectedProject {
                 id: norm,
                 name,
-                git_remote: Some(remote.clone()),
+                git_remote: sanitized_remote,
                 root_path,
             };
         }
@@ -127,7 +128,7 @@ pub fn detect_project(start_dir: Option<&Path>) -> DetectedProject {
     DetectedProject {
         id: format!("local/{}", name.to_lowercase()),
         name,
-        git_remote: raw_remote,
+        git_remote: sanitized_remote,
         root_path,
     }
 }
@@ -289,6 +290,39 @@ pub fn git_changed_files(root: &Path, include_last_commit_fallback: bool) -> Vec
     changed_since(root, None, include_last_commit_fallback).unwrap_or_default()
 }
 
+pub fn sanitize_git_remote(remote: &str) -> Option<String> {
+    let trimmed = remote.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(idx) = trimmed.find("://") {
+        let scheme = &trimmed[..idx];
+        let after_scheme = &trimmed[idx + 3..];
+        let (authority, path_rest) = match after_scheme.find('/') {
+            Some(pos) => (&after_scheme[..pos], &after_scheme[pos..]),
+            None => (after_scheme, ""),
+        };
+        let host = authority
+            .rsplit_once('@')
+            .map(|(_, h)| h)
+            .unwrap_or(authority);
+        return Some(format!("{scheme}://{host}{path_rest}"));
+    }
+    // SCP-style remote: strip user:pass@ if userinfo contains ':'
+    if let Some(colon_pos) = trimmed.find(':') {
+        if let Some(at_pos) = trimmed.find('@') {
+            if at_pos > colon_pos {
+                if let Some((userinfo, rest)) = trimmed.rsplit_once('@') {
+                    if userinfo.contains(':') {
+                        return Some(rest.to_string());
+                    }
+                }
+            }
+        }
+    }
+    Some(trimmed.to_string())
+}
+
 pub fn normalize_git_remote(remote: &str) -> Option<String> {
     let trimmed = remote.trim().trim_end_matches('/').trim_end_matches(".git");
     if trimmed.is_empty() {
@@ -301,14 +335,18 @@ pub fn normalize_git_remote(remote: &str) -> Option<String> {
         return Some(normalized);
     }
 
-    // Handle https://user@github.com/user/repo or ssh://git@host/repo
+    // Handle https://user:p@ss@github.com/user/repo or https://example.com/@org/repo
     if let Some(idx) = trimmed.find("://") {
         let after_scheme = &trimmed[idx + 3..];
-        let without_auth = after_scheme
-            .split_once('@')
-            .map(|(_, right)| right)
-            .unwrap_or(after_scheme);
-        return Some(without_auth.to_lowercase());
+        let (authority, path_rest) = match after_scheme.find('/') {
+            Some(pos) => (&after_scheme[..pos], &after_scheme[pos..]),
+            None => (after_scheme, ""),
+        };
+        let host = authority
+            .rsplit_once('@')
+            .map(|(_, h)| h)
+            .unwrap_or(authority);
+        return Some(format!("{host}{path_rest}").to_lowercase());
     }
 
     Some(trimmed.to_lowercase())
@@ -337,6 +375,54 @@ mod tests {
             normalize_git_remote("git@github.com:User/MyRepo.git").as_deref(),
             Some("github.com/user/myrepo")
         );
+        assert_eq!(
+            normalize_git_remote("https://user:p@ss@github.com/Org/Repo.git").as_deref(),
+            Some("github.com/org/repo")
+        );
+        assert_eq!(
+            normalize_git_remote("https://example.com/@org/repo.git").as_deref(),
+            Some("example.com/@org/repo")
+        );
+    }
+
+    #[test]
+    fn sanitizes_embedded_credentials_in_git_remote() {
+        assert_eq!(
+            sanitize_git_remote("https://user:secret@github.com/org/repo.git").as_deref(),
+            Some("https://github.com/org/repo.git")
+        );
+        assert_eq!(
+            sanitize_git_remote("https://user:p@ss@github.com/org/repo.git").as_deref(),
+            Some("https://github.com/org/repo.git")
+        );
+        assert_eq!(
+            sanitize_git_remote("https://example.com/@org/repo.git").as_deref(),
+            Some("https://example.com/@org/repo.git")
+        );
+        assert_eq!(
+            sanitize_git_remote("git@github.com:org/repo.git").as_deref(),
+            Some("git@github.com:org/repo.git")
+        );
+        assert_eq!(
+            sanitize_git_remote("user:pass@example.com:org/repo.git").as_deref(),
+            Some("example.com:org/repo.git")
+        );
+
+        let dir = std::env::temp_dir().join(format!("aimem_cred_test_{}", uuid::Uuid::new_v4()));
+        let git_dir = dir.join(".git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::write(
+            git_dir.join("config"),
+            "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = https://alice:tok@en@github.com/pirat786/demo.git\n",
+        )
+        .unwrap();
+        let detected = detect_project(Some(&dir));
+        assert_eq!(detected.id, "github.com/pirat786/demo");
+        assert_eq!(
+            detected.git_remote.as_deref(),
+            Some("https://github.com/pirat786/demo.git")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

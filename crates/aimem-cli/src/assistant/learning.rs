@@ -107,6 +107,37 @@ pub(super) fn rank(pid: &str, memories: &mut [Memory]) {
     memories.sort_by_key(|m| order[&m.id]);
 }
 
+fn strip_empty_sections(output: &str, headings: &[&str]) -> String {
+    let lines: Vec<&str> = output.split_inclusive('\n').collect();
+    let mut keep = vec![true; lines.len()];
+    for (i, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+        if let Some(h) = trimmed.strip_prefix("## ") {
+            if headings.contains(&h) {
+                let mut has_content = false;
+                for next in &lines[i + 1..] {
+                    let nt = next.trim_end_matches(&['\r', '\n'][..]);
+                    if nt.starts_with("## ") {
+                        break;
+                    }
+                    if !nt.trim().is_empty() {
+                        has_content = true;
+                        break;
+                    }
+                }
+                if !has_content {
+                    keep[i] = false;
+                }
+            }
+        }
+    }
+    lines
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(l, k)| k.then_some(l))
+        .collect()
+}
+
 pub(super) fn prepare(
     req: &TaskRequest,
     pid: &str,
@@ -179,17 +210,20 @@ pub(super) fn prepare(
                     output = output.replace(&format!("## {heading}\n"), "");
                 }
             }
+            output = strip_empty_sections(&output, &["Memory", "Bugs"]);
         }
     }
     let saved = (|| -> Result<()> {
         let mut c = open(pid)?;
-        let tx = c.transaction().map_err(err)?;
+        let tx = c
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(err)?;
         let experiment = trial.map(hash);
         if experiment.is_some() {
             let conflict: bool = tx
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM briefings WHERE experiment=?1
-                AND (baseline<>?2 OR session=?3 OR (omitted<>'' AND ?4<>'')))",
+                AND (baseline<>?2 OR session=?3 OR omitted=?4 OR (omitted<>'' AND ?4<>'')))",
                     params![experiment, baseline, session, omitted],
                     |r| r.get(0),
                 )
@@ -228,6 +262,7 @@ pub(super) fn prepare(
 pub(crate) fn record_check_evidence(
     pid: &str,
     root: &Path,
+    session: Option<&str>,
     date: &str,
     state: &str,
     stable: bool,
@@ -236,13 +271,20 @@ pub(crate) fn record_check_evidence(
     if !stable || results.is_empty() || aimem_core::telemetry::is_disabled() {
         return;
     }
-    let Ok(s) = std::env::var("AIMEM_SESSION_ID") else {
+    let session_id = session
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            std::env::var("AIMEM_SESSION_ID")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        });
+    let Some(s) = session_id else {
         return;
     };
-    if s.trim().is_empty() {
-        return;
-    }
-    if let Err(e) = finish(pid, root, s.trim(), date, state, results) {
+    if let Err(e) = finish(pid, root, &s, date, state, results) {
         eprintln!("Memory evidence: {e}");
     }
 }
@@ -296,7 +338,10 @@ fn finish(
     Ok(())
 }
 
-pub(super) fn report(pid: &str) -> Result<()> {
+pub(crate) fn report_value(pid: &str) -> Result<serde_json::Value> {
+    if !local_dir(pid).join("utility.sqlite").is_file() {
+        return Ok(serde_json::json!({"memories": []}));
+    }
     let c = open(pid)?;
     let mut stmt = c.prepare("WITH usage AS (
       SELECT memory,revision,count(*) presentations,sum(cost) tokens,count(passed) checked,coalesce(sum(passed),0) passed
@@ -312,6 +357,10 @@ pub(super) fn report(pid: &str) -> Result<()> {
             "passed":r.get::<_,i64>(5)?,"wins":wins,"losses":losses,"ties":r.get::<_,i64>(8)?,
             "extra_tokens":r.get::<_,i64>(9)?,"paired_adjustment":adjustment(wins,losses)}))
     }).map_err(err)?.collect::<std::result::Result<Vec<_>,_>>().map_err(err)?;
-    println!("{}", serde_json::json!({"memories":rows}));
+    Ok(serde_json::json!({"memories": rows}))
+}
+
+pub(super) fn report(pid: &str) -> Result<()> {
+    println!("{}", report_value(pid)?);
     Ok(())
 }

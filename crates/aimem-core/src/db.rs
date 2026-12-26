@@ -309,14 +309,16 @@ impl Database {
         name: &str,
         git_remote: Option<&str>,
     ) -> Result<Project> {
+        let clean_remote = git_remote.and_then(crate::project::sanitize_git_remote);
+        let clean_ref = clean_remote.as_deref();
         let now = Utc::now().to_rfc3339();
         if let Some(existing) = self.get_project(id)? {
             if existing.name != name
-                || (git_remote.is_some() && existing.git_remote.as_deref() != git_remote)
+                || (clean_ref.is_some() && existing.git_remote.as_deref() != clean_ref)
             {
                 self.conn.execute(
                     "UPDATE projects SET name = ?1, git_remote = COALESCE(?2, git_remote), updated_at = ?3 WHERE id = ?4",
-                    params![name, git_remote, now, id],
+                    params![name, clean_ref, now, id],
                 )?;
                 return Ok(self.get_project(id)?.unwrap_or(existing));
             }
@@ -325,7 +327,7 @@ impl Database {
 
         self.conn.execute(
             "INSERT INTO projects (id, name, git_remote, summary, created_at, updated_at) VALUES (?1, ?2, ?3, '', ?4, ?4)",
-            params![id, name, git_remote, now],
+            params![id, name, clean_ref, now],
         )?;
         Ok(self.get_project(id)?.expect("inserted project"))
     }

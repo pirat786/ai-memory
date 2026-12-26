@@ -182,6 +182,8 @@ pub(crate) struct CodeDuplicatesRequest {
 struct DaemonInfo {
     #[serde(default)]
     extended_queries: bool,
+    #[serde(default)]
+    task_utility: bool,
     pid: u32,
     port: u16,
     token: String,
@@ -436,13 +438,18 @@ fn register_watched(state: &ServerState, pid: &str, root: &Path) -> (String, boo
     if let Ok(mut map) = state.watched.write() {
         if let Some(existing) = map.get_mut(pid) {
             let same_state = existing.head == head && existing.dirty_stamps == dirty_stamps;
-            if same_state && existing.last_verified.elapsed() < Duration::from_secs(10) {
-                verified_recently = true;
+            if same_state {
+                if existing.last_verified.elapsed() < Duration::from_secs(10) {
+                    verified_recently = true;
+                }
+                existing.dirty_digest = dirty_digest.clone();
+                existing.last_verified = Instant::now();
+            } else {
+                // Do not advance head/dirty_stamps before an actual index succeeds.
+                existing.last_verified = Instant::now()
+                    .checked_sub(Duration::from_secs(60))
+                    .unwrap_or_else(Instant::now);
             }
-            existing.head = head;
-            existing.dirty_stamps = dirty_stamps;
-            existing.dirty_digest = dirty_digest.clone();
-            existing.last_verified = Instant::now();
         } else {
             if map.len() >= MAX_WATCHED {
                 if let Some(evict) = map
@@ -459,7 +466,9 @@ fn register_watched(state: &ServerState, pid: &str, root: &Path) -> (String, boo
                     root: root.to_path_buf(),
                     head,
                     dirty_stamps,
-                    last_verified: Instant::now(),
+                    last_verified: Instant::now()
+                        .checked_sub(Duration::from_secs(60))
+                        .unwrap_or_else(Instant::now),
                     dirty_digest: dirty_digest.clone(),
                 },
             );
@@ -516,13 +525,13 @@ fn run_watcher_tick(state: &ServerState) {
             if let Ok(mut cache) = state.cache.lock() {
                 cache.invalidate_project(&pid);
             }
-        }
-        if let Ok(mut map) = state.watched.write() {
-            if let Some(entry) = map.get_mut(&pid) {
-                entry.head = head;
-                entry.dirty_stamps = cur_dirty;
-                entry.dirty_digest = digest;
-                entry.last_verified = Instant::now();
+            if let Ok(mut map) = state.watched.write() {
+                if let Some(entry) = map.get_mut(&pid) {
+                    entry.head = head;
+                    entry.dirty_stamps = cur_dirty;
+                    entry.dirty_digest = digest;
+                    entry.last_verified = Instant::now();
+                }
             }
         }
     }
@@ -813,6 +822,7 @@ pub fn serve(idle_minutes: u64) -> Result<(), String> {
     let token = gen_token();
     let info = DaemonInfo {
         extended_queries: true,
+        task_utility: true,
         pid: std::process::id(),
         port,
         token: token.clone(),
@@ -936,7 +946,9 @@ fn try_call_response(op: &DaemonOp) -> Option<Result<DaemonResponse, String>> {
     }
     let info = load_info()?;
     // Older builds share our package version but silently ignore new task flags.
-    if !info.extended_queries && matches!(op, DaemonOp::Task(_) | DaemonOp::CodeCallers { .. }) {
+    if (!info.extended_queries && matches!(op, DaemonOp::Task(_) | DaemonOp::CodeCallers { .. }))
+        || (!info.task_utility && matches!(op, DaemonOp::Task(_)))
+    {
         return None;
     }
     let resp = send_raw(&info, op)?.ok()?;

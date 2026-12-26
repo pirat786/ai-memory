@@ -7,27 +7,30 @@ use serde_json::{json, Value};
 pub struct Options {
     /// Exact test ID as printed by the runner. Omit to inspect existing watches.
     #[arg(long, requires_all = ["file", "symbol"])]
-    test: Option<String>,
+    pub(super) test: Option<String>,
     /// Project-relative source file containing the implementation
     #[arg(long, requires = "test")]
-    file: Option<String>,
+    pub(super) file: Option<String>,
     #[arg(long, requires = "test")]
-    symbol: Option<String>,
+    pub(super) symbol: Option<String>,
     /// Separate test file. If omitted the named test must be in the source file.
     #[arg(long, requires = "test")]
-    test_file: Option<String>,
+    pub(super) test_file: Option<String>,
     /// Restrict to a particular checks suite name
     #[arg(long, requires = "test")]
-    suite: Option<String>,
+    pub(super) suite: Option<String>,
     /// Existing project bug memory ID or unambiguous prefix
     #[arg(long, requires = "test")]
-    bug: Option<String>,
+    pub(super) bug: Option<String>,
     #[arg(long, requires = "test")]
-    cause: Option<String>,
+    pub(super) cause: Option<String>,
     #[arg(long, requires = "test")]
-    fix: Option<String>,
+    pub(super) fix: Option<String>,
+    /// Remove an existing regression watch by unambiguous key prefix
+    #[arg(long, conflicts_with = "test")]
+    pub(super) remove: Option<String>,
     #[arg(long)]
-    json: bool,
+    pub(super) json: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -130,24 +133,22 @@ fn environment(root: &Path, label: Option<&str>) -> String {
     format!("{:x}", digest.finalize())
 }
 
-fn source_hash(root: &Path, id: &str, file: &str, symbol: Option<&str>) -> Result<String, String> {
-    let rows = graph::outline(root, id, &[file.to_owned()], 1, 200).map_err(|e| e.to_string())?;
-    let row = rows
-        .first()
-        .filter(|r| r.path == file)
-        .ok_or_else(|| format!("Expected exact project-relative file: {file}"))?;
-    let content = fs::read_to_string(root.join(file)).map_err(|e| e.to_string())?;
+fn source_hash(root: &Path, file: &str, symbol: Option<&str>) -> Result<String, String> {
+    let (rel_path, content) = graph::read_guarded_source(root, file).map_err(|e| e.to_string())?;
     let Some(symbol) = symbol else {
         return Ok(hash(content));
     };
-    let mut matches = row
-        .symbols
-        .iter()
-        .filter(|s| s.label == symbol || s.name == symbol);
-    let item = matches
-        .next()
-        .filter(|_| matches.next().is_none())
-        .ok_or_else(|| format!("Missing or ambiguous symbol {symbol} in {file}"))?;
+    let symbols = graph::source_symbols(&rel_path, &content);
+    let exact: Vec<_> = symbols.iter().filter(|s| s.label == symbol).collect();
+    let matched: Vec<_> = if !exact.is_empty() {
+        exact
+    } else {
+        symbols.iter().filter(|s| s.name == symbol).collect()
+    };
+    if matched.len() != 1 {
+        return Err(format!("Missing or ambiguous symbol {symbol} in {rel_path}"));
+    }
+    let item = matched[0];
     Ok(hash(
         content
             .lines()
@@ -158,11 +159,17 @@ fn source_hash(root: &Path, id: &str, file: &str, symbol: Option<&str>) -> Resul
     ))
 }
 
-fn snapshot(root: &Path, id: &str, spec: Spec, environment: String) -> Result<Watch, String> {
-    let source = source_hash(root, id, &spec.file, Some(&spec.symbol))?;
+fn snapshot(root: &Path, spec: Spec, environment: String) -> Result<Watch, String> {
+    let source = source_hash(root, &spec.file, Some(&spec.symbol))?;
     let test_hash = match &spec.test_file {
-        Some(file) if file != &spec.file => source_hash(root, id, file, None)?,
-        _ => source_hash(root, id, &spec.file, spec.test.rsplit("::").next())?,
+        Some(file) if file != &spec.file => source_hash(root, file, None)?,
+        _ => {
+            let base = spec.test.split('[').next().unwrap_or(&spec.test);
+            source_hash(root, &spec.file, Some(base)).or_else(|_| {
+                let tail = base.rsplit("::").next();
+                source_hash(root, &spec.file, tail)
+            })?
+        }
     };
     Ok(Watch {
         spec,
@@ -177,16 +184,56 @@ pub(super) fn prepare(root: &Path, id: &str, label: Option<&str>) -> Result<Vec<
     if watches.is_empty() {
         return Ok(vec![]);
     }
-    graph::ensure_indexed(root, id).map_err(|e| e.to_string())?;
     let env = environment(root, label);
     let mut result = Vec::new();
     for spec in watches.into_values() {
-        match snapshot(root, id, spec, env.clone()) {
+        match snapshot(root, spec, env.clone()) {
             Ok(watch) => result.push(watch),
             Err(error) => eprintln!("Skipping stale regression watch: {error}"),
         }
     }
     Ok(result)
+}
+
+fn cargo_failure_detail<'a>(lines: impl Iterator<Item = &'a str>) -> String {
+    let collected: Vec<&str> = lines.collect();
+    let panic_detail: String = collected
+        .iter()
+        .skip_while(|s| !s.contains("panicked at"))
+        .skip(1)
+        .map(|s| s.trim())
+        .take_while(|s| {
+            !s.is_empty() && !s.starts_with("note:") && !s.starts_with("stack backtrace:")
+        })
+        .take(4)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !panic_detail.is_empty() {
+        return panic_detail;
+    }
+    // Support Rust Result-returning tests (`Error: ...`) without a panic line.
+    let err_detail: String = collected
+        .iter()
+        .map(|s| s.trim())
+        .skip_while(|s| !s.starts_with("Error:"))
+        .take_while(|s| {
+            !s.is_empty() && !s.starts_with("note:") && !s.starts_with("stack backtrace:")
+        })
+        .take(4)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !err_detail.is_empty() {
+        return err_detail;
+    }
+    collected
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| {
+            !s.is_empty() && !s.starts_with("note:") && !s.starts_with("stack backtrace:")
+        })
+        .take(4)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 // A passing process alone does not establish that this test ran. Require
@@ -197,28 +244,47 @@ fn test_result(text: &str, test: &str, ok: bool) -> Option<Option<String>> {
     let header = format!("---- {test} stdout ----");
     let pytest_failed = format!("FAILED {test} - ");
     let pytest_passed = format!("{test} PASSED");
+    let go_pass = format!("--- PASS: {test} (");
+    let go_fail = format!("--- FAIL: {test} (");
+    let all_lines: Vec<&str> = text.lines().collect();
     let mut matches = vec![];
-    for line in text.lines().map(str::trim) {
+    for (idx, raw_line) in all_lines.iter().enumerate() {
+        let line = raw_line.trim();
         if line == pass
             || line == pytest_passed
             || line
                 .strip_prefix(&pytest_passed)
                 .is_some_and(|s| s.starts_with(' '))
+            || line.starts_with(&go_pass)
         {
             matches.push(None);
         } else if line == fail {
-            let block = text
-                .lines()
+            let block = all_lines
+                .iter()
+                .copied()
                 .skip_while(|s| s.trim() != header)
                 .skip(1)
                 .take_while(|s| !s.starts_with("---- ") && !s.starts_with("failures:"));
-            let detail = block
-                .skip_while(|s| !s.contains("panicked at"))
-                .skip(1)
-                .map(str::trim)
+            let detail = cargo_failure_detail(block);
+            if detail.is_empty() {
+                return None;
+            }
+            matches.push(Some(hash(detail)));
+        } else if let Some(message) = line.strip_prefix(&pytest_failed).filter(|s| !s.is_empty()) {
+            matches.push(Some(hash(message)));
+        } else if line.starts_with(&go_fail) {
+            let detail = all_lines[..idx]
+                .iter()
+                .rev()
                 .take_while(|s| {
-                    !s.is_empty() && !s.starts_with("note:") && !s.starts_with("stack backtrace:")
+                    let t = s.trim();
+                    !t.starts_with("=== RUN") && !t.starts_with("--- ")
                 })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
                 .take(4)
                 .collect::<Vec<_>>()
                 .join("\n");
@@ -226,15 +292,13 @@ fn test_result(text: &str, test: &str, ok: bool) -> Option<Option<String>> {
                 return None;
             }
             matches.push(Some(hash(detail)));
-        } else if let Some(message) = line.strip_prefix(&pytest_failed).filter(|s| !s.is_empty()) {
-            matches.push(Some(hash(message)));
         }
     }
     if matches.len() != 1 {
         return None;
     }
     let value = matches.pop()?;
-    if ok == value.is_some() {
+    if ok && value.is_some() {
         return None;
     }
     Some(value)
@@ -296,27 +360,30 @@ fn diagnosis(root: &Path, spec: &Spec, runs: &[Run]) -> Value {
         return result;
     };
     result["status"] = json!("failed");
-    let Some(pass) = previous
+    let Some(pass_idx) = previous
         .iter()
-        .filter(compatible)
-        .find(|e| e.obs.failure.is_none())
+        .position(|e| compatible(&e) && e.obs.failure.is_none())
     else {
         if previous.iter().any(|e| e.obs.failure.is_none()) {
             result["status"] = json!("environment_or_test_changed");
         }
         return result;
     };
-    let Some(fail) = previous
+    let pass = &previous[pass_idx];
+    let older_failures: Vec<_> = previous[pass_idx + 1..]
         .iter()
-        .filter(compatible)
-        .find(|e| e.run.date < pass.run.date && e.obs.failure.is_some())
+        .filter(|e| compatible(e) && e.obs.failure.is_some())
+        .collect();
+    let Some(fail) = older_failures
+        .iter()
+        .copied()
+        .find(|e| e.obs.failure.as_ref() == Some(signature))
     else {
+        if !older_failures.is_empty() {
+            result["status"] = json!("different_failure");
+        }
         return result;
     };
-    if fail.obs.failure.as_ref() != Some(signature) {
-        result["status"] = json!("different_failure");
-        return result;
-    }
     if fail.obs.source == pass.obs.source || pass.obs.source == latest.obs.source {
         result["status"] = json!("unconfirmed_source_or_flaky");
         return result;
@@ -378,8 +445,49 @@ pub(super) fn notify(root: &Path, id: &str, watches: &[Watch], run: &Run) -> Res
     Ok(())
 }
 
-pub(super) fn command(root: &Path, id: &str, options: Options) -> Result<(), String> {
-    if let Some(test) = options.test {
+pub(super) fn reports(root: &Path, id: &str) -> Result<Vec<Value>, String> {
+    let watches = specs(root, id)?;
+    if watches.is_empty() {
+        return Ok(vec![]);
+    }
+    let runs = history(id)?;
+    Ok(watches
+        .values()
+        .map(|spec| diagnosis(root, spec, &runs))
+        .collect())
+}
+
+pub(super) fn command_value(root: &Path, id: &str, options: Options) -> Result<Value, String> {
+    if let Some(prefix) = options.remove {
+        let prefix = prefix.trim();
+        if prefix.is_empty() {
+            return Err("Empty watch key prefix".into());
+        }
+        let mut records = specs(root, id)?;
+        let matches: Vec<String> = records
+            .keys()
+            .filter(|k| k.starts_with(prefix))
+            .cloned()
+            .collect();
+        if matches.len() != 1 {
+            return Err(format!("Expected one regression watch matching {prefix}, found {}", matches.len()));
+        }
+        let key = &matches[0];
+        records.remove(key);
+        let file = path(root, id);
+        if records.is_empty() {
+            if file.exists() {
+                fs::remove_file(&file).map_err(|e| e.to_string())?;
+            }
+        } else {
+            let mut body = String::new();
+            for spec in records.values() {
+                body.push_str(&serde_json::to_string(spec).map_err(|e| e.to_string())?);
+                body.push('\n');
+            }
+            aimem_core::inbox::write_atomic(&file, body.as_bytes()).map_err(|e| e.to_string())?;
+        }
+    } else if let Some(test) = options.test {
         if test.trim().is_empty() {
             return Err("Empty test ID".into());
         }
@@ -421,21 +529,23 @@ pub(super) fn command(root: &Path, id: &str, options: Options) -> Result<(), Str
             spec.cause
                 .get_or_insert_with(|| aimem_core::text::truncate_chars(&memory.content, 240));
         }
-        graph::ensure_indexed(root, id).map_err(|e| e.to_string())?;
-        snapshot(root, id, spec.clone(), environment(root, None))?;
+        snapshot(root, spec.clone(), environment(root, None))?;
         let file = path(root, id);
         fs::create_dir_all(file.parent().unwrap()).map_err(|e| e.to_string())?;
         append_event(&file, &spec)?;
     }
-    let runs = history(id)?;
-    let reports: Vec<_> = specs(root, id)?
-        .values()
-        .map(|spec| diagnosis(root, spec, &runs))
-        .collect();
-    if options.json {
-        println!("{}", json!(reports));
+    Ok(json!(reports(root, id)?))
+}
+
+pub(super) fn command(root: &Path, id: &str, options: Options) -> Result<(), String> {
+    let as_json = options.json;
+    let list = command_value(root, id, options)?;
+    if as_json {
+        println!("{list}");
     } else {
-        for report in &reports {
+        let empty = vec![];
+        let items = list.as_array().unwrap_or(&empty);
+        for report in items {
             let watch = &report["watch"];
             println!(
                 "{}: {} ({} / {})",
@@ -452,7 +562,7 @@ pub(super) fn command(root: &Path, id: &str, options: Options) -> Result<(), Str
                 );
             }
         }
-        if reports.is_empty() {
+        if items.is_empty() {
             println!("No regression watches for this checkout and branch.");
         }
     }

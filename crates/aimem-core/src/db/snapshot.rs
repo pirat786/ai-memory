@@ -4,6 +4,12 @@ impl Database {
     pub fn export_snapshot(&self, device_name: &str) -> Result<SyncSnapshot> {
         let tx = self.conn.unchecked_transaction()?;
         let mut projects = self.list_projects()?;
+        for p in &mut projects {
+            p.git_remote = p
+                .git_remote
+                .as_deref()
+                .and_then(crate::project::sanitize_git_remote);
+        }
         projects.sort_by(|a, b| a.id.cmp(&b.id));
         let mut stmt = tx.prepare(
             "SELECT id, project_id, kind, content, tags, source_agent, created_at, updated_at, deleted_at
@@ -47,12 +53,16 @@ impl Database {
             )?;
 
             for p in &snap.projects {
+                let clean_remote = p
+                    .git_remote
+                    .as_deref()
+                    .and_then(crate::project::sanitize_git_remote);
                 match existing_projects.get(&p.id) {
                     None => {
                         ins_proj.execute(params![
                             p.id,
                             p.name,
-                            p.git_remote,
+                            clean_remote,
                             p.summary,
                             p.created_at,
                             p.updated_at
@@ -62,7 +72,7 @@ impl Database {
                     Some(ts) if p.updated_at > *ts => {
                         upd_proj.execute(params![
                             p.name,
-                            p.git_remote,
+                            clean_remote,
                             p.summary,
                             p.updated_at,
                             p.id
@@ -129,5 +139,56 @@ impl Database {
 
         tx.commit()?;
         Ok(stats)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_strips_legacy_git_remote_credentials() {
+        let dir = std::env::temp_dir().join(format!("aimem_snap_cred_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(&dir.join("memory.db")).unwrap();
+        let now = Utc::now().to_rfc3339();
+        db.conn
+            .execute(
+                "INSERT INTO projects (id, name, git_remote, summary, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, '', ?4, ?4)",
+                params![
+                    "github.com/org/repo",
+                    "repo",
+                    "https://user:secret@github.com/org/repo.git",
+                    now
+                ],
+            )
+            .unwrap();
+        let snap = db.export_snapshot("dev").unwrap();
+        let proj = snap
+            .projects
+            .iter()
+            .find(|p| p.id == "github.com/org/repo")
+            .unwrap();
+        assert_eq!(
+            proj.git_remote.as_deref(),
+            Some("https://github.com/org/repo.git")
+        );
+
+        let mut dst = Database::open(&dir.join("dst.db")).unwrap();
+        let mut legacy = snap.clone();
+        legacy
+            .projects
+            .iter_mut()
+            .find(|p| p.id == "github.com/org/repo")
+            .unwrap()
+            .git_remote = Some("https://alice:tok@en@github.com/org/repo.git".into());
+        dst.merge_snapshot(&legacy).unwrap();
+        let merged = dst.get_project("github.com/org/repo").unwrap().unwrap();
+        assert_eq!(
+            merged.git_remote.as_deref(),
+            Some("https://github.com/org/repo.git")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

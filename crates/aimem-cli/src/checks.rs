@@ -39,6 +39,9 @@ pub enum Action {
         /// Separate regression evidence for different runtimes or CI configurations
         #[arg(long)]
         environment: Option<String>,
+        /// Link this run as check evidence for the given task briefing session
+        #[arg(long)]
+        session: Option<String>,
     },
     /// Watch an exact test case and detect a verified failure returning after a fix
     Regressions {
@@ -127,20 +130,21 @@ pub(crate) fn fingerprint(root: &Path) -> Result<(String, Vec<String>), String> 
 }
 
 fn fingerprint_paths(root: &Path, paths: &[String]) -> Result<String, String> {
+    let canonical_root = root.canonicalize().map_err(|e| e.to_string())?;
     let mut hash = Sha256::new();
-    hash.update(git_head_rev(root).ok_or("Checks require a Git commit")?);
+    hash.update(git_head_rev(&canonical_root).ok_or("Checks require a Git commit")?);
     let mut buffer = vec![0u8; 65_536];
     for path in paths {
         hash.update((path.len() as u64).to_le_bytes());
         hash.update(path.as_bytes());
-        let target = root.join(path);
+        let target = canonical_root.join(path);
         if !target.try_exists().map_err(|e| e.to_string())? {
             hash.update([0]);
             continue;
         }
         hash.update([1]);
         let resolved = target.canonicalize().map_err(|e| e.to_string())?;
-        if !resolved.starts_with(root) || !resolved.is_file() {
+        if !resolved.starts_with(&canonical_root) || !resolved.is_file() {
             return Err(format!("Unsupported changed path: {path}"));
         }
         let mut file = fs::File::open(resolved).map_err(|e| e.to_string())?;
@@ -528,6 +532,11 @@ fn run_diagnose(root: &Path, id: &str, log_path: Option<&Path>, json: bool) -> R
     }
     let _ = graph::ensure_indexed(root, id);
     let broken_refs = graph::review(root, id, "broken-refs", None, 10).unwrap_or_default();
+    let active_regressions: Vec<serde_json::Value> = regressions::reports(root, id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r["status"] == "regression")
+        .collect();
     let payload = serde_json::json!({
         "project_id": id,
         "error_count": error_lines.len(),
@@ -536,6 +545,7 @@ fn run_diagnose(root: &Path, id: &str, log_path: Option<&Path>, json: bool) -> R
         "errors": error_lines,
         "known_causes": known_causes,
         "possible_broken_refs": broken_refs,
+        "regressions": active_regressions,
     });
     if json {
         println!("{payload}");
@@ -555,6 +565,20 @@ fn run_diagnose(root: &Path, id: &str, log_path: Option<&Path>, json: bool) -> R
         }
         if !broken_refs.is_empty() {
             println!("  Possible broken refs: {}", broken_refs.join("; "));
+        }
+        if !active_regressions.is_empty() {
+            println!("  Active regressions:");
+            for r in &active_regressions {
+                let w = &r["watch"];
+                println!(
+                    "    {} ({} / {}) — cause: {}, fix: {}",
+                    w["test"].as_str().unwrap_or(""),
+                    w["file"].as_str().unwrap_or(""),
+                    w["symbol"].as_str().unwrap_or(""),
+                    w["cause"].as_str().unwrap_or("unknown"),
+                    w["fix"].as_str().unwrap_or("see diff")
+                );
+            }
         }
     }
     Ok(())
@@ -646,6 +670,7 @@ pub fn run(action: Action) -> Result<(), String> {
             base,
             jobs,
             environment,
+            session,
         } => {
             let head = git_head_rev(&root).ok_or("No HEAD")?;
             let (before, _) = fingerprint(&root)?;
@@ -706,6 +731,7 @@ pub fn run(action: Action) -> Result<(), String> {
             crate::assistant::record_check_evidence(
                 &project.id,
                 &root,
+                session.as_deref(),
                 &report.date,
                 &report.fingerprint,
                 report.stable,
@@ -747,7 +773,12 @@ pub fn readiness(Release::Readiness { base, advisory }: Release) -> Result<(), S
     let diff = graph::diff_from(root, id, None, 20, base.as_deref()).map_err(|e| e.to_string())?;
     let findings =
         graph::review(root, id, "broken-refs", base.as_deref(), 20).map_err(|e| e.to_string())?;
-    let ready = !dirty && passed && fresh && findings.is_empty();
+    let active_regressions: Vec<serde_json::Value> = regressions::reports(root, id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r["status"] == "regression")
+        .collect();
+    let ready = !dirty && passed && fresh && findings.is_empty() && active_regressions.is_empty();
 
     let mut affected_modules = std::collections::BTreeSet::new();
     for f in &diff.changed_files {
@@ -802,7 +833,14 @@ pub fn readiness(Release::Readiness { base, advisory }: Release) -> Result<(), S
     if !related_bugs.is_empty() {
         risk_reasons.push("touches_known_bug_area");
     }
-    let risk = if !findings.is_empty() || (!passed && !affected_endpoints.is_empty()) || related_bugs.len() >= 2 {
+    if !active_regressions.is_empty() {
+        risk_reasons.push("active_regression");
+    }
+    let risk = if !active_regressions.is_empty()
+        || !findings.is_empty()
+        || (!passed && !affected_endpoints.is_empty())
+        || related_bugs.len() >= 2
+    {
         "high"
     } else if !passed || dirty || !manual_review_files.is_empty() || !related_bugs.is_empty() {
         "medium"
@@ -834,6 +872,7 @@ pub fn readiness(Release::Readiness { base, advisory }: Release) -> Result<(), S
             "affected_modules": affected_modules,
             "affected_endpoints": affected_endpoints,
             "related_bugs": related_bugs,
+            "regressions": active_regressions,
             "risk": risk,
             "risk_reasons": risk_reasons,
             "manual_review_files": manual_review_files,
@@ -844,4 +883,33 @@ pub fn readiness(Release::Readiness { base, advisory }: Release) -> Result<(), S
         return Err("Local release checks incomplete".into());
     }
     Ok(())
+}
+
+pub(crate) fn mcp_regressions(cwd: Option<&Path>, args: &serde_json::Value) -> Result<String, String> {
+    let project = detect_project(cwd);
+    let root = project
+        .root_path
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    let opt = |k: &str| {
+        args.get(k)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let options = regressions::Options {
+        test: opt("test"),
+        file: opt("file"),
+        symbol: opt("symbol"),
+        test_file: opt("test_file"),
+        suite: opt("suite"),
+        bug: opt("bug"),
+        cause: opt("cause"),
+        fix: opt("fix"),
+        remove: opt("remove"),
+        json: true,
+    };
+    let val = regressions::command_value(&root, &project.id, options)?;
+    Ok(val.to_string())
 }
