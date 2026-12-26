@@ -722,6 +722,16 @@ fn symbol_query_words(sym: &str, file: &str) -> String {
     parts.into_iter().take(6).collect::<Vec<_>>().join(" ")
 }
 
+fn is_indexable_source_file(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    [
+        ".rs", ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".vue", ".svelte", ".go",
+        ".c", ".cc", ".cpp", ".h", ".hpp", ".java", ".kt", ".cs", ".rb", ".php",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
 fn git_history_cases(repo_root: &Path, repo_id: &str, max_count: usize) -> Vec<BenchmarkCase> {
     if max_count == 0 {
         return Vec::new();
@@ -763,18 +773,16 @@ fn git_history_cases(repo_root: &Path, repo_id: &str, max_count: usize) -> Vec<B
         if is_trivial_subject(clean_subj) || !seen_subjects.insert(clean_subj.to_ascii_lowercase()) {
             continue;
         }
-        let files: Vec<String> = lines
-            .filter(|f| {
-                let lower = f.to_ascii_lowercase();
-                !lower.ends_with(".lock")
-                    && !lower.ends_with(".png")
-                    && !lower.ends_with(".ico")
-                    && !lower.ends_with(".md")
-                    && repo_root.join(f).is_file()
-            })
+        let src_lines: Vec<String> = lines
+            .filter(|f| is_indexable_source_file(f))
             .map(|f| f.replace('\\', "/"))
             .collect();
-        if files.is_empty() || files.len() > 5 {
+        let total_src = src_lines.len();
+        let files: Vec<String> = src_lines
+            .into_iter()
+            .filter(|f| repo_root.join(f).is_file())
+            .collect();
+        if files.is_empty() || files.len() > 5 || files.len() * 2 < total_src {
             continue;
         }
         cases.push(BenchmarkCase {

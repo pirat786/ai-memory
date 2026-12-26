@@ -486,8 +486,10 @@ fn compute_path_scores(file: &str, concepts: &[Concept]) -> Vec<i32> {
     concepts
         .iter()
         .map(|group| {
-            let lexical =
-                strength(stem, &group.aliases).max(strength(&lower, &group.aliases).min(3));
+            let exact_stem = stem.len() >= 3 && group.aliases.iter().any(|a| a == stem);
+            let lexical = strength(stem, &group.aliases)
+                .max(strength(&lower, &group.aliases).min(3))
+                + if exact_stem { 6 } else { 0 };
             lexical + group.evidence.get(file).copied().unwrap_or_default()
         })
         .collect()
@@ -1008,12 +1010,12 @@ pub fn related_code(root: &Path, id: &str, query: &str) -> Result<RelatedCode> {
     let mut per_file = HashMap::new();
     let mut seen = HashSet::new();
     let top = hits.iter().find(|h| !h.test).map_or(0, |h| h.score);
-    for hit in hits.iter().filter(|h| !h.test && h.score * 3 >= top * 2) {
-        let count = per_file.entry(&hit.file).or_insert(0);
-        if *count >= 2 || !seen.insert((&hit.file, &hit.name)) {
+    // Pass 1: maximize distinct relevant files (1 top symbol per file, up to 5 files).
+    for hit in hits.iter().filter(|h| !h.test && h.score * 5 >= top * 3) {
+        if per_file.contains_key(&hit.file) || !seen.insert((&hit.file, &hit.name)) {
             continue;
         }
-        *count += 1;
+        per_file.insert(&hit.file, 1usize);
         related
             .definitions
             .push(format!("{}:{} {}", hit.file, hit.line, hit.name));
@@ -1021,8 +1023,28 @@ pub fn related_code(root: &Path, id: &str, query: &str) -> Result<RelatedCode> {
         if related.definitions.len() <= 4 {
             links(&c, hit, &ambiguous, &mut related, &mut tests)?
         }
-        if related.definitions.len() >= 6 {
+        if related.definitions.len() >= 5 {
             break;
+        }
+    }
+    // Pass 2: fill remaining slots (up to 6 total, max 2 per file) with strong secondary symbols.
+    if related.definitions.len() < 6 {
+        for hit in hits.iter().filter(|h| !h.test && h.score * 3 >= top * 2) {
+            let count = per_file.entry(&hit.file).or_insert(0);
+            if *count >= 2 || !seen.insert((&hit.file, &hit.name)) {
+                continue;
+            }
+            *count += 1;
+            related
+                .definitions
+                .push(format!("{}:{} {}", hit.file, hit.line, hit.name));
+            related.paths.push(hit.file.clone());
+            if related.definitions.len() <= 4 {
+                links(&c, hit, &ambiguous, &mut related, &mut tests)?
+            }
+            if related.definitions.len() >= 6 {
+                break;
+            }
         }
     }
     // Give tests named after a selected module a chance alongside high-frequency text hits.

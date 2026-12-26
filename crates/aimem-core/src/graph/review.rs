@@ -359,6 +359,30 @@ fn hotspots(root: &Path, c: &Connection, limit: usize) -> Result<Vec<String>> {
     Ok(rows.into_iter().take(limit).map(|(_, row)| row).collect())
 }
 
+fn is_runtime_callback(name: &str) -> bool {
+    if name.len() >= 4 && name.starts_with("__") && name.ends_with("__") {
+        return true;
+    }
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "default"
+            | "drop"
+            | "fmt"
+            | "from"
+            | "into"
+            | "clone"
+            | "eq"
+            | "hash"
+            | "deref"
+            | "constructor"
+            | "render"
+            | "connectedcallback"
+            | "disconnectedcallback"
+            | "ngoninit"
+            | "mounted"
+    )
+}
+
 /// Advisory static analysis. Dynamic dispatch can produce false positives.
 pub fn review(
     root: &Path,
@@ -437,6 +461,7 @@ pub fn review(
                 let lower = name.to_ascii_lowercase();
                 if !query::is_test_path(&path)
                     && !name.starts_with("test_")
+                    && !is_runtime_callback(&name)
                     && !ambiguous.contains(&lower)
                     && !endpoint_syms.contains(&(path.clone(), lower.clone()))
                     && !imported_syms.contains(&lower)

@@ -645,3 +645,25 @@ fn arch_resolves_imports_disambiguates_symbols_and_links_api_and_config() {
     let _ = storage::clear(&project.id);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn unused_excludes_language_runtime_callbacks() {
+    let _guard = GRAPH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("aimem-unused-cb-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("resource.py"),
+        "class Resource:\n    def __del__(self):\n        pass\n    def __enter__(self):\n        return self\n\ndef dead_orphan_helper():\n    return 0\n",
+    )
+    .unwrap();
+    let project = crate::project::detect_project(Some(&dir));
+    index(&dir, &project.id, false).unwrap();
+
+    let unused = review(&dir, &project.id, "unused", None, 50).unwrap();
+    assert!(!unused.iter().any(|u| u.contains("__del__")), "dunder flagged: {unused:?}");
+    assert!(!unused.iter().any(|u| u.contains("__enter__")), "dunder flagged: {unused:?}");
+    assert!(unused.iter().any(|u| u.contains("dead_orphan_helper")), "dead fn missing: {unused:?}");
+
+    let _ = storage::clear(&project.id);
+    let _ = fs::remove_dir_all(&dir);
+}
