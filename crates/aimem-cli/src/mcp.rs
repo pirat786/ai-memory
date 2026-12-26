@@ -254,6 +254,33 @@ fn tool_definitions() -> Value {
                 }
             },
             {
+                "name": "aimem_code_pack",
+                "description": "Compile a budget-optimal Multi-LOD Edit Capsule (target body, referenced data contracts, call-site excerpts, folded callee/sibling skeletons, and linked memories).",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["target"],
+                    "properties": {
+                        "target": { "type": "string" },
+                        "budget": { "type": "integer" },
+                        "session": { "type": "string" },
+                        "cwd": { "type": "string" },
+                        "force": { "type": "boolean" }
+                    }
+                }
+            },
+            {
+                "name": "aimem_code_check_diff",
+                "description": "Zero-LSP diff pre-flight check: broken references, arity mismatches on modified free functions, and unpropagated AST clone edits.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "base": { "type": "string" },
+                        "limit": { "type": "integer" },
+                        "cwd": { "type": "string" }
+                    }
+                }
+            },
+            {
                 "name": "aimem_code_duplicates",
                 "description": "Find exact, AST Type-2 clones, near Type-3 clones, and helper-drift duplicates across the codebase.",
                 "inputSchema": {
@@ -385,6 +412,7 @@ fn is_dedupable_read(name: &str) -> bool {
             | "aimem_code_explain"
             | "aimem_code_outline"
             | "aimem_code_search"
+            | "aimem_code_pack"
             | "aimem_code_duplicates"
     )
 }
@@ -580,16 +608,31 @@ fn call_memory_tool(
                 tags.to_string(),
                 agent.to_string(),
             );
-            let (_, mem, inserted, _) =
+            let (db, mem, inserted, _) =
                 crate::add::save_memory_direct(&entry, &pname, remote.as_deref(), &supersedes)
                     .map_err(|e| e.to_string())?;
             dedup_cache.clear();
-            Ok(format!(
+            let mut reply = format!(
                 "{} [{}#{}] -> {pid}",
                 if inserted { "Saved" } else { "Already exists" },
                 mem.kind,
                 aimem_core::text::short_id(&mem.id)
-            ))
+            );
+            if inserted {
+                if let Ok(conflicts) = db.detect_write_contradictions(&mem) {
+                    for (other, score, reason) in conflicts {
+                        let oid = aimem_core::text::short_id(&other.id);
+                        let snip = aimem_core::text::truncate_chars(&other.content, 100);
+                        reply.push_str(&format!(
+                            "\nConflict warning: may contradict [{}#{}] ({:.0}%, {reason}): \"{snip}\" — pass supersedes={oid} if replacing",
+                            other.kind,
+                            oid,
+                            score * 100.0
+                        ));
+                    }
+                }
+            }
+            Ok(reply)
         }
         _ => unreachable!(),
     }
@@ -705,6 +748,29 @@ fn call_code_tool(
             let page = crate::code::read_slices_with_session(&proj, &specs, max_chars, Some(&sess), force)
                 .map_err(|e| e.to_string())?;
             Ok(page.render(max_chars))
+        }
+        "aimem_code_pack" => {
+            let target = args
+                .get("target")
+                .and_then(Value::as_str)
+                .ok_or("Missing required argument: target")?
+                .to_string();
+            let budget = args.get("budget").and_then(Value::as_u64).unwrap_or(1200) as usize;
+            let sess = args
+                .get("session")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| Some(default_session_key(args)));
+            let cap = crate::code::render_pack(cwd, &target, budget, sess.as_deref(), force, false, false)
+                .map_err(|e| e.to_string())?;
+            Ok(cap.stdout)
+        }
+        "aimem_code_check_diff" => {
+            let base = args.get("base").and_then(Value::as_str);
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+            let rep = graph::check_diff(&proj.root_path, &proj.id, base, limit)
+                .map_err(|e| e.to_string())?;
+            Ok(graph::format_diff_check(&rep))
         }
         "aimem_code_duplicates" => {
             let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;

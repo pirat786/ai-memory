@@ -313,6 +313,68 @@ pub fn diff_impact(
     diff_from(root, id, db, limit, None)
 }
 
+fn parse_hunk_new_range(header: &str) -> Option<(u32, u32)> {
+    let rest = header.split_once(" +")?.1;
+    let range_str = rest.split_whitespace().next()?;
+    let (start_s, count_s) = match range_str.split_once(',') {
+        Some((s, c)) => (s, c),
+        None => (range_str, "1"),
+    };
+    let start: u32 = start_s.parse().ok()?;
+    let count: u32 = count_s.parse().ok()?;
+    if count == 0 {
+        let line = start.max(1);
+        Some((line, line))
+    } else {
+        Some((start.max(1), start.saturating_add(count.saturating_sub(1))))
+    }
+}
+
+pub(super) fn changed_hunk_ranges(
+    root: &Path,
+    base: Option<&str>,
+) -> HashMap<String, Vec<(u32, u32)>> {
+    let mut map: HashMap<String, Vec<(u32, u32)>> = HashMap::new();
+    let mut run_diff = |spec: Option<String>| {
+        let mut cmd = std::process::Command::new("git");
+        crate::project::no_window(&mut cmd);
+        cmd.current_dir(root)
+            .args(["diff", "-U0", "--no-color", "--no-ext-diff", "--no-textconv"]);
+        if let Some(ref s) = spec {
+            cmd.arg(s);
+        }
+        cmd.arg("--");
+        let Ok(out) = cmd.output() else {
+            return;
+        };
+        if !out.status.success() {
+            return;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut cur_file: Option<String> = None;
+        for line in text.lines() {
+            if let Some(p) = line.strip_prefix("+++ b/") {
+                cur_file = Some(p.trim().replace('\\', "/"));
+            } else if line.starts_with("+++ /dev/null") {
+                cur_file = None;
+            } else if line.starts_with("@@ ") {
+                if let (Some(ref file), Some(range)) = (&cur_file, parse_hunk_new_range(line)) {
+                    map.entry(file.clone()).or_default().push(range);
+                }
+            }
+        }
+    };
+    if let Some(b) = base {
+        if !b.is_empty() && !b.starts_with('-') {
+            run_diff(Some(format!("{b}...HEAD")));
+        }
+    }
+    if crate::project::git_head_rev(root).is_some() {
+        run_diff(Some("HEAD".into()));
+    }
+    map
+}
+
 pub fn diff_from(
     root: &Path,
     id: &str,
@@ -337,37 +399,76 @@ pub fn diff_from(
     let c = read(&storage::path(id))?;
     let tx = c.unchecked_transaction()?;
     let ambiguous = query::ambiguous_names(&tx)?;
+    let hunks = changed_hunk_ranges(root, base);
     let n = limit.clamp(1, 5000);
     let changed_set: HashSet<String> = changed_files.iter().cloned().collect();
 
     let mut symbols = Vec::new();
     let mut query_names = Vec::new();
     let mut seen_names = HashSet::new();
+    let mut span_stmt = tx.prepare(
+        "SELECT n.name, n.label, n.kind, n.line, n.end_line
+         FROM nodes n JOIN files f ON f.id = n.file
+         WHERE f.path = ?1
+         ORDER BY n.line ASC",
+    )?;
     for file in &changed_files {
-        let Ok(rows) = query::build_file_symbols(&tx, file) else {
+        let rows: Vec<(String, String, String, u32, u32)> = span_stmt
+            .query_map([file], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                ))
+            })
+            .ok()
+            .map(|it| it.flatten().collect())
+            .unwrap_or_default();
+        if rows.is_empty() {
             continue;
+        }
+        let file_hunks = hunks.get(&file.replace('\\', "/"));
+        let filtered: Vec<&(String, String, String, u32, u32)> = match file_hunks {
+            Some(ranges) if !ranges.is_empty() => {
+                let hits: Vec<_> = rows
+                    .iter()
+                    .filter(|(_, _, _, line, end_line)| {
+                        let hi = (*end_line).max(*line);
+                        ranges.iter().any(|&(hs, he)| *line <= he && hi >= hs)
+                    })
+                    .collect();
+                if hits.is_empty() {
+                    rows.iter().collect()
+                } else {
+                    hits
+                }
+            }
+            _ => rows.iter().collect(),
         };
-        for s in rows {
+        for (name, label, kind, line, _) in filtered {
             if matches!(
-                s.kind.as_str(),
+                kind.as_str(),
                 "function" | "method" | "class" | "struct" | "interface" | "object" | "const"
             ) {
-                if !ambiguous.contains(&s.name.to_ascii_lowercase())
-                    && seen_names.insert(s.name.to_lowercase())
+                if !ambiguous.contains(&name.to_ascii_lowercase())
+                    && seen_names.insert(name.to_lowercase())
                 {
-                    query_names.push(s.name.clone());
+                    query_names.push(name.clone());
                 }
                 symbols.push(query::Item {
-                    name: s.name,
-                    label: s.label,
-                    kind: s.kind,
+                    name: name.clone(),
+                    label: label.clone(),
+                    kind: kind.clone(),
                     file: file.clone(),
-                    line: s.line,
+                    line: *line,
                     lines: Vec::new(),
                 });
             }
         }
     }
+    drop(span_stmt);
 
     for old in review::removed(root, base, &changed_files)?.names {
         if seen_names.insert(old.to_lowercase()) {

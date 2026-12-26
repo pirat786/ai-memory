@@ -177,6 +177,18 @@ pub fn run(args: AddArgs) -> Result<()> {
                 println!("Superseded: {}", list.join(", "));
             }
             if created {
+                if let Ok(conflicts) = db.detect_write_contradictions(&memory) {
+                    for (other, score, reason) in conflicts {
+                        let oid = short_id(&other.id);
+                        let snip = truncate_chars(&other.content, 100);
+                        println!(
+                            "Conflict warning: may contradict [{}#{}] ({:.0}%, {reason}): \"{snip}\" — pass --supersedes {oid} if replacing",
+                            other.kind,
+                            oid,
+                            score * 100.0
+                        );
+                    }
+                }
                 if let Ok(similar) = db.find_similar_memories(
                     &memory.project_id,
                     &memory.content,

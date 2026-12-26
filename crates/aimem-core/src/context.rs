@@ -25,6 +25,10 @@ pub struct RenderOptions {
     pub exclude_seen: HashMap<String, String>,
     /// Remove cross-section near-duplicate entries (Jaccard >= 0.72).
     pub deduplicate_semantic: bool,
+    /// Memory IDs whose anchored code changed significantly since link creation.
+    pub drifted_ids: HashSet<String>,
+    /// Memory IDs participating in an active `contradicts` edge.
+    pub conflict_ids: HashSet<String>,
 }
 
 pub fn tags(m: &Memory) -> impl Iterator<Item = &str> {
@@ -302,6 +306,7 @@ fn rank_with_hints_shared(
     git_hints: &[String],
     current_branch: Option<&str>,
     custom: &HashMap<String, String>,
+    drifted_ids: &HashSet<String>,
     mut semantic: Option<&mut crate::semantic::Query>,
 ) {
     let tokens = tokenize_with_aliases(query, custom);
@@ -309,7 +314,8 @@ fn rank_with_hints_shared(
         let (score, hits) =
             score_memory_with_aliases(m, query, &tokens, git_hints, current_branch, custom);
         let bonus = semantic.as_mut().map_or(0, |model| model.memory_score(m));
-        Reverse((score + bonus, hits))
+        let drift_penalty = if drifted_ids.contains(&m.id) { -25 } else { 0 };
+        Reverse((score + bonus + drift_penalty, hits))
     });
 }
 
@@ -320,8 +326,9 @@ pub fn rank_with_hints(
     current_branch: Option<&str>,
 ) {
     let custom = crate::db::load_config().aliases;
+    let empty = HashSet::new();
     let mut semantic = crate::semantic::Query::new(query);
-    rank_with_hints_shared(items, query, git_hints, current_branch, &custom, semantic.as_mut());
+    rank_with_hints_shared(items, query, git_hints, current_branch, &custom, &empty, semantic.as_mut());
 }
 
 pub fn rank(items: &mut [Memory], query: &str) {
@@ -514,6 +521,7 @@ pub fn render_with_options(
         &opts.git_hints,
         opts.current_branch.as_deref(),
         &custom_aliases,
+        &opts.drifted_ids,
         semantic.as_mut(),
     );
     rank_with_hints_shared(
@@ -522,6 +530,7 @@ pub fn render_with_options(
         &opts.git_hints,
         opts.current_branch.as_deref(),
         &custom_aliases,
+        &opts.drifted_ids,
         semantic.as_mut(),
     );
     if !opts.strict_query {
@@ -661,10 +670,14 @@ pub fn render_with_options(
             } else {
                 HashSet::new()
             };
+            let is_conflict = opts.conflict_ids.contains(&m.id);
             let is_dup = opts.mode != RenderMode::Full
                 && (section_seen.contains(&identity)
                     || (!is_pinned && seen_exact.contains(&norm_content))
-                    || (use_sem_dedup && !is_pinned && is_semantic_dup(&content_toks, &seen_token_sets)));
+                    || (use_sem_dedup
+                        && !is_pinned
+                        && !is_conflict
+                        && is_semantic_dup(&content_toks, &seen_token_sets)));
 
             if is_dup || included >= limit {
                 out.omitted_count += 1;
@@ -696,17 +709,25 @@ pub fn render_with_options(
             } else {
                 format!(" [from: {}]", m.project_id)
             };
+            let mut flags = String::new();
+            if opts.drifted_ids.contains(&m.id) {
+                flags.push_str(" [DRIFTED]");
+            }
+            if opts.conflict_ids.contains(&m.id) {
+                flags.push_str(" [CONFLICT]");
+            }
 
             let body = if opts.mode == RenderMode::Full {
-                format!("- [{}] {}{}{}", m.kind, snippet, labels, origin)
+                format!("- [{}] {}{}{}{}", m.kind, snippet, labels, origin, flags)
             } else {
                 format!(
-                    "- [{}#{}] {}{}{}",
+                    "- [{}#{}] {}{}{}{}",
                     m.kind,
                     short_id(&m.id),
                     snippet,
                     labels,
-                    origin
+                    origin,
+                    flags
                 )
             };
             let attribution = format!(" _(id: {:.8}, by {})_", m.id, m.source_agent);
@@ -884,9 +905,10 @@ fn render_smart(
             }
             let norm_content = crate::text::normalize_ws_lower(&m.content);
             let content_toks = crate::db::content_tokens(&m.content);
+            let is_conflict = opts.conflict_ids.contains(&m.id);
             let is_dup = !is_pinned
                 && (seen_exact.contains(&norm_content)
-                    || is_semantic_dup(&content_toks, &seen_token_sets));
+                    || (!is_conflict && is_semantic_dup(&content_toks, &seen_token_sets)));
             if is_dup {
                 out.omitted_count += 1;
                 out.entries.push(ContextPreviewEntry {
@@ -916,7 +938,14 @@ fn render_smart(
             } else {
                 format!(" [from: {}]", m.project_id)
             };
-            let line = format!("- [{}#{}] {}{}\n", m.kind, short_id(&m.id), snippet, origin);
+            let mut flags = String::new();
+            if opts.drifted_ids.contains(&m.id) {
+                flags.push_str(" [DRIFTED]");
+            }
+            if opts.conflict_ids.contains(&m.id) {
+                flags.push_str(" [CONFLICT]");
+            }
+            let line = format!("- [{}#{}] {}{}{}\n", m.kind, short_id(&m.id), snippet, origin, flags);
             let chars = line.chars().count();
             let header_len = if included == 0 { header.len() } else { 0 };
             let reason = if reserved + chars + header_len > cap {

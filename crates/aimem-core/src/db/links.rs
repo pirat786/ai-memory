@@ -12,12 +12,18 @@ pub struct MemoryLink {
     pub resolved_line: u32,
     pub status: String,
     pub verified_at: String,
+    #[serde(default)]
+    pub drift_score: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct LinkSyncReport {
     pub links_ok: usize,
     pub links_stale: usize,
+    #[serde(default)]
+    pub links_relocated: usize,
+    #[serde(default)]
+    pub links_drifted: usize,
 }
 
 const CODE_EXTS: &[&str] = &[
@@ -175,17 +181,59 @@ impl Database {
         let mut count = 0usize;
         for (kind, key, hit) in resolved {
             if let Some((file, line)) = hit {
+                let (norm_opt, sh_opt) = if kind == "symbol" {
+                    match crate::graph::fn_body_anchor(&memory.project_id, &file, &key) {
+                        Some((n, s)) => (Some(n), Some(s)),
+                        None => (None, None),
+                    }
+                } else {
+                    (None, None)
+                };
                 tx.execute(
                     "INSERT OR REPLACE INTO memory_links
-                     (memory_id, project_id, target_kind, target_key, resolved_file, resolved_line, status, verified_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'ok', ?7)",
-                    params![memory.id, memory.project_id, kind, key, file, line, now],
+                     (memory_id, project_id, target_kind, target_key, resolved_file, resolved_line, status, verified_at, anchor_norm_hash, anchor_shingles, drift_score)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'ok', ?7, ?8, ?9, 0.0)",
+                    params![memory.id, memory.project_id, kind, key, file, line, now, norm_opt, sh_opt],
                 )?;
                 count += 1;
             }
         }
         tx.commit()?;
         Ok(count)
+    }
+
+    pub fn verify_links_for_files(
+        &self,
+        project_id: &str,
+        changed_files: &[String],
+    ) -> Result<LinkSyncReport> {
+        if project_id == "global" || changed_files.is_empty() || !has_links_table(&self.conn) {
+            return Ok(LinkSyncReport::default());
+        }
+        let changed_norm: HashSet<String> = changed_files
+            .iter()
+            .map(|f| f.replace('\\', "/").to_lowercase())
+            .collect();
+        let mut stmt = self.conn.prepare(
+            "SELECT resolved_file, target_key FROM memory_links WHERE project_id = ?1",
+        )?;
+        let mut touched = false;
+        let rows = stmt.query_map([project_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows.flatten() {
+            let rf = row.0.replace('\\', "/").to_lowercase();
+            let tk = row.1.replace('\\', "/").to_lowercase();
+            if changed_norm.contains(&rf) || changed_norm.contains(&tk) {
+                touched = true;
+                break;
+            }
+        }
+        drop(stmt);
+        if !touched {
+            return Ok(LinkSyncReport::default());
+        }
+        self.verify_project_links(project_id)
     }
 
     pub fn verify_project_links(&self, project_id: &str) -> Result<LinkSyncReport> {
@@ -213,23 +261,42 @@ impl Database {
             per_mem.push((m.id.clone(), refs));
         }
 
-        // Also include existing linked targets for active memories in case text changed or link became stale
+        // Preserve existing anchors on persisted links so edits don't overwrite them.
+        type AnchorKey = (String, String, String);
+        type AnchorVal = (Option<Vec<u8>>, Option<Vec<u8>>, String, u32);
+        type ExistingLinkRow = (String, String, String, Option<Vec<u8>>, Option<Vec<u8>>, String, u32);
         let mut existing_stmt = self.conn.prepare(
-            "SELECT l.memory_id, l.target_kind, l.target_key
+            "SELECT l.memory_id, l.target_kind, l.target_key, l.anchor_norm_hash, l.anchor_shingles, l.resolved_file, l.resolved_line
              FROM memory_links l
              JOIN memories m ON m.id = l.memory_id
              WHERE l.project_id = ?1 AND m.deleted_at IS NULL",
         )?;
-        let existing_rows: Vec<(String, String, String)> = existing_stmt
-            .query_map([project_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-            .collect::<rusqlite::Result<_>>()?;
+        let existing_rows: Vec<ExistingLinkRow> =
+            existing_stmt
+                .query_map([project_id], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
         drop(existing_stmt);
 
-        for (_, kind, key) in &existing_rows {
+        let mut existing_anchors: HashMap<AnchorKey, AnchorVal> = HashMap::new();
+        for (mid, kind, key, norm, sh, rf, rl) in &existing_rows {
             let pair = (kind.clone(), key.clone());
             if ref_set.insert(pair.clone()) {
                 all_refs.push(pair);
             }
+            existing_anchors.insert(
+                (mid.clone(), kind.clone(), key.clone()),
+                (norm.clone(), sh.clone(), rf.clone(), *rl),
+            );
         }
 
         let Some(resolved) = crate::graph::resolve_refs(project_id, &all_refs)? else {
@@ -249,63 +316,170 @@ impl Database {
 
         let mut ok_count = 0usize;
         let mut stale_count = 0usize;
+        let mut relocated_count = 0usize;
+        let mut drifted_count = 0usize;
 
         let mut ins_stmt = tx.prepare_cached(
-            "INSERT OR REPLACE INTO memory_links
-             (memory_id, project_id, target_kind, target_key, resolved_file, resolved_line, status, verified_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'ok', ?7)",
+            "INSERT INTO memory_links
+             (memory_id, project_id, target_kind, target_key, resolved_file, resolved_line, status, verified_at, anchor_norm_hash, anchor_shingles, drift_score)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(memory_id, target_kind, target_key) DO UPDATE SET
+               resolved_file = excluded.resolved_file,
+               resolved_line = excluded.resolved_line,
+               status = excluded.status,
+               verified_at = excluded.verified_at,
+               anchor_norm_hash = COALESCE(memory_links.anchor_norm_hash, excluded.anchor_norm_hash),
+               anchor_shingles = COALESCE(memory_links.anchor_shingles, excluded.anchor_shingles),
+               drift_score = excluded.drift_score",
         )?;
         let mut fresh_keys: HashSet<(String, String, String)> = HashSet::new();
         for (mem_id, refs) in per_mem {
             for pair in refs {
                 if let Some(Some((file, line))) = resolved_map.get(&pair) {
-                    ins_stmt.execute(params![mem_id, project_id, pair.0, pair.1, file, line, now])?;
+                    let prev_anchor = existing_anchors.get(&(mem_id.clone(), pair.0.clone(), pair.1.clone()));
+                    let (mut norm_opt, mut sh_opt) = prev_anchor
+                        .map(|(n, s, _, _)| (n.clone(), s.clone()))
+                        .unwrap_or((None, None));
+                    let mut status = "ok";
+                    let mut drift_score = 0.0f64;
+                    if pair.0 == "symbol" {
+                        if let Some((cur_norm, cur_sh)) =
+                            crate::graph::fn_body_anchor(project_id, file, &pair.1)
+                        {
+                            if let (Some(ref an), Some(ref ash)) = (&norm_opt, &sh_opt) {
+                                if an != &cur_norm && !ash.is_empty() && !cur_sh.is_empty() {
+                                    let j = crate::graph::fn_body_shingle_jaccard(ash, &cur_sh);
+                                    if j < 0.45 {
+                                        status = "drifted";
+                                        drift_score = (1.0 - j).clamp(0.0, 1.0);
+                                        drifted_count += 1;
+                                    }
+                                }
+                            } else {
+                                norm_opt = Some(cur_norm);
+                                sh_opt = Some(cur_sh);
+                            }
+                        }
+                    }
+                    ins_stmt.execute(params![
+                        mem_id,
+                        project_id,
+                        pair.0,
+                        pair.1,
+                        file,
+                        line,
+                        status,
+                        now,
+                        norm_opt,
+                        sh_opt,
+                        drift_score
+                    ])?;
                     fresh_keys.insert((mem_id.clone(), pair.0, pair.1));
-                    ok_count += 1;
+                    if status == "ok" {
+                        ok_count += 1;
+                    }
                 }
             }
         }
         drop(ins_stmt);
 
-        // Re-verify persisted links that were not just inserted as fresh 'ok' rows above.
+        // Re-verify persisted links that were not just processed as fresh rows above.
+        type LinkCheckRow = (String, String, String, Option<Vec<u8>>, Option<Vec<u8>>);
         let mut check_stmt = tx.prepare(
-            "SELECT memory_id, target_kind, target_key FROM memory_links WHERE project_id = ?1",
+            "SELECT memory_id, target_kind, target_key, anchor_norm_hash, anchor_shingles
+             FROM memory_links WHERE project_id = ?1",
         )?;
-        let all_links: Vec<(String, String, String)> = check_stmt
-            .query_map([project_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        let all_links: Vec<LinkCheckRow> = check_stmt
+            .query_map([project_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?
             .collect::<rusqlite::Result<_>>()?;
         drop(check_stmt);
 
-        let mut upd_ok = tx.prepare_cached(
-            "UPDATE memory_links SET resolved_file = ?1, resolved_line = ?2, status = 'ok', verified_at = ?3
-             WHERE memory_id = ?4 AND target_kind = ?5 AND target_key = ?6",
+        let mut upd_status = tx.prepare_cached(
+            "UPDATE memory_links SET resolved_file = ?1, resolved_line = ?2, status = ?3, verified_at = ?4, drift_score = ?5
+             WHERE memory_id = ?6 AND target_kind = ?7 AND target_key = ?8",
         )?;
-        let mut upd_stale = tx.prepare_cached(
-            "UPDATE memory_links SET status = 'stale', verified_at = ?1
-             WHERE memory_id = ?2 AND target_kind = ?3 AND target_key = ?4",
-        )?;
-        for (mem_id, kind, key) in all_links {
+        for (mem_id, kind, key, norm_opt, sh_opt) in all_links {
             if fresh_keys.contains(&(mem_id.clone(), kind.clone(), key.clone())) {
                 continue;
             }
             match resolved_map.get(&(kind.clone(), key.clone())).and_then(|v| v.as_ref()) {
                 Some((file, line)) => {
-                    upd_ok.execute(params![file, line, now, mem_id, kind, key])?;
-                    ok_count += 1;
+                    let mut status = "ok";
+                    let mut drift_score = 0.0f64;
+                    if kind == "symbol" {
+                        if let (Some(ref an), Some(ref ash)) = (&norm_opt, &sh_opt) {
+                            if let Some((cur_norm, cur_sh)) =
+                                crate::graph::fn_body_anchor(project_id, file, &key)
+                            {
+                                if an != &cur_norm && !ash.is_empty() && !cur_sh.is_empty() {
+                                    let j = crate::graph::fn_body_shingle_jaccard(ash, &cur_sh);
+                                    if j < 0.45 {
+                                        status = "drifted";
+                                        drift_score = (1.0 - j).clamp(0.0, 1.0);
+                                        drifted_count += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    upd_status.execute(params![file, line, status, now, drift_score, mem_id, kind, key])?;
+                    if status == "ok" {
+                        ok_count += 1;
+                    }
                 }
                 None => {
-                    upd_stale.execute(params![now, mem_id, kind, key])?;
-                    stale_count += 1;
+                    let relocated = if kind == "symbol" {
+                        match (&norm_opt, &sh_opt) {
+                            (Some(n), Some(s)) => {
+                                crate::graph::relocate_fn_body(project_id, n, s)
+                            }
+                            (Some(n), None) => {
+                                crate::graph::relocate_fn_body(project_id, n, &[])
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((new_file, new_name, new_line)) = relocated {
+                        let conflict: bool = tx
+                            .query_row(
+                                "SELECT EXISTS(SELECT 1 FROM memory_links WHERE memory_id = ?1 AND target_kind = 'symbol' AND target_key = ?2)",
+                                params![mem_id, new_name],
+                                |r| r.get(0),
+                            )
+                            .unwrap_or(false);
+                        if !conflict {
+                            tx.execute(
+                                "UPDATE memory_links SET target_key = ?1, resolved_file = ?2, resolved_line = ?3, status = 'relocated', verified_at = ?4, drift_score = 0.0
+                                 WHERE memory_id = ?5 AND target_kind = ?6 AND target_key = ?7",
+                                params![new_name, new_file, new_line, now, mem_id, kind, key],
+                            )?;
+                        } else {
+                            upd_status.execute(params![new_file, new_line, "relocated", now, 0.0f64, mem_id, kind, key])?;
+                        }
+                        relocated_count += 1;
+                    } else {
+                        tx.execute(
+                            "UPDATE memory_links SET status = 'stale', verified_at = ?1
+                             WHERE memory_id = ?2 AND target_kind = ?3 AND target_key = ?4",
+                            params![now, mem_id, kind, key],
+                        )?;
+                        stale_count += 1;
+                    }
                 }
             }
         }
-        drop(upd_ok);
-        drop(upd_stale);
+        drop(upd_status);
 
         tx.commit()?;
         Ok(LinkSyncReport {
             links_ok: ok_count,
             links_stale: stale_count,
+            links_relocated: relocated_count,
+            links_drifted: drifted_count,
         })
     }
 
@@ -321,10 +495,10 @@ impl Database {
         }
         let mut stmt = self.conn.prepare(
             "SELECT m.id,m.project_id,m.kind,m.content,m.tags,m.source_agent,m.created_at,m.updated_at,m.deleted_at,
-                    l.target_kind,l.target_key,l.resolved_file
+                    l.target_kind,l.target_key,l.resolved_file,l.status
              FROM memory_links l
              JOIN memories m ON m.id = l.memory_id
-             WHERE l.project_id = ?1 AND m.deleted_at IS NULL AND l.status = 'ok'
+             WHERE l.project_id = ?1 AND m.deleted_at IS NULL AND l.status IN ('ok', 'relocated', 'drifted')
              ORDER BY m.updated_at DESC",
         )?;
         let rows = stmt.query_map([project_id], |r| {
@@ -332,7 +506,8 @@ impl Database {
             let kind: String = r.get(9)?;
             let key: String = r.get(10)?;
             let rfile: String = r.get(11)?;
-            Ok((mem, kind, key, rfile))
+            let status: String = r.get(12)?;
+            Ok((mem, kind, key, rfile, status))
         })?;
 
         let sym_low = symbol.trim().to_lowercase();
@@ -344,7 +519,7 @@ impl Database {
         let mut scored: Vec<(u8, Memory, String)> = Vec::new();
         let mut seen_ids = HashSet::new();
         for row in rows {
-            let (mem, kind, key, rfile) = row?;
+            let (mem, kind, key, rfile, status) = row?;
             if crate::context::inactive(&mem) {
                 continue;
             }
@@ -361,7 +536,12 @@ impl Database {
                 0u8
             };
             if rank > 0 && seen_ids.insert(mem.id.clone()) {
-                scored.push((rank, mem, format!("{kind}:{key}")));
+                let tag = if status == "drifted" {
+                    format!("{kind}:{key} [DRIFTED]")
+                } else {
+                    format!("{kind}:{key}")
+                };
+                scored.push((rank, mem, tag));
             }
         }
         scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.updated_at.cmp(&a.1.updated_at)));
@@ -377,11 +557,11 @@ impl Database {
             return Ok(Vec::new());
         }
         let mut stmt = self.conn.prepare(
-            "SELECT l.memory_id, l.project_id, l.target_kind, l.target_key, l.resolved_file, l.resolved_line, l.status, l.verified_at,
+            "SELECT l.memory_id, l.project_id, l.target_kind, l.target_key, l.resolved_file, l.resolved_line, l.status, l.verified_at, l.drift_score,
                     m.tags
              FROM memory_links l
              JOIN memories m ON m.id = l.memory_id
-             WHERE l.status = 'stale' AND m.deleted_at IS NULL
+             WHERE l.status IN ('stale', 'drifted') AND m.deleted_at IS NULL
                AND (?1 IS NULL OR l.project_id = ?1)
              ORDER BY l.verified_at DESC",
         )?;
@@ -395,8 +575,9 @@ impl Database {
                 resolved_line: r.get(5)?,
                 status: r.get(6)?,
                 verified_at: r.get(7)?,
+                drift_score: r.get::<_, f64>(8).unwrap_or(0.0),
             };
-            let tags: String = r.get(8)?;
+            let tags: String = r.get(9)?;
             Ok((link, tags))
         })?;
         let mut out = Vec::new();
@@ -424,5 +605,74 @@ mod tests {
         assert!(refs.contains(&("symbol".into(), "search_memories".into())));
         assert!(refs.contains(&("symbol".into(), "camelCaseHelper".into())));
         assert!(!refs.iter().any(|(_, k)| k.contains("github.com")));
+    }
+
+    #[test]
+    fn memory_edges_contradictions_and_drift_flags_work() {
+        let dir = std::env::temp_dir().join(format!("aimem_w1_edges_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(&dir.join("memory.db")).unwrap();
+        let m1 = db
+            .add_memory("proj-a", "decision", "Always use synchronous queue worker for jobs", "", "test")
+            .unwrap();
+        let m2 = db
+            .add_memory("proj-a", "decision", "Never use synchronous queue worker for jobs", "", "test")
+            .unwrap();
+        let conflicts = db.detect_write_contradictions(&m2).unwrap();
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+        assert_eq!(conflicts[0].0.id, m1.id);
+        let cids = db.conflicting_memory_ids("proj-a").unwrap();
+        assert!(cids.contains(&m1.id) && cids.contains(&m2.id));
+
+        let edges = db.memory_edges(&m2.id).unwrap();
+        assert!(edges.iter().any(|e| e.rel == "contradicts" && e.dst_id == m1.id));
+
+        let proj = db.ensure_project("proj-a", "proj-a", None).unwrap();
+        let opts = crate::context::RenderOptions {
+            conflict_ids: cids,
+            drifted_ids: std::iter::once(m1.id.clone()).collect(),
+            ..Default::default()
+        };
+        let rendered = crate::context::render_with_options(
+            &proj,
+            vec![],
+            db.list_memories(Some("proj-a"), 10).unwrap(),
+            "",
+            10,
+            4000,
+            &opts,
+        );
+        assert!(rendered.rendered.contains("[CONFLICT]"), "{}", rendered.rendered);
+        assert!(rendered.rendered.contains("[DRIFTED]"), "{}", rendered.rendered);
+
+        // Verify supersedes also records a typed memory edge.
+        let entry = InboxEntry::new(
+            "proj-a".into(),
+            "decision".into(),
+            "Use async channel worker for jobs".into(),
+            String::new(),
+            "test".into(),
+        );
+        let (m3, created, sup) = db.add_entry_with_supersedes(&entry, std::slice::from_ref(&m1.id)).unwrap();
+        assert!(created);
+        assert_eq!(sup, vec![m1.id.clone()]);
+        assert!(db
+            .memory_edges(&m3.id)
+            .unwrap()
+            .iter()
+            .any(|e| e.rel == "supersedes" && e.dst_id == m1.id));
+
+        // Data-driven divergence catches value substitution without any negation words.
+        let s1 = db
+            .add_memory("proj-b", "decision", "Store sessions in Postgres with 30s timeout", "", "test")
+            .unwrap();
+        let s2 = db
+            .add_memory("proj-b", "decision", "Store sessions in Redis with 5s timeout", "", "test")
+            .unwrap();
+        let sub_conflicts = db.detect_write_contradictions(&s2).unwrap();
+        assert_eq!(sub_conflicts.len(), 1, "{sub_conflicts:?}");
+        assert_eq!(sub_conflicts[0].0.id, s1.id);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

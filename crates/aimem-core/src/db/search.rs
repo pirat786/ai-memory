@@ -71,7 +71,105 @@ pub(crate) fn matches_filters(m: &Memory, opts: &SearchOptions) -> bool {
     true
 }
 
+fn vec_cosine_quantized(a: &[u8], b: &[u8]) -> f32 {
+    if a.len() != b.len() || a.is_empty() {
+        return 0.0;
+    }
+    let mut dot = 0i64;
+    let mut na = 0i64;
+    let mut nb = 0i64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let xi = x as i8 as i64;
+        let yi = y as i8 as i64;
+        dot += xi * yi;
+        na += xi * xi;
+        nb += yi * yi;
+    }
+    if na == 0 || nb == 0 {
+        0.0
+    } else {
+        (dot as f32 / ((na as f32).sqrt() * (nb as f32).sqrt())).clamp(0.0, 1.0)
+    }
+}
+
 impl Database {
+    /// Detect opposing statements against active memories in the same project and record `contradicts` edges.
+    pub fn detect_write_contradictions(
+        &self,
+        memory: &Memory,
+    ) -> Result<Vec<(Memory, f64, String)>> {
+        let target_norm = crate::text::normalize_ws_lower(&memory.content);
+        let target_tokens = content_tokens(&memory.content);
+        if target_tokens.len() < 3 {
+            return Ok(Vec::new());
+        }
+        let target_refs: HashSet<(String, String)> =
+            crate::db::extract_code_refs(&memory.content, &memory.tags)
+                .into_iter()
+                .collect();
+
+        let vec_map: HashMap<String, Vec<u8>> = if Self::has_table(&self.conn, "memory_vecs") {
+            let fp = crate::semantic::model_fingerprint();
+            if let Some(fp) = fp {
+                let mut stmt = self.conn.prepare(
+                    "SELECT memory_id, vec FROM memory_vecs WHERE model_fp = ?1",
+                )?;
+                let rows = stmt.query_map([fp], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                rows.filter_map(|r| r.ok()).collect()
+            } else {
+                HashMap::new()
+            }
+        } else {
+            HashMap::new()
+        };
+        let target_vec = vec_map.get(&memory.id);
+
+        let items = self.list_memories(Some(&memory.project_id), i64::MAX as usize)?;
+        let mut found: Vec<(Memory, f64, String)> = Vec::new();
+        for other in items {
+            if other.id == memory.id || crate::context::inactive(&other) {
+                continue;
+            }
+            if crate::text::normalize_ws_lower(&other.content) == target_norm {
+                continue;
+            }
+            let other_tokens = content_tokens(&other.content);
+            let lex_sim = jaccard_similarity(&target_tokens, &other_tokens);
+            let cos_sim = match (target_vec, vec_map.get(&other.id)) {
+                (Some(a), Some(b)) => vec_cosine_quantized(a, b) as f64,
+                _ => 0.0,
+            };
+            let shared_ref = !target_refs.is_empty()
+                && crate::db::extract_code_refs(&other.content, &other.tags)
+                    .iter()
+                    .any(|r| target_refs.contains(r));
+            let has_new_diff = target_tokens.iter().any(|t| !other_tokens.contains(t));
+            let has_old_diff = other_tokens.iter().any(|t| !target_tokens.contains(t));
+            let prescriptive =
+                matches!(memory.kind.as_str(), "decision" | "arch" | "pref") && other.kind == memory.kind;
+            let sim = lex_sim.max(cos_sim);
+
+            let is_conflict = has_new_diff
+                && has_old_diff
+                && lex_sim < 0.95
+                && ((shared_ref && sim >= 0.35) || (prescriptive && sim >= 0.45));
+            if is_conflict {
+                let reason = if shared_ref {
+                    "diverging values on same code target".to_string()
+                } else {
+                    "diverging prescriptive facts on same topic".to_string()
+                };
+                found.push((other, sim, reason));
+            }
+        }
+        found.sort_by(|a, b| b.1.total_cmp(&a.1));
+        found.truncate(3);
+        for (other, score, _) in &found {
+            let _ = self.upsert_memory_edge(&memory.id, &other.id, "contradicts", *score);
+        }
+        Ok(found)
+    }
+
     pub fn find_duplicates(&self, project_id: Option<&str>) -> Result<Vec<DuplicateGroup>> {
         let pid = project_id.filter(|s| !s.is_empty() && *s != "all");
         let items: Vec<Memory> = self
@@ -228,14 +326,56 @@ impl Database {
                 let mut seen_cand = HashSet::new();
                 candidates.retain(|m| matches_filters(m, opts) && seen_cand.insert(m.id.clone()));
 
-                let mut sem_hits: Vec<(f32, usize, Memory)> = candidates
-                    .into_iter()
-                    .filter_map(|m| {
-                        let (eff, strong) = semantic.memory_similarity(&m);
-                        let accepted = if briefing { eff >= 0.55 } else { eff > 0.0 };
-                        accepted.then_some((eff, strong, m))
-                    })
-                    .collect();
+                let has_vecs = Self::has_table(&self.conn, "memory_vecs");
+                let cached_vecs: HashMap<String, Vec<u8>> = if has_vecs {
+                    let mut out = HashMap::new();
+                    if let Ok(mut stmt) = self.conn.prepare(
+                        "SELECT memory_id, vec FROM memory_vecs WHERE model_fp = ?1",
+                    ) {
+                        if let Ok(rows) =
+                            stmt.query_map([semantic.fingerprint()], |r| {
+                                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+                            })
+                        {
+                            for row in rows.flatten() {
+                                out.insert(row.0, row.1);
+                            }
+                        }
+                    }
+                    out
+                } else {
+                    HashMap::new()
+                };
+
+                let qvec = semantic.query_vector().to_vec();
+                let mut cached_cands: Vec<(f32, Memory)> = Vec::new();
+                let mut uncached_cands: Vec<Memory> = Vec::new();
+                for m in candidates {
+                    if let Some(blob) = cached_vecs.get(&m.id) {
+                        let dot = crate::semantic::dot_quantized(&qvec, blob);
+                        cached_cands.push((dot, m));
+                    } else {
+                        uncached_cands.push(m);
+                    }
+                }
+                cached_cands.sort_by(|a, b| b.0.total_cmp(&a.0));
+                cached_cands.truncate(40);
+
+                let mut sem_hits: Vec<(f32, usize, Memory)> = Vec::new();
+                for (_, m) in cached_cands {
+                    let (eff, strong) = semantic.memory_similarity(&m);
+                    let accepted = if briefing { eff >= 0.55 } else { eff > 0.0 };
+                    if accepted {
+                        sem_hits.push((eff, strong, m));
+                    }
+                }
+                for m in uncached_cands {
+                    let (eff, strong) = semantic.memory_similarity(&m);
+                    let accepted = if briefing { eff >= 0.55 } else { eff > 0.0 };
+                    if accepted {
+                        sem_hits.push((eff, strong, m));
+                    }
+                }
                 sem_hits.sort_by(|a, b| {
                     b.0.total_cmp(&a.0).then_with(|| b.1.cmp(&a.1))
                 });

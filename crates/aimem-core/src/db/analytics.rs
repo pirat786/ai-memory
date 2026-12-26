@@ -140,8 +140,13 @@ impl Database {
             local.extend(self.list_memories(Some(&source), i64::MAX as usize)?);
         }
         local.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-        Ok(crate::context::render(
-            &proj, global, local, query, 30, max_chars, false,
+        let opts = crate::context::RenderOptions {
+            drifted_ids: self.drifted_memory_ids(project_id).unwrap_or_default(),
+            conflict_ids: self.conflicting_memory_ids(project_id).unwrap_or_default(),
+            ..Default::default()
+        };
+        Ok(crate::context::render_with_options(
+            &proj, global, local, query, 30, max_chars, &opts,
         ))
     }
 }

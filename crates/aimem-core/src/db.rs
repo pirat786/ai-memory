@@ -141,6 +141,15 @@ pub struct ContextPreview {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryEdge {
+    pub src_id: String,
+    pub dst_id: String,
+    pub rel: String,
+    pub confidence: f64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DuplicateGroup {
     pub reason: String,
     pub memories: Vec<Memory>,
@@ -203,7 +212,7 @@ impl Database {
         let version = |conn: &Connection| {
             conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
         };
-        if version(&self.conn)? >= 3 {
+        if version(&self.conn)? >= 4 {
             return Ok(());
         }
         let tx = self
@@ -234,6 +243,43 @@ impl Database {
                 CREATE INDEX IF NOT EXISTS idx_memory_links_target ON memory_links(project_id, target_key);",
             )?;
             tx.pragma_update(None, "user_version", 3)?;
+        }
+        if current < 4 {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS memory_vecs (
+                    memory_id TEXT PRIMARY KEY REFERENCES memories(id) ON DELETE CASCADE,
+                    model_fp TEXT NOT NULL,
+                    vec BLOB NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS memory_edges (
+                    src_id TEXT NOT NULL,
+                    dst_id TEXT NOT NULL,
+                    rel TEXT NOT NULL,
+                    confidence REAL NOT NULL DEFAULT 1.0,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (src_id, dst_id, rel)
+                );
+                CREATE INDEX IF NOT EXISTS idx_memory_edges_src ON memory_edges(src_id, rel);
+                CREATE INDEX IF NOT EXISTS idx_memory_edges_dst ON memory_edges(dst_id, rel);",
+            )?;
+            let cols: std::collections::HashSet<String> = {
+                let mut stmt = tx.prepare("PRAGMA table_info(memory_links)")?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+            if !cols.contains("anchor_norm_hash") {
+                tx.execute("ALTER TABLE memory_links ADD COLUMN anchor_norm_hash BLOB", [])?;
+            }
+            if !cols.contains("anchor_shingles") {
+                tx.execute("ALTER TABLE memory_links ADD COLUMN anchor_shingles BLOB", [])?;
+            }
+            if !cols.contains("drift_score") {
+                tx.execute(
+                    "ALTER TABLE memory_links ADD COLUMN drift_score REAL NOT NULL DEFAULT 0.0",
+                    [],
+                )?;
+            }
+            tx.pragma_update(None, "user_version", 4)?;
         }
         tx.commit()?;
         Ok(())
@@ -492,6 +538,131 @@ impl Database {
         Ok(None)
     }
 
+    pub fn upsert_memory_edge(
+        &self,
+        src_id: &str,
+        dst_id: &str,
+        rel: &str,
+        confidence: f64,
+    ) -> Result<()> {
+        if !Self::has_table(&self.conn, "memory_edges") {
+            return Ok(());
+        }
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "INSERT OR REPLACE INTO memory_edges (src_id, dst_id, rel, confidence, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![src_id, dst_id, rel, confidence, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn memory_edges(&self, memory_id: &str) -> Result<Vec<MemoryEdge>> {
+        if !Self::has_table(&self.conn, "memory_edges") {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT src_id, dst_id, rel, confidence, created_at
+             FROM memory_edges
+             WHERE src_id = ?1 OR dst_id = ?1
+             ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([memory_id], |r| {
+            Ok(MemoryEdge {
+                src_id: r.get(0)?,
+                dst_id: r.get(1)?,
+                rel: r.get(2)?,
+                confidence: r.get(3)?,
+                created_at: r.get(4)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(DbError::from)
+    }
+
+    pub fn conflicting_memory_ids(&self, project_id: &str) -> Result<std::collections::HashSet<String>> {
+        let mut out = std::collections::HashSet::new();
+        if !Self::has_table(&self.conn, "memory_edges") {
+            return Ok(out);
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT e.src_id, e.dst_id, s.tags, d.tags
+             FROM memory_edges e
+             JOIN memories s ON s.id = e.src_id
+             JOIN memories d ON d.id = e.dst_id
+             WHERE e.rel = 'contradicts'
+               AND s.deleted_at IS NULL AND d.deleted_at IS NULL
+               AND (s.project_id = ?1 OR d.project_id = ?1)",
+        )?;
+        let rows = stmt.query_map([project_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (s_id, d_id, s_tags, d_tags) = row?;
+            if !crate::context::is_inactive_tags(&s_tags)
+                && !crate::context::is_inactive_tags(&d_tags)
+            {
+                out.insert(s_id);
+                out.insert(d_id);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn drifted_memory_ids(&self, project_id: &str) -> Result<std::collections::HashSet<String>> {
+        let mut out = std::collections::HashSet::new();
+        if project_id == "global" || !Self::has_table(&self.conn, "memory_links") {
+            return Ok(out);
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT l.memory_id
+             FROM memory_links l
+             JOIN memories m ON m.id = l.memory_id
+             WHERE l.project_id = ?1 AND m.deleted_at IS NULL AND l.status = 'drifted'",
+        )?;
+        for row in stmt.query_map([project_id], |r| r.get::<_, String>(0))? {
+            out.insert(row?);
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn has_table(conn: &Connection, name: &str) -> bool {
+        conn.query_row(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1",
+            [name],
+            |_| Ok(()),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .is_some()
+    }
+
+    pub(crate) fn upsert_memory_vec(&self, memory_id: &str, content: &str, tags: &str) {
+        if !Self::has_table(&self.conn, "memory_vecs") {
+            return;
+        }
+        let Some(mut enc) = crate::semantic::Encoder::new() else {
+            return;
+        };
+        let text = if tags.trim().is_empty() {
+            content.to_string()
+        } else {
+            format!("{content} {tags}")
+        };
+        if let Some(blob) = enc.encode_quantized(&text) {
+            let _ = self.conn.execute(
+                "INSERT OR REPLACE INTO memory_vecs (memory_id, model_fp, vec) VALUES (?1, ?2, ?3)",
+                params![memory_id, enc.fingerprint(), blob],
+            );
+        }
+    }
+
     pub fn add_entry_dedup(&self, entry: &InboxEntry) -> Result<(Memory, bool)> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         if let Some(existing) =
@@ -507,6 +678,9 @@ impl Database {
             row_to_memory,
         )?;
         tx.commit()?;
+        if inserted {
+            self.upsert_memory_vec(&memory.id, &memory.content, &memory.tags);
+        }
         Ok((memory, inserted))
     }
 
@@ -542,16 +716,28 @@ impl Database {
         };
 
         let tag = format!("superseded_by:{}", crate::text::short_id(&memory.id));
+        let now = Utc::now().to_rfc3339();
+        let has_edges = Self::has_table(&tx, "memory_edges");
         let mut superseded_ids = Vec::new();
         for old_id in resolved_ids {
             if old_id == memory.id {
                 continue;
             }
             if Self::append_tag_conn(&tx, &old_id, &tag)?.is_some() {
+                if has_edges {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO memory_edges (src_id, dst_id, rel, confidence, created_at)
+                         VALUES (?1, ?2, 'supersedes', 1.0, ?3)",
+                        params![memory.id, old_id, now],
+                    )?;
+                }
                 superseded_ids.push(old_id);
             }
         }
         tx.commit()?;
+        if created {
+            self.upsert_memory_vec(&memory.id, &memory.content, &memory.tags);
+        }
         Ok((memory, created, superseded_ids))
     }
 
@@ -645,7 +831,11 @@ impl Database {
         if affected == 0 {
             return Ok(None);
         }
-        self.get_memory(id)
+        let updated = self.get_memory(id)?;
+        if let Some(ref mem) = updated {
+            self.upsert_memory_vec(&mem.id, &mem.content, &mem.tags);
+        }
+        Ok(updated)
     }
 
     pub fn soft_delete_memory(&self, id: &str) -> Result<bool> {

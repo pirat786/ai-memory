@@ -143,6 +143,12 @@ pub(super) struct Parsed {
     pub node_ends: Vec<u32>,
     pub edges: Vec<(String, String, String, u32)>,
     #[serde(skip)]
+    pub edge_args: Vec<Option<u32>>,
+    #[serde(skip)]
+    pub contracts: Vec<super::parser::NodeContract>,
+    #[serde(skip)]
+    pub type_refs: Vec<super::parser::TypeRef>,
+    #[serde(skip)]
     pub source: Option<String>,
     #[serde(skip)]
     pub fn_bodies: Vec<super::parser::ExtractedBody>,

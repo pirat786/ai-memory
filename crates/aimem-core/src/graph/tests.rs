@@ -34,6 +34,9 @@ fn index_pagination_and_cascades() {
             .collect(),
         node_ends: vec![],
                 fn_bodies: vec![],
+        edge_args: vec![],
+        contracts: vec![],
+        type_refs: vec![],
         source: None,
     };
     insert(&c, p, "1").unwrap();
@@ -200,6 +203,9 @@ fn project_tree_and_file_symbols_work() {
             edges: vec![("query_all".into(), "query_all".into(), "open_db".into(), 22)],
             node_ends: vec![],
                 fn_bodies: vec![],
+        edge_args: vec![],
+        contracts: vec![],
+        type_refs: vec![],
             source: None,
         },
         "1",
@@ -216,6 +222,9 @@ fn project_tree_and_file_symbols_work() {
             ],
             node_ends: vec![],
                 fn_bodies: vec![],
+        edge_args: vec![],
+        contracts: vec![],
+        type_refs: vec![],
             source: None,
         },
         "2",
@@ -258,6 +267,9 @@ fn tree_filters_generic_noise_and_respects_language_boundaries() {
             ],
             node_ends: vec![],
                 fn_bodies: vec![],
+        edge_args: vec![],
+        contracts: vec![],
+        type_refs: vec![],
             source: None,
         },
         "1",
@@ -276,6 +288,9 @@ fn tree_filters_generic_noise_and_respects_language_boundaries() {
             edges: vec![("SyncDashboard".into(), "SyncDashboard".into(), "get".into(), 5)],
             node_ends: vec![],
                 fn_bodies: vec![],
+        edge_args: vec![],
+        contracts: vec![],
+        type_refs: vec![],
             source: None,
         },
         "2",
@@ -289,6 +304,9 @@ fn tree_filters_generic_noise_and_respects_language_boundaries() {
             edges: vec![("run_worker".into(), "run_worker".into(), "sync_stock".into(), 2)],
             node_ends: vec![],
                 fn_bodies: vec![],
+        edge_args: vec![],
+        contracts: vec![],
+        type_refs: vec![],
             source: None,
         },
         "3",
@@ -346,6 +364,9 @@ fn brief_and_compact_map_and_prompt_hints_work() {
                 edges: vec![("build_plan".into(), "build_plan".into(), "validate_plan".into(), 12)],
                 node_ends: vec![],
                 fn_bodies: vec![],
+        edge_args: vec![],
+        contracts: vec![],
+        type_refs: vec![],
                 source: None,
             },
             "1",
@@ -359,6 +380,9 @@ fn brief_and_compact_map_and_prompt_hints_work() {
                 edges: vec![("execute_cli".into(), "execute_cli".into(), "build_plan".into(), 8)],
                 node_ends: vec![],
                 fn_bodies: vec![],
+        edge_args: vec![],
+        contracts: vec![],
+        type_refs: vec![],
                 source: None,
             },
             "2",
@@ -372,6 +396,9 @@ fn brief_and_compact_map_and_prompt_hints_work() {
                 edges: vec![("test_plan".into(), "test_plan".into(), "build_plan".into(), 3)],
                 node_ends: vec![],
                 fn_bodies: vec![],
+        edge_args: vec![],
+        contracts: vec![],
+        type_refs: vec![],
                 source: None,
             },
             "3",
@@ -514,6 +541,9 @@ fn ambiguity_depends_on_project_definitions() {
                 edges: vec![],
                 node_ends: vec![],
                 fn_bodies: vec![],
+        edge_args: vec![],
+        contracts: vec![],
+        type_refs: vec![],
                 source: None,
             },
             "1",
@@ -989,4 +1019,140 @@ fn rust_macro_arguments_preserve_nested_calls_and_locations() {
         .map(|(from, _, to, line)| (from.as_str(), to.as_str(), *line))
         .collect();
     assert_eq!(calls, [("sample", "fetch", 3), ("sample", "prepare", 3), ("sample", "decode", 4)]);
+}
+
+#[test]
+fn wave1_contracts_pack_hunk_diff_arity_clone_drift_and_self_healing_links() {
+    let _guard = GRAPH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("aimem-w1-graph-{}", uuid::Uuid::new_v4()));
+    let repo = dir.join(format!("w1-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(repo.join("src")).unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    git(&["init", "-q", "-b", "main"]);
+    let lib_v1 = r#"/// Holds calibration parameters.
+pub struct CalibCfg {
+    pub offset: i32,
+    pub scale: f64,
+}
+
+/// Apply calibration to a reading.
+pub fn compute_metric(val: i32, cfg: &CalibCfg) -> i32 {
+    let base = val + cfg.offset;
+    let mut acc = base * 2;
+    if acc > 100 {
+        acc = acc - 10;
+    } else {
+        acc = acc + 5;
+    }
+    acc * 3
+}
+
+pub fn untouched_sibling(x: i32) -> i32 {
+    x + 1
+}
+
+pub fn clone_metric(num: i32, conf: &CalibCfg) -> i32 {
+    let start = num + conf.offset;
+    let mut total = start * 2;
+    if total > 100 {
+        total = total - 10;
+    } else {
+        total = total + 5;
+    }
+    total * 3
+}
+"#;
+    let caller_v1 = r#"use crate::lib::{CalibCfg, compute_metric, untouched_sibling};
+
+pub fn run_all(cfg: &CalibCfg) -> i32 {
+    let a = compute_metric(10, cfg);
+    let b = untouched_sibling(a);
+    b
+}
+"#;
+    fs::write(repo.join("src/lib.rs"), lib_v1).unwrap();
+    fs::write(repo.join("src/caller.rs"), caller_v1).unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "init"]);
+
+    let pid = crate::project::detect_project(Some(&repo)).id;
+    index(&repo, &pid, true).unwrap();
+
+    // 1. Verify contracts, type_refs, and pack() Multi-LOD capsule.
+    let cap = pack(&repo, &pid, None, "compute_metric", 1200, None, false).unwrap();
+    let rendered = format_pack(&cap);
+    assert!(rendered.contains("Target (LOD 0)"), "{rendered}");
+    assert!(rendered.contains("compute_metric"), "{rendered}");
+    assert!(rendered.contains("CalibCfg"), "{rendered}");
+    assert!(rendered.contains("caller"), "{rendered}");
+
+    // 2. Edit only `compute_metric`: change arity 2 -> 3 and body (leaving `clone_metric` & `untouched_sibling` untouched).
+    let lib_v2 = lib_v1.replace(
+        "pub fn compute_metric(val: i32, cfg: &CalibCfg) -> i32 {\n    let base = val + cfg.offset;\n    let mut acc = base * 2;\n    if acc > 100 {\n        acc = acc - 10;\n    } else {\n        acc = acc + 5;\n    }\n    acc * 3\n}",
+        "pub fn compute_metric(val: i32, cfg: &CalibCfg, extra: i32) -> i32 {\n    let base = val + cfg.offset + extra;\n    let mut acc = base * 4;\n    if acc > 200 {\n        acc = acc - 20;\n    } else {\n        acc = acc + 7;\n    }\n    acc * 5\n}",
+    );
+    fs::write(repo.join("src/lib.rs"), &lib_v2).unwrap();
+    index(&repo, &pid, false).unwrap();
+
+    // Hunk-to-symbol diff_from keeps compute_metric and omits untouched_sibling!
+    let diff = diff_from(&repo, &pid, None, 20, None).unwrap();
+    let sym_names: Vec<&str> = diff.symbols.iter().map(|s| s.name.as_str()).collect();
+    assert!(sym_names.contains(&"compute_metric"), "{sym_names:?}");
+    assert!(!sym_names.contains(&"untouched_sibling"), "{sym_names:?}");
+
+    // check_diff catches BOTH arity mismatch AND unpropagated clone drift!
+    let chk = check_diff(&repo, &pid, None, 20).unwrap();
+    assert!(
+        chk.arity_mismatches.iter().any(|s| s.contains("compute_metric") && s.contains("2 args")),
+        "{chk:?}"
+    );
+    assert!(
+        chk.clone_drifts.iter().any(|s| s.contains("clone_metric")),
+        "{chk:?}"
+    );
+
+    // 3. Test AST-anchored self-healing relocation when a function is renamed with same body.
+    let db = crate::db::Database::open(&dir.join("memory.db")).unwrap();
+    let mem = db
+        .add_memory(&pid, "arch", "Helper `clone_metric` computes scaled offset.", "", "test")
+        .unwrap();
+    let linked = db.sync_memory_links(&mem).unwrap();
+    assert!(linked >= 1);
+
+    let lib_v3 = lib_v2.replace("pub fn clone_metric(", "pub fn clone_metric_renamed(");
+    fs::write(repo.join("src/lib.rs"), &lib_v3).unwrap();
+    index(&repo, &pid, false).unwrap();
+
+    let report = db.verify_project_links(&pid).unwrap();
+    assert!(report.links_relocated >= 1, "{report:?}");
+
+    // Rewrite the relocated function's body substantially to verify drift detection.
+    let lib_v4 = lib_v3.replace(
+        "pub fn clone_metric_renamed(num: i32, conf: &CalibCfg) -> i32 {\n    let start = num + conf.offset;\n    let mut total = start * 2;\n    if total > 100 {\n        total = total - 10;\n    } else {\n        total = total + 5;\n    }\n    total * 3\n}",
+        "pub fn clone_metric_renamed(num: i32, conf: &CalibCfg) -> i32 {\n    match num {\n        0 => conf.scale as i32,\n        1..=9 => num.wrapping_mul(7).saturating_add(conf.offset),\n        _ => { for k in 0..4 { let _ = k + conf.offset; } 42 }\n    }\n}",
+    );
+    fs::write(repo.join("src/lib.rs"), &lib_v4).unwrap();
+    index(&repo, &pid, false).unwrap();
+
+    let drift_report = db.verify_project_links(&pid).unwrap();
+    assert!(drift_report.links_drifted >= 1, "{drift_report:?}");
+    assert!(db.drifted_memory_ids(&pid).unwrap().contains(&mem.id));
+
+    let _ = fs::remove_file(storage::path(&pid));
+    let _ = fs::remove_dir_all(&dir);
 }

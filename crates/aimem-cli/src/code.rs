@@ -116,6 +116,28 @@ pub enum Action {
     Verify,
     /// Calls to definitions removed since the base revision
     BrokenRefs(Review),
+    /// Compile a budget-optimal Multi-LOD Edit Capsule (target body, data contracts, call sites, skeletons, memories)
+    Pack {
+        /// Target file, symbol, path#symbol, or short query
+        target: String,
+        #[arg(long, default_value_t = 1200)]
+        budget: usize,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Zero-LSP diff pre-flight: broken refs, arity mismatches, and unpropagated AST clone edits
+    CheckDiff {
+        #[arg(long)]
+        base: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
     /// Exact, Type-2 AST, Type-3 near-clone, and drifted-helper duplicate detection
     Duplicates(DuplicatesArgs),
     /// File churn in the last 100 commits weighted by caller files
@@ -237,6 +259,44 @@ fn emit_output<T: serde::Serialize>(json: bool, value: &T, text: impl FnOnce() -
         text()
     };
     crate::stats::emit_stdout(&out);
+}
+
+pub(crate) fn render_pack(
+    cwd: Option<&std::path::Path>,
+    target: &str,
+    budget: usize,
+    session: Option<&str>,
+    force: bool,
+    json: bool,
+    _skip_verify: bool,
+) -> aimem_core::db::Result<crate::daemon::CapturedOutput> {
+    let project = detect_project(cwd);
+    let db = aimem_core::db::Database::open_read_only_default().ok();
+    let stamps = session.map(|s| {
+        aimem_core::telemetry::session_read_files(s, &read_scope(&project))
+    });
+    let cap = graph::pack(
+        &project.root_path,
+        &project.id,
+        db.as_ref(),
+        target,
+        budget,
+        stamps.as_ref(),
+        force,
+    )?;
+    let stdout = if json {
+        format!("{}\n", serde_json::to_string(&cap).unwrap_or_default())
+    } else {
+        format!("{}\n", graph::format_pack(&cap))
+    };
+    let count = cap.sections.len();
+    Ok(crate::daemon::CapturedOutput {
+        stdout,
+        stderr: String::new(),
+        result_count: Some(count),
+        project_id: Some(project.id),
+        tokens_exact: false,
+    })
 }
 
 pub(crate) fn render_tree(
@@ -767,6 +827,20 @@ impl Action {
                     },
                 ))
             }
+            Action::Pack {
+                target,
+                budget,
+                session,
+                force,
+                json,
+            } if session.is_none() && !*force => Some(crate::daemon::DaemonOp::CodePack(
+                crate::daemon::CodePackRequest {
+                    cwd,
+                    target: target.clone(),
+                    budget: *budget,
+                    json: *json,
+                },
+            )),
             Action::Duplicates(opts) => Some(crate::daemon::DaemonOp::CodeDuplicates(
                 crate::daemon::CodeDuplicatesRequest {
                     cwd,
@@ -852,6 +926,23 @@ pub fn run(action: Action, cwd: Option<&std::path::Path>) -> aimem_core::db::Res
         }
         Action::BrokenRefs(opts) | Action::Hotspots(opts) | Action::Unused(opts) => {
             run_review_action(&project, &action, opts)?;
+        }
+        Action::Pack {
+            target,
+            budget,
+            session,
+            force,
+            json,
+        } => {
+            render_pack(cwd, target, *budget, session.as_deref(), *force, *json, false)?.emit();
+        }
+        Action::CheckDiff { base, limit, json } => {
+            let rep = graph::check_diff(&project.root_path, id, base.as_deref(), *limit)?;
+            if *json {
+                print_json(&rep);
+            } else {
+                println!("{}", graph::format_diff_check(&rep));
+            }
         }
         Action::Duplicates(_)
         | Action::Outline { .. }

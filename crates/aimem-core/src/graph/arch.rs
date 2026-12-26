@@ -1356,6 +1356,20 @@ fn classify_caller_confidence(
 
 type CallerSite = (String, String, String, u32, &'static str);
 
+pub(super) fn callers_for_target(
+    c: &Connection,
+    target_file: &str,
+    target_name: &str,
+    limit: usize,
+) -> Result<Vec<(String, String, u32)>> {
+    let graph = build_import_graph(c)?;
+    let sites = scope_aware_callers(c, &graph, target_file, target_name, limit)?;
+    Ok(sites
+        .into_iter()
+        .map(|(_src, label, file, line, _conf)| (file, label, line))
+        .collect())
+}
+
 fn scope_aware_callers(
     c: &Connection,
     graph: &ImportGraph,

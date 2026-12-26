@@ -1,5 +1,5 @@
 use super::*;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::process::Command;
 
 #[derive(Serialize, Debug)]
@@ -866,4 +866,375 @@ pub fn review(
         }
         _ => Err(fail("Unknown review")),
     }
+}
+
+#[derive(Serialize, Debug, Clone, Default)]
+pub struct DiffCheckReport {
+    pub changed_files: Vec<String>,
+    pub broken_refs: Vec<String>,
+    pub arity_mismatches: Vec<String>,
+    pub clone_drifts: Vec<String>,
+}
+
+fn baseline_bodies(
+    root: &Path,
+    base: Option<&str>,
+    selected: &HashSet<String>,
+) -> HashMap<String, Vec<parser::ExtractedBody>> {
+    let mut out = HashMap::new();
+    if selected.is_empty() {
+        return out;
+    }
+    let rev = base.unwrap_or("HEAD");
+    if rev.starts_with('-') || rev.is_empty() {
+        return out;
+    }
+    let mut cmd = Command::new("git");
+    crate::project::no_window(&mut cmd);
+    let Ok(listing) = cmd
+        .args(["ls-tree", "-r", "-l", "-z", rev, "--"])
+        .current_dir(root)
+        .output()
+    else {
+        return out;
+    };
+    if !listing.status.success() {
+        return out;
+    }
+    let listing_text = String::from_utf8_lossy(&listing.stdout);
+    let mut blobs = Vec::new();
+    for entry in listing_text.split('\0').filter(|s| !s.is_empty()) {
+        let Some((meta, path)) = entry.split_once('\t') else {
+            continue;
+        };
+        let norm = path.replace('\\', "/");
+        if !selected.contains(&norm) || !parser::supports(&norm) {
+            continue;
+        }
+        let parts: Vec<_> = meta.split_whitespace().collect();
+        if parts.len() == 4 && parts[3].parse::<usize>().unwrap_or(usize::MAX) <= 1024 * 1024 {
+            blobs.push((norm, parts[2].to_string()));
+        }
+    }
+    let mut parsers = HashMap::new();
+    for chunk in blobs.chunks(128) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::process::Stdio;
+        let mut cmd = Command::new("git");
+        crate::project::no_window(&mut cmd);
+        let Ok(mut child) = cmd
+            .args(["cat-file", "--batch"])
+            .current_dir(root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+        else {
+            break;
+        };
+        let Some(mut input) = child.stdin.take() else {
+            continue;
+        };
+        let Some(stdout) = child.stdout.take() else {
+            continue;
+        };
+        let mut output = BufReader::new(stdout);
+        for (path, hash) in chunk {
+            if writeln!(input, "{hash}").is_err() {
+                break;
+            }
+            let mut line = String::new();
+            if output.read_line(&mut line).is_err() {
+                break;
+            }
+            let Some(size) = line
+                .split_whitespace()
+                .nth(2)
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|n| *n <= 1024 * 1024)
+            else {
+                break;
+            };
+            let mut source = vec![0; size + 1];
+            if output.read_exact(&mut source).is_err() {
+                break;
+            }
+            if let Ok(text) = std::str::from_utf8(&source[..size]) {
+                let bodies = parser::extract_function_bodies_with_cache(&mut parsers, path, text);
+                if !bodies.is_empty() {
+                    out.insert(path.clone(), bodies);
+                }
+            }
+        }
+        drop(input);
+        let _ = child.wait();
+    }
+    out
+}
+
+/// Zero-LSP pre-flight audit of the current diff: broken references, arity mismatches
+/// on unambiguously modified free functions, and unpropagated AST clone edits.
+pub fn check_diff(
+    root: &Path,
+    id: &str,
+    base: Option<&str>,
+    limit: usize,
+) -> Result<DiffCheckReport> {
+    ensure_indexed(root, id)?;
+    let lim = limit.clamp(1, 200);
+    let changed_files: Vec<String> = crate::project::changed_since(root, base, true)?
+        .into_iter()
+        .filter(|p| engine::eligible(p))
+        .collect();
+    if changed_files.is_empty() {
+        return Ok(DiffCheckReport::default());
+    }
+    let c = read(&storage::path(id))?;
+    let broken_refs = broken(&c, root, base, lim)?;
+    let hunks = brief::changed_hunk_ranges(root, base);
+    let changed_set: HashSet<String> = changed_files
+        .iter()
+        .map(|f| f.replace('\\', "/"))
+        .collect();
+
+    // 1. Zero-LSP arity verification on unambiguous modified free functions.
+    let mut arity_mismatches = Vec::new();
+    if table_exists(&c, "node_contracts") && table_has_column(&c, "calls", "arg_count") {
+        let mut seen_fn = HashSet::new();
+        let mut touched_fns: Vec<(String, u32, Option<u32>)> = Vec::new();
+        let mut stmt = c.prepare(
+            "SELECT nc.name, nc.kind, nc.line, nc.end_line, nc.arity_min, nc.arity_max
+             FROM node_contracts nc JOIN files f ON f.id = nc.file
+             WHERE f.path = ?1 AND nc.kind = 'function' AND nc.arity_min IS NOT NULL",
+        )?;
+        for file in &changed_files {
+            let norm = file.replace('\\', "/");
+            let file_hunks = hunks.get(&norm);
+            let rows: Vec<(String, String, u32, u32, u32, Option<u32>)> = stmt
+                .query_map([file], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                })
+                .ok()
+                .map(|it| it.flatten().collect())
+                .unwrap_or_default();
+            for (name, _kind, line, end_line, amin, amax) in rows {
+                let overlaps = match file_hunks {
+                    Some(ranges) if !ranges.is_empty() => ranges
+                        .iter()
+                        .any(|&(hs, he)| line <= he && end_line.max(line) >= hs),
+                    _ => false,
+                };
+                if overlaps && seen_fn.insert(name.to_lowercase()) {
+                    touched_fns.push((name, amin, amax));
+                }
+            }
+        }
+        drop(stmt);
+
+        let mut def_check = c.prepare_cached(
+            "SELECT count(*), min(arity_min), max(arity_min), count(CASE WHEN arity_max IS NULL THEN 1 END), min(arity_max), max(arity_max)
+             FROM node_contracts WHERE lower(name) = lower(?1) AND arity_min IS NOT NULL",
+        )?;
+        let mut call_stmt = c.prepare_cached(
+            "SELECT f.path, cl.line, cl.arg_count
+             FROM calls cl JOIN files f ON f.id = cl.file
+             WHERE lower(cl.dst) = lower(?1) AND cl.arg_count IS NOT NULL
+               AND (cl.arg_count < ?2 OR (?3 IS NOT NULL AND cl.arg_count > ?3))
+             ORDER BY f.path, cl.line
+             LIMIT ?4",
+        )?;
+        for (name, amin, amax) in touched_fns {
+            // Require consistent arity across all definitions (no overloaded/ambiguous names or variadics).
+            let ok_unique = def_check
+                .query_row([&name], |r| {
+                    let cnt: i64 = r.get(0)?;
+                    let min_lo: Option<u32> = r.get(1)?;
+                    let max_lo: Option<u32> = r.get(2)?;
+                    let null_max: i64 = r.get(3)?;
+                    let min_hi: Option<u32> = r.get(4)?;
+                    let max_hi: Option<u32> = r.get(5)?;
+                    Ok(cnt == 1
+                        || (cnt > 1
+                            && min_lo == max_lo
+                            && (null_max == cnt || (null_max == 0 && min_hi == max_hi))))
+                })
+                .unwrap_or(false);
+            if !ok_unique {
+                continue;
+            }
+            let expected = match amax {
+                Some(hi) if hi == amin => format!("{amin}"),
+                Some(hi) => format!("{amin}..={hi}"),
+                None => format!("{amin}+"),
+            };
+            if let Ok(rows) = call_stmt.query_map(
+                params![&name, amin, amax, (lim - arity_mismatches.len()) as i64],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, u32>(1)?,
+                        r.get::<_, u32>(2)?,
+                    ))
+                },
+            ) {
+                for (path, line, argc) in rows.flatten() {
+                    arity_mismatches.push(format!(
+                        "[arity] {path}:{line} calls {name} with {argc} args (expected {expected})"
+                    ));
+                    if arity_mismatches.len() >= lim {
+                        break;
+                    }
+                }
+            }
+            if arity_mismatches.len() >= lim {
+                break;
+            }
+        }
+    }
+
+    // 2. Clone-Propagation Guard: alert when a modified function matched an unedited AST clone.
+    let mut clone_drifts = Vec::new();
+    if table_exists(&c, "fn_bodies") {
+        let base_map = baseline_bodies(root, base, &changed_set);
+        if !base_map.is_empty() {
+            type CurBodyRow = (String, String, u32, Vec<u8>, Vec<u8>, usize, Vec<u64>);
+            let mut cur_bodies: Vec<CurBodyRow> = Vec::new();
+            let mut cur_exact_by_file_name: HashMap<(String, String), Vec<[u8; 32]>> =
+                HashMap::new();
+            if let Ok(mut stmt) = c.prepare(
+                "SELECT f.path, b.name, b.line, b.exact_hash, b.norm_hash, b.token_count, b.shingles
+                 FROM fn_bodies b JOIN files f ON f.id = b.file",
+            ) {
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, u32>(2)?,
+                        r.get::<_, Vec<u8>>(3)?,
+                        r.get::<_, Vec<u8>>(4)?,
+                        r.get::<_, usize>(5)?,
+                        r.get::<_, Vec<u8>>(6)?,
+                    ))
+                }) {
+                    for row in rows.flatten() {
+                        if row.3.len() == 32 {
+                            let eh: [u8; 32] = row.3.clone().try_into().unwrap();
+                            cur_exact_by_file_name
+                                .entry((row.0.replace('\\', "/"), row.1.clone()))
+                                .or_default()
+                                .push(eh);
+                        }
+                        let sh = decode_shingles_blob(&row.6);
+                        cur_bodies.push((row.0.replace('\\', "/"), row.1, row.2, row.3, row.4, row.5, sh));
+                    }
+                }
+            }
+
+            let mut modified_keys = HashSet::new();
+            let mut modified_base: Vec<(&str, &parser::ExtractedBody)> = Vec::new();
+            for (file, bodies) in &base_map {
+                for b in bodies {
+                    let unchanged = cur_exact_by_file_name
+                        .get(&(file.clone(), b.name.clone()))
+                        .is_some_and(|list| list.contains(&b.exact_hash));
+                    if !unchanged && b.token_count >= 14 && (b.end_line - b.line + 1) >= 5 {
+                        modified_keys.insert((file.clone(), b.name.clone()));
+                        modified_base.push((file.as_str(), b));
+                    }
+                }
+            }
+
+            let mut seen_alerts = HashSet::new();
+            for (mfile, mb) in modified_base {
+                for (ofile, oname, oline, _oexact, onorm, otoks, osh) in &cur_bodies {
+                    if modified_keys.contains(&(ofile.clone(), oname.clone())) {
+                        continue;
+                    }
+                    let pct = if onorm.as_slice() == mb.norm_hash.as_slice() && *otoks >= 14 {
+                        Some(100u32)
+                    } else if mb.shingles.len() >= 10 && osh.len() >= 10 {
+                        let ratio = mb.token_count.min(*otoks) as f64
+                            / mb.token_count.max(*otoks).max(1) as f64;
+                        if ratio >= 0.60 {
+                            let common = {
+                                let (mut i, mut j, mut cnt) = (0usize, 0usize, 0usize);
+                                while i < mb.shingles.len() && j < osh.len() {
+                                    match mb.shingles[i].cmp(&osh[j]) {
+                                        std::cmp::Ordering::Less => i += 1,
+                                        std::cmp::Ordering::Greater => j += 1,
+                                        std::cmp::Ordering::Equal => {
+                                            cnt += 1;
+                                            i += 1;
+                                            j += 1;
+                                        }
+                                    }
+                                }
+                                cnt
+                            };
+                            let union = mb.shingles.len() + osh.len() - common;
+                            let j = if union == 0 {
+                                0.0
+                            } else {
+                                common as f64 / union as f64
+                            };
+                            (j >= 0.72).then_some((j * 100.0).round() as u32)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(p) = pct {
+                        if seen_alerts.insert((mfile.to_string(), mb.name.clone(), ofile.clone(), oname.clone())) {
+                            clone_drifts.push(format!(
+                                "[clone-drift] Modified {mfile}:{}, which matched {ofile}:L{oline} ({oname}) ({p}% AST clone) — verify if it needs the same change",
+                                mb.name
+                            ));
+                            if clone_drifts.len() >= lim {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if clone_drifts.len() >= lim {
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(DiffCheckReport {
+        changed_files,
+        broken_refs,
+        arity_mismatches,
+        clone_drifts,
+    })
+}
+
+pub fn format_diff_check(rep: &DiffCheckReport) -> String {
+    if rep.changed_files.is_empty() {
+        return "No changed source files detected.".into();
+    }
+    let total = rep.broken_refs.len() + rep.arity_mismatches.len() + rep.clone_drifts.len();
+    if total == 0 {
+        return format!(
+            "check-diff: clean ({} changed files, 0 broken refs, 0 arity mismatches, 0 clone drifts)",
+            rep.changed_files.len()
+        );
+    }
+    let mut lines = vec![format!(
+        "## Diff Check ({} files, {} findings)",
+        rep.changed_files.len(),
+        total
+    )];
+    lines.extend(rep.broken_refs.iter().map(|s| format!("- [broken-ref] {s}")));
+    lines.extend(rep.arity_mismatches.iter().map(|s| format!("- {s}")));
+    lines.extend(rep.clone_drifts.iter().map(|s| format!("- {s}")));
+    lines.join("\n")
 }

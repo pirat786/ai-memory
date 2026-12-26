@@ -511,6 +511,30 @@ impl ReadStore {
         }
     }
 
+    pub(crate) fn drifted_memory_ids(
+        &self,
+        project_id: &str,
+    ) -> Result<std::collections::HashSet<String>, String> {
+        match self {
+            Self::Db(db) => db
+                .drifted_memory_ids(project_id)
+                .map_err(|e| e.to_string()),
+            Self::Mirror(_, _) => Ok(std::collections::HashSet::new()),
+        }
+    }
+
+    pub(crate) fn conflicting_memory_ids(
+        &self,
+        project_id: &str,
+    ) -> Result<std::collections::HashSet<String>, String> {
+        match self {
+            Self::Db(db) => db
+                .conflicting_memory_ids(project_id)
+                .map_err(|e| e.to_string()),
+            Self::Mirror(_, _) => Ok(std::collections::HashSet::new()),
+        }
+    }
+
     pub(crate) fn search_memories_with_options(
         &self,
         query: &str,
@@ -777,6 +801,8 @@ fn command_telemetry_meta(cmd: &Commands) -> (&'static str, String, Option<Strin
                 code::Action::Outline { .. } => ("code.outline", String::new()),
                 code::Action::Search { patterns, .. } => ("code.search", patterns.join(" | ")),
                 code::Action::Slice { specs, .. } => ("code.slice", specs.join(", ")),
+                code::Action::Pack { target, .. } => ("code.pack", target.clone()),
+                code::Action::CheckDiff { .. } => ("code.check_diff", String::new()),
                 code::Action::Clear { .. } => ("code.clear", String::new()),
             };
             (name, input, None, true)
@@ -956,6 +982,8 @@ pub(crate) fn render_context(req: daemon::ContextRequest) -> Result<daemon::Capt
         tag_filter: tag,
         exclude_seen,
         deduplicate_semantic: !full,
+        drifted_ids: store.drifted_memory_ids(&pid).unwrap_or_default(),
+        conflict_ids: store.conflicting_memory_ids(&pid).unwrap_or_default(),
     };
     if let Some(worker) = tokenizer {
         worker.join().map_err(|_| "Tokenizer failed")?;

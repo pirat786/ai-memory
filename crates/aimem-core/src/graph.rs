@@ -3,6 +3,7 @@ mod brief;
 mod docs;
 mod inspect;
 mod memcache;
+mod pack;
 mod relevance;
 mod review;
 pub use arch::{
@@ -25,8 +26,12 @@ pub use inspect::{
     FileOutline, FileSlice, OutlineSymbol, SearchMode, SliceChunk, SliceSpec,
 };
 pub use memcache::{enable_memory_cache, memory_cache_stats};
+pub use pack::{format_pack, pack, PackCapsule, PackSection};
 pub use relevance::{related_definitions, related_code, RelatedCode};
-pub use review::{duplicates_filtered, review, verify, DuplicateOptions, DuplicateTier, Verification};
+pub use review::{
+    check_diff, duplicates_filtered, format_diff_check, review, verify, DiffCheckReport,
+    DuplicateOptions, DuplicateTier, Verification,
+};
 mod engine;
 mod parser;
 mod query;
@@ -81,7 +86,7 @@ fn schema(c: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS tree_cache(updated TEXT,json TEXT);
         CREATE TABLE IF NOT EXISTS files(id INTEGER PRIMARY KEY,path TEXT UNIQUE,stamp TEXT);
         CREATE TABLE IF NOT EXISTS nodes(file INTEGER REFERENCES files(id) ON DELETE CASCADE,name TEXT COLLATE NOCASE,label TEXT,kind TEXT,line INTEGER,end_line INTEGER NOT NULL DEFAULT 0);
-        CREATE TABLE IF NOT EXISTS calls(file INTEGER REFERENCES files(id) ON DELETE CASCADE,src TEXT COLLATE NOCASE,label TEXT,dst TEXT COLLATE NOCASE,line INTEGER);
+        CREATE TABLE IF NOT EXISTS calls(file INTEGER REFERENCES files(id) ON DELETE CASCADE,src TEXT COLLATE NOCASE,label TEXT,dst TEXT COLLATE NOCASE,line INTEGER,arg_count INTEGER);
         CREATE INDEX IF NOT EXISTS node_name ON nodes(name);
         CREATE INDEX IF NOT EXISTS node_file ON nodes(file);
         CREATE INDEX IF NOT EXISTS call_src ON calls(src);
@@ -104,25 +109,39 @@ fn schema(c: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS fn_bodies(file INTEGER REFERENCES files(id) ON DELETE CASCADE, name TEXT NOT NULL, line INTEGER NOT NULL, end_line INTEGER NOT NULL, exact_hash BLOB NOT NULL, norm_hash BLOB NOT NULL, token_count INTEGER NOT NULL, shingles BLOB NOT NULL);
         CREATE INDEX IF NOT EXISTS fn_body_file ON fn_bodies(file);
         CREATE INDEX IF NOT EXISTS fn_body_exact ON fn_bodies(exact_hash);
-        CREATE INDEX IF NOT EXISTS fn_body_norm ON fn_bodies(norm_hash);")?;
+        CREATE INDEX IF NOT EXISTS fn_body_norm ON fn_bodies(norm_hash);
+        CREATE TABLE IF NOT EXISTS node_contracts(file INTEGER REFERENCES files(id) ON DELETE CASCADE, label TEXT NOT NULL, name TEXT COLLATE NOCASE NOT NULL, kind TEXT NOT NULL, line INTEGER NOT NULL, end_line INTEGER NOT NULL, signature TEXT NOT NULL DEFAULT '', doc_lead TEXT NOT NULL DEFAULT '', shape TEXT NOT NULL DEFAULT '', arity_min INTEGER, arity_max INTEGER, sig_hash BLOB NOT NULL, PRIMARY KEY(file, label, line));
+        CREATE INDEX IF NOT EXISTS contract_name ON node_contracts(name);
+        CREATE INDEX IF NOT EXISTS contract_file ON node_contracts(file);
+        CREATE TABLE IF NOT EXISTS type_refs(file INTEGER REFERENCES files(id) ON DELETE CASCADE, src TEXT COLLATE NOCASE NOT NULL, dst_type TEXT COLLATE NOCASE NOT NULL, line INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS typeref_file ON type_refs(file);
+        CREATE INDEX IF NOT EXISTS typeref_src ON type_refs(src);
+        CREATE INDEX IF NOT EXISTS typeref_dst ON type_refs(dst_type);")?;
     if !nodes_has_end_line(c) {
         c.execute(
             "ALTER TABLE nodes ADD COLUMN end_line INTEGER NOT NULL DEFAULT 0",
             [],
         )?;
     }
+    if !table_has_column(c, "calls", "arg_count") {
+        c.execute("ALTER TABLE calls ADD COLUMN arg_count INTEGER", [])?;
+    }
     Ok(())
 }
 
-pub(super) fn nodes_has_end_line(c: &Connection) -> bool {
-    c.prepare("PRAGMA table_info(nodes)")
+pub(super) fn table_has_column(c: &Connection, table: &str, col: &str) -> bool {
+    c.prepare(&format!("PRAGMA table_info({table})"))
         .ok()
         .and_then(|mut s| {
             s.query_map([], |r| r.get::<_, String>(1))
                 .ok()
-                .map(|rows| rows.flatten().any(|name| name == "end_line"))
+                .map(|rows| rows.flatten().any(|name| name == col))
         })
         .unwrap_or(false)
+}
+
+pub(super) fn nodes_has_end_line(c: &Connection) -> bool {
+    table_has_column(c, "nodes", "end_line")
 }
 
 fn read(path: &Path) -> Result<Connection> {
@@ -230,6 +249,149 @@ pub fn resolve_refs(
     Ok(Some(out))
 }
 
+pub(crate) fn decode_shingles_blob(blob: &[u8]) -> Vec<u64> {
+    let mut out = Vec::with_capacity(blob.len() / 8);
+    for chunk in blob.as_chunks::<8>().0 {
+        out.push(u64::from_le_bytes(*chunk));
+    }
+    out
+}
+
+pub(crate) fn fn_body_shingle_jaccard(a_blob: &[u8], b_blob: &[u8]) -> f64 {
+    let a = decode_shingles_blob(a_blob);
+    let b = decode_shingles_blob(b_blob);
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let (mut i, mut j, mut common) = (0usize, 0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                common += 1;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    let union = a.len() + b.len() - common;
+    if union == 0 {
+        0.0
+    } else {
+        common as f64 / union as f64
+    }
+}
+
+pub(crate) fn fn_body_anchor(
+    project_id: &str,
+    file: &str,
+    symbol: &str,
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    let path = storage::path(project_id);
+    if !path.is_file() {
+        return None;
+    }
+    let c = read(&path).ok()?;
+    if !table_exists(&c, "fn_bodies") {
+        return None;
+    }
+    let norm_file = file.replace('\\', "/");
+    let short = symbol
+        .rsplit("::")
+        .next()
+        .and_then(|s| s.rsplit('.').next())
+        .unwrap_or(symbol);
+    c.query_row(
+        "SELECT b.norm_hash, b.shingles
+         FROM fn_bodies b JOIN files f ON f.id = b.file
+         WHERE lower(replace(f.path, '\\', '/')) = lower(?1)
+           AND (lower(b.name) = lower(?2) OR lower(b.name) = lower(?3))
+         LIMIT 1",
+        params![norm_file, symbol, short],
+        |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)),
+    )
+    .ok()
+}
+
+pub(crate) fn relocate_fn_body(
+    project_id: &str,
+    anchor_norm_hash: &[u8],
+    anchor_shingles: &[u8],
+) -> Option<(String, String, u32)> {
+    let path = storage::path(project_id);
+    if !path.is_file() {
+        return None;
+    }
+    let c = read(&path).ok()?;
+    if !table_exists(&c, "fn_bodies") {
+        return None;
+    }
+    // 1. Unique exact normalized AST match.
+    if !anchor_norm_hash.is_empty() {
+        let mut stmt = c
+            .prepare(
+                "SELECT f.path, b.name, b.line
+                 FROM fn_bodies b JOIN files f ON f.id = b.file
+                 WHERE b.norm_hash = ?1 AND b.token_count >= 10
+                 LIMIT 2",
+            )
+            .ok()?;
+        let rows: Vec<(String, String, u32)> = stmt
+            .query_map([anchor_norm_hash], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .ok()?
+            .filter_map(|r| r.ok())
+            .collect();
+        if rows.len() == 1 {
+            return rows.into_iter().next();
+        }
+    }
+    // 2. Unique best 5-shingle Jaccard >= 0.70 (requiring >= 8 shingles).
+    if anchor_shingles.len() < 8 * 8 {
+        return None;
+    }
+    let mut stmt = c
+        .prepare(
+            "SELECT f.path, b.name, b.line, b.shingles
+             FROM fn_bodies b JOIN files f ON f.id = b.file
+             WHERE length(b.shingles) >= 64",
+        )
+        .ok()?;
+    let mut best: Option<(f64, String, String, u32)> = None;
+    let mut second_best = 0.0f64;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, u32>(2)?,
+                r.get::<_, Vec<u8>>(3)?,
+            ))
+        })
+        .ok()?;
+    for row in rows.flatten() {
+        let sim = fn_body_shingle_jaccard(anchor_shingles, &row.3);
+        if sim < 0.70 {
+            continue;
+        }
+        match &best {
+            Some((b, _, _, _)) if sim > *b => {
+                second_best = *b;
+                best = Some((sim, row.0, row.1, row.2));
+            }
+            Some(_) => {
+                second_best = second_best.max(sim);
+            }
+            None => {
+                best = Some((sim, row.0, row.1, row.2));
+            }
+        }
+    }
+    best.and_then(|(sim, f, n, l)| (sim - second_best >= 0.05 || second_best == 0.0).then_some((f, n, l)))
+}
+
 fn delete_file_search_rows(c: &Connection, file_id: i64) -> Result<()> {
     let _ = c.execute("DELETE FROM files_fts WHERE file_id = ?1", [file_id]);
     Ok(())
@@ -326,6 +488,46 @@ pub(super) fn decode_shingles(blob: &[u8]) -> Vec<u64> {
     chunks.iter().map(|c| u64::from_le_bytes(*c)).collect()
 }
 
+fn insert_contracts_and_type_refs(
+    c: &Connection,
+    file_id: i64,
+    contracts: &[parser::NodeContract],
+    type_refs: &[parser::TypeRef],
+) -> Result<()> {
+    if !contracts.is_empty() {
+        let mut stmt = c.prepare_cached(
+            "INSERT OR REPLACE INTO node_contracts
+             (file, label, name, kind, line, end_line, signature, doc_lead, shape, arity_min, arity_max, sig_hash)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+        )?;
+        for nc in contracts {
+            stmt.execute(params![
+                file_id,
+                &nc.label,
+                &nc.name,
+                &nc.kind,
+                nc.line,
+                nc.end_line,
+                &nc.signature,
+                &nc.doc_lead,
+                &nc.shape,
+                nc.arity_min,
+                nc.arity_max,
+                &nc.sig_hash[..]
+            ])?;
+        }
+    }
+    if !type_refs.is_empty() {
+        let mut stmt = c.prepare_cached(
+            "INSERT INTO type_refs(file, src, dst_type, line) VALUES(?1,?2,?3,?4)",
+        )?;
+        for tr in type_refs {
+            stmt.execute(params![file_id, &tr.src, &tr.dst_type, tr.line])?;
+        }
+    }
+    Ok(())
+}
+
 fn insert_fn_bodies(c: &Connection, file_id: i64, bodies: &[parser::ExtractedBody]) -> Result<()> {
     if bodies.is_empty() {
         return Ok(());
@@ -386,11 +588,15 @@ fn insert_full(
         }
     }
     {
-        let mut edge = c.prepare_cached("INSERT INTO calls VALUES(?,?,?,?,?)")?;
-        for (src, label, dst, line) in p.edges {
-            edge.execute(params![id, src, label, dst, line])?;
+        let mut edge = c.prepare_cached(
+            "INSERT INTO calls(file, src, label, dst, line, arg_count) VALUES(?,?,?,?,?,?)",
+        )?;
+        for (idx, (src, label, dst, line)) in p.edges.into_iter().enumerate() {
+            let argc = p.edge_args.get(idx).copied().flatten();
+            edge.execute(params![id, src, label, dst, line, argc])?;
         }
     }
+    insert_contracts_and_type_refs(c, id, &p.contracts, &p.type_refs)?;
     let sym_text = node_names.join(" ");
     c.execute(
         "INSERT OR REPLACE INTO file_docs(file, docs) VALUES(?1, ?2)",
@@ -560,13 +766,14 @@ fn refresh(c: &mut Connection, root: &Path, id: &str, force: bool) -> Result<(us
         let search_ok = meta_val("search_schema").as_deref() == Some("3");
         let arch_ok = meta_val("arch_schema").as_deref() == Some("1");
         let body_ok = meta_val("body_schema").as_deref() == Some("1");
+        let contract_ok = meta_val("contract_schema").as_deref() == Some("1");
         let indexed_head = meta_val("head");
         let vocab_empty: bool = c
             .query_row("SELECT NOT EXISTS(SELECT 1 FROM vocab LIMIT 1)", [], |r| {
                 r.get(0)
             })
             .unwrap_or(true);
-        if search_ok && arch_ok && body_ok && !vocab_empty && indexed_head == head && skipped == 0 {
+        if search_ok && arch_ok && body_ok && contract_ok && !vocab_empty && indexed_head == head && skipped == 0 {
             return Ok((0, 0));
         }
         if search_ok && arch_ok && !body_ok && !vocab_empty && skipped == 0 {
@@ -660,6 +867,7 @@ fn refresh(c: &mut Connection, root: &Path, id: &str, force: bool) -> Result<(us
     tx.execute("INSERT OR REPLACE INTO meta_kv VALUES('search_schema','3')", [])?;
     tx.execute("INSERT OR REPLACE INTO meta_kv VALUES('arch_schema','1')", [])?;
     tx.execute("INSERT OR REPLACE INTO meta_kv VALUES('body_schema','1')", [])?;
+    tx.execute("INSERT OR REPLACE INTO meta_kv VALUES('contract_schema','1')", [])?;
     tx.execute(
         "INSERT OR REPLACE INTO meta_kv VALUES('vec_model',?1)",
         [&encoder_fp],
@@ -729,6 +937,16 @@ fn needs_search_backfill(id: &str) -> bool {
     if arch_ver.as_deref() != Some("1") {
         return true;
     }
+    let contract_ver: Option<String> = c
+        .query_row(
+            "SELECT value FROM meta_kv WHERE key='contract_schema'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    if contract_ver.as_deref() != Some("1") {
+        return true;
+    }
     if let Some(fp) = crate::semantic::model_fingerprint() {
         let cur: Option<String> = c
             .query_row("SELECT value FROM meta_kv WHERE key='vec_model'", [], |r| {
@@ -767,6 +985,14 @@ fn backfill_search_index(root: &Path, id: &str) -> Result<()> {
         )
         .ok();
     let need_arch = arch_ver.as_deref() != Some("1");
+    let contract_ver: Option<String> = c
+        .query_row(
+            "SELECT value FROM meta_kv WHERE key='contract_schema'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    let need_contracts = contract_ver.as_deref() != Some("1");
     let mut encoder = crate::semantic::Encoder::new();
     let encoder_fp = encoder
         .as_ref()
@@ -778,7 +1004,7 @@ fn backfill_search_index(root: &Path, id: &str) -> Result<()> {
         })
         .ok();
     let need_vecs = encoder.is_some() && prev_fp.as_deref() != Some(encoder_fp.as_str());
-    if !need_docs && !need_arch && !need_vecs {
+    if !need_docs && !need_arch && !need_contracts && !need_vecs {
         return Ok(());
     }
 
@@ -800,6 +1026,10 @@ fn backfill_search_index(root: &Path, id: &str) -> Result<()> {
         tx.execute("DELETE FROM endpoints", [])?;
         tx.execute("DELETE FROM api_calls", [])?;
         tx.execute("DELETE FROM config_refs", [])?;
+    }
+    if need_contracts {
+        tx.execute("DELETE FROM node_contracts", [])?;
+        tx.execute("DELETE FROM type_refs", [])?;
     }
     if need_vecs {
         tx.execute("DELETE FROM file_vecs", [])?;
@@ -824,7 +1054,7 @@ fn backfill_search_index(root: &Path, id: &str) -> Result<()> {
                 .query_map([fid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let names: Vec<String> = nodes.iter().map(|(_, n, _)| n.clone()).collect();
-            let src_opt = if need_docs || need_arch {
+            let src_opt = if need_docs || need_arch || need_contracts {
                 fs::read_to_string(root.join(&rel)).ok()
             } else {
                 None
@@ -851,6 +1081,23 @@ fn backfill_search_index(root: &Path, id: &str) -> Result<()> {
                     insert_arch_facts(&tx, fid, &facts)?;
                 }
             }
+            if need_contracts {
+                if let Some(src) = src_opt.as_deref() {
+                    let mut pcache = HashMap::new();
+                    if let Some(parsed) = parser::parse_with_cache(&mut pcache, &rel, src) {
+                        let _ = tx.execute("DELETE FROM calls WHERE file = ?1", [fid]);
+                        if let Ok(mut edge_stmt) = tx.prepare_cached(
+                            "INSERT INTO calls(file, src, label, dst, line, arg_count) VALUES(?,?,?,?,?,?)",
+                        ) {
+                            for (idx, (s, lbl, dst, ln)) in parsed.edges.iter().enumerate() {
+                                let argc = parsed.edge_args.get(idx).copied().flatten();
+                                let _ = edge_stmt.execute(params![fid, s, lbl, dst, ln, argc]);
+                            }
+                        }
+                        insert_contracts_and_type_refs(&tx, fid, &parsed.contracts, &parsed.type_refs)?;
+                    }
+                }
+            }
             if need_vecs {
                 if let Some(enc) = encoder.as_mut() {
                     let embed = docs::file_embed_text(&rel, &names, &doc);
@@ -872,6 +1119,9 @@ fn backfill_search_index(root: &Path, id: &str) -> Result<()> {
     }
     if need_arch {
         tx.execute("INSERT OR REPLACE INTO meta_kv VALUES('arch_schema','1')", [])?;
+    }
+    if need_contracts {
+        tx.execute("INSERT OR REPLACE INTO meta_kv VALUES('contract_schema','1')", [])?;
     }
     if need_vecs || prev_fp.is_none() {
         tx.execute(

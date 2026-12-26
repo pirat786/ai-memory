@@ -170,6 +170,14 @@ pub(crate) struct CodeSearchRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct CodePackRequest {
+    pub cwd: Option<PathBuf>,
+    pub target: String,
+    pub budget: usize,
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct CodeDuplicatesRequest {
     pub cwd: Option<PathBuf>,
     pub tier: String,
@@ -184,6 +192,8 @@ struct DaemonInfo {
     extended_queries: bool,
     #[serde(default)]
     task_utility: bool,
+    #[serde(default)]
+    wave1_code: bool,
     pid: u32,
     port: u16,
     token: String,
@@ -218,6 +228,7 @@ pub(crate) enum DaemonOp {
     CodeCallers { cwd: Option<PathBuf>, query: crate::code::Query },
     CodeOutline(CodeOutlineRequest),
     CodeSearch(CodeSearchRequest),
+    CodePack(CodePackRequest),
     CodeDuplicates(CodeDuplicatesRequest),
     NotifyChange { cwd: PathBuf, files: Vec<String> },
 }
@@ -512,15 +523,20 @@ fn run_watcher_tick(state: &ServerState) {
                 changed.insert(path.clone());
             }
         }
-        let updated_ok = if head != prev_head || changed.len() > 20 {
+        let changed_list: Vec<String> = changed.into_iter().collect();
+        let updated_ok = if head != prev_head || changed_list.len() > 20 {
             graph::index(&root, &pid, false).is_ok()
-        } else if !changed.is_empty() {
-            let list: Vec<String> = changed.into_iter().collect();
-            graph::index_files(&root, &pid, &list).is_ok()
+        } else if !changed_list.is_empty() {
+            graph::index_files(&root, &pid, &changed_list).is_ok()
         } else {
             false
         };
         if updated_ok {
+            if !changed_list.is_empty() {
+                if let Ok(db) = aimem_core::db::Database::open_default() {
+                    let _ = db.verify_links_for_files(&pid, &changed_list);
+                }
+            }
             state.bg_reindexes.fetch_add(1, Ordering::Relaxed);
             if let Ok(mut cache) = state.cache.lock() {
                 cache.invalidate_project(&pid);
@@ -584,6 +600,12 @@ fn request_stamp(op: &DaemonOp, state: &ServerState) -> (String, bool, Option<Ve
             let (dirty, fresh_hint, _) = register_watched(state, &proj.id, &proj.root_path);
             let gs = file_stamp(&graph::graph_db_path(&proj.id));
             (format!("{gs}|{dirty}"), fresh_hint, None)
+        }
+        DaemonOp::CodePack(req) => {
+            let proj = detect_project(req.cwd.as_deref());
+            let (dirty, fresh_hint, _) = register_watched(state, &proj.id, &proj.root_path);
+            let gs = file_stamp(&graph::graph_db_path(&proj.id));
+            (format!("{mem}|{gs}|{dirty}"), fresh_hint, None)
         }
         DaemonOp::CodeDuplicates(req) => {
             let proj = detect_project(req.cwd.as_deref());
@@ -722,6 +744,18 @@ fn execute_op(op: DaemonOp, state: &ServerState) -> DaemonResponse {
         DaemonOp::CodeSearch(req) => {
             crate::code::render_search(&req).map_err(|e| e.to_string())
         }
+        DaemonOp::CodePack(req) => {
+            crate::code::render_pack(
+                req.cwd.as_deref(),
+                &req.target,
+                req.budget,
+                None,
+                false,
+                req.json,
+                skip_verify,
+            )
+            .map_err(|e| e.to_string())
+        }
         DaemonOp::CodeDuplicates(req) => {
             crate::code::render_duplicates(&req, skip_verify).map_err(|e| e.to_string())
         }
@@ -823,6 +857,7 @@ pub fn serve(idle_minutes: u64) -> Result<(), String> {
     let info = DaemonInfo {
         extended_queries: true,
         task_utility: true,
+        wave1_code: true,
         pid: std::process::id(),
         port,
         token: token.clone(),
@@ -948,6 +983,7 @@ fn try_call_response(op: &DaemonOp) -> Option<Result<DaemonResponse, String>> {
     // Older builds share our package version but silently ignore new task flags.
     if (!info.extended_queries && matches!(op, DaemonOp::Task(_) | DaemonOp::CodeCallers { .. }))
         || (!info.task_utility && matches!(op, DaemonOp::Task(_)))
+        || (!info.wave1_code && matches!(op, DaemonOp::CodePack(_)))
     {
         return None;
     }

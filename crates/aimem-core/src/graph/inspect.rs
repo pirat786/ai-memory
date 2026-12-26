@@ -824,7 +824,7 @@ fn range_list(ranges: &[(usize, usize)]) -> String {
     ranges.iter().map(|(s, e)| format!("{s}-{e}")).collect::<Vec<_>>().join(",")
 }
 
-fn source_stamp(source: &str) -> String {
+pub(super) fn source_stamp(source: &str) -> String {
     use sha2::{Digest, Sha256};
     format!("{:x}", Sha256::digest(source.as_bytes()))
 }

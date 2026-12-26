@@ -188,6 +188,28 @@ fn extract_script_blocks(source: &str) -> Vec<(Lang, &str, u32)> {
     blocks
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct NodeContract {
+    pub label: String,
+    pub name: String,
+    pub kind: String,
+    pub line: u32,
+    pub end_line: u32,
+    pub signature: String,
+    pub doc_lead: String,
+    pub shape: String,
+    pub arity_min: Option<u32>,
+    pub arity_max: Option<u32>,
+    pub sig_hash: [u8; 32],
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct TypeRef {
+    pub src: String,
+    pub dst_type: String,
+    pub line: u32,
+}
+
 struct Walker<'a> {
     file: &'a str,
     source: &'a str,
@@ -198,9 +220,330 @@ struct Walker<'a> {
     nodes: &'a mut Vec<(String, String, String, u32)>,
     node_ends: &'a mut Vec<u32>,
     edges: &'a mut Vec<(String, String, String, u32)>,
+    edge_args: &'a mut Vec<Option<u32>>,
+    contracts: &'a mut Vec<NodeContract>,
+    type_refs: &'a mut Vec<TypeRef>,
+    seen_type_refs: std::collections::HashSet<(String, String)>,
+}
+
+fn collapse_ws_clip(raw: &str, max_chars: usize) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_chars {
+        collapsed
+    } else {
+        let mut s: String = collapsed.chars().take(max_chars.saturating_sub(1)).collect();
+        s.push('…');
+        s
+    }
+}
+
+fn strip_comment_markers(raw: &str) -> String {
+    let mut best = "";
+    for line in raw.lines() {
+        let t = line
+            .trim()
+            .trim_start_matches("///")
+            .trim_start_matches("//!")
+            .trim_start_matches("//")
+            .trim_start_matches("/**")
+            .trim_start_matches("/*")
+            .trim_end_matches("*/")
+            .trim_start_matches('*')
+            .trim_start_matches('#')
+            .trim();
+        if !t.is_empty() && !t.starts_with("@param") && !t.starts_with("@return") {
+            best = t;
+            break;
+        }
+    }
+    collapse_ws_clip(best, 160)
+}
+
+fn extract_doc_lead(node: Node<'_>, source: &str) -> String {
+    let mut prev = node.prev_sibling();
+    let mut comment_lines: Vec<String> = Vec::new();
+    let mut skipped_attrs = 0usize;
+    while let Some(sib) = prev {
+        let k = sib.kind();
+        if k.contains("comment") {
+            let cleaned = strip_comment_markers(text(sib, source));
+            if !cleaned.is_empty() {
+                comment_lines.push(cleaned);
+            }
+            if comment_lines.len() >= 2 {
+                break;
+            }
+            prev = sib.prev_sibling();
+        } else if (k == "attribute_item" || k == "decorator" || k == "modifiers") && skipped_attrs < 4 {
+            skipped_attrs += 1;
+            prev = sib.prev_sibling();
+        } else {
+            break;
+        }
+    }
+    if let Some(first) = comment_lines.last() {
+        return first.clone();
+    }
+    if let Some(body) = node.child_by_field_name("body") {
+        if let Some(first) = body.named_child(0) {
+            if first.kind() == "expression_statement" {
+                if let Some(snode) = first.named_child(0) {
+                    if snode.kind() == "string" {
+                        let raw = text(snode, source).trim_matches(|c| c == '"' || c == '\'');
+                        return strip_comment_markers(raw);
+                    }
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+fn extract_signature(node: Node<'_>, source: &str, kind: &str) -> String {
+    let body_start = node
+        .child_by_field_name("body")
+        .map(|b| b.start_byte())
+        .unwrap_or_else(|| node.end_byte());
+    let start = node.start_byte();
+    let slice = source.get(start..body_start.max(start)).unwrap_or("");
+    let header = if matches!(kind, "function" | "method") {
+        slice.trim().trim_end_matches('{').trim_end_matches(':').trim()
+    } else {
+        slice
+            .split(['{', ';'])
+            .next()
+            .unwrap_or(slice)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+    };
+    collapse_ws_clip(header, 240)
+}
+
+fn extract_shape(node: Node<'_>, source: &str, kind: &str) -> String {
+    if !matches!(kind, "struct" | "enum" | "interface" | "class" | "type") {
+        return String::new();
+    }
+    if kind == "type" {
+        return collapse_ws_clip(text(node, source), 260);
+    }
+    let Some(body) = node.child_by_field_name("body") else {
+        return String::new();
+    };
+    let mut items = Vec::new();
+    let mut cursor = body.walk();
+    for child in body.named_children(&mut cursor) {
+        let ck = child.kind();
+        if ck.contains("comment") || ck.contains("function") || ck.contains("method") {
+            continue;
+        }
+        if matches!(
+            ck,
+            "field_declaration"
+                | "enum_variant"
+                | "property_signature"
+                | "public_field_definition"
+                | "field_definition"
+                | "property_declaration"
+                | "method_signature"
+                | "function_signature_item"
+                | "expression_statement"
+                | "type_alias_declaration"
+        ) || kind == "enum"
+        {
+            let cleaned = collapse_ws_clip(text(child, source).trim_end_matches([',', ';']), 60);
+            if !cleaned.is_empty() {
+                items.push(cleaned);
+            }
+            if items.len() >= 12 {
+                break;
+            }
+        }
+    }
+    collapse_ws_clip(&items.join("; "), 420)
+}
+
+fn extract_arity(node: Node<'_>, source: &str, kind: &str) -> (Option<u32>, Option<u32>) {
+    if !matches!(kind, "function" | "method") {
+        return (None, None);
+    }
+    let params_node = node
+        .child_by_field_name("parameters")
+        .or_else(|| {
+            let mut c = node.walk();
+            let found = node
+                .named_children(&mut c)
+                .find(|ch| matches!(ch.kind(), "parameters" | "formal_parameters" | "parameter_list"));
+            found
+        });
+    let Some(pnode) = params_node else {
+        return (None, None);
+    };
+    let mut min = 0u32;
+    let mut max = 0u32;
+    let mut variadic = false;
+    let mut idx = 0usize;
+    let mut cursor = pnode.walk();
+    for child in pnode.named_children(&mut cursor) {
+        let ck = child.kind();
+        if ck.contains("comment") || ck == "self_parameter" {
+            continue;
+        }
+        let raw = text(child, source).trim();
+        if idx == 0
+            && (raw == "self"
+                || raw == "cls"
+                || raw == "this"
+                || raw.starts_with("self:")
+                || raw.starts_with("cls:")
+                || raw.starts_with("this:"))
+        {
+            idx += 1;
+            continue;
+        }
+        idx += 1;
+        if ck.contains("splat")
+            || ck.contains("rest")
+            || ck.contains("variadic")
+            || ck.contains("spread")
+            || raw.starts_with("...")
+            || raw.starts_with('*')
+        {
+            variadic = true;
+        } else if ck.contains("default")
+            || ck.contains("optional")
+            || ck == "assignment_pattern"
+        {
+            max = max.saturating_add(1);
+        } else {
+            min = min.saturating_add(1);
+            max = max.saturating_add(1);
+        }
+    }
+    (Some(min), if variadic { None } else { Some(max) })
+}
+
+fn call_arg_count(node: Node<'_>, source: &str) -> Option<u32> {
+    if node.kind() == "identifier" || node.parent().is_some_and(|p| p.kind() == "token_tree") {
+        return None;
+    }
+    let args_node = node.child_by_field_name("arguments").or_else(|| {
+        let mut c = node.walk();
+        let found = node
+            .named_children(&mut c)
+            .find(|ch| matches!(ch.kind(), "arguments" | "argument_list"));
+        found
+    })?;
+    let mut count = 0u32;
+    let mut cursor = args_node.walk();
+    for child in args_node.named_children(&mut cursor) {
+        let ck = child.kind();
+        if ck.contains("comment") {
+            continue;
+        }
+        let raw = text(child, source).trim();
+        if ck.contains("spread")
+            || ck.contains("splat")
+            || ck.contains("variadic")
+            || raw.starts_with("...")
+            || raw.starts_with('*')
+        {
+            return None;
+        }
+        count = count.saturating_add(1);
+    }
+    Some(count)
 }
 
 impl<'a> Walker<'a> {
+    fn collect_type_refs_in(&mut self, root: Node<'_>, max_byte: usize, src_label: &str, line: u32) {
+        let mut stack = vec![root];
+        let mut added = 0usize;
+        while let Some(n) = stack.pop() {
+            if n.start_byte() >= max_byte || added >= 24 {
+                continue;
+            }
+            let k = n.kind();
+            if matches!(k, "type_identifier" | "scoped_type_identifier") {
+                let raw = if k == "scoped_type_identifier" {
+                    n.child_by_field_name("name")
+                        .map(|c| text(c, self.source))
+                        .unwrap_or_else(|| text(n, self.source))
+                } else {
+                    text(n, self.source)
+                }
+                .trim();
+                if raw.len() >= 2
+                    && raw.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    && self
+                        .seen_type_refs
+                        .insert((src_label.to_string(), raw.to_string()))
+                {
+                    self.type_refs.push(TypeRef {
+                        src: src_label.to_string(),
+                        dst_type: raw.to_string(),
+                        line,
+                    });
+                    added += 1;
+                }
+                continue;
+            }
+            if k == "body" || (k == "block" && n.start_byte() >= max_byte) {
+                continue;
+            }
+            let mut cursor = n.walk();
+            for child in n.named_children(&mut cursor) {
+                stack.push(child);
+            }
+        }
+    }
+
+    fn record_contract(&mut self, name: &str, label: &str, kind: &str, node: Node<'_>) {
+        use sha2::{Digest, Sha256};
+        if !matches!(
+            kind,
+            "function" | "method" | "struct" | "enum" | "interface" | "class" | "type"
+        ) {
+            return;
+        }
+        let line = line_of(node, self.line_offset);
+        let end_line = end_line_of(node, self.line_offset);
+        let signature = extract_signature(node, self.source, kind);
+        let doc_lead = extract_doc_lead(node, self.source);
+        let shape = extract_shape(node, self.source, kind);
+        let (arity_min, arity_max) = extract_arity(node, self.source, kind);
+        let mut h = Sha256::new();
+        h.update(signature.as_bytes());
+        h.update([0]);
+        h.update(shape.as_bytes());
+        let sig_hash: [u8; 32] = h.finalize().into();
+
+        if matches!(kind, "function" | "method") {
+            let max_byte = node
+                .child_by_field_name("body")
+                .map(|b| b.start_byte())
+                .unwrap_or_else(|| node.end_byte());
+            self.collect_type_refs_in(node, max_byte, label, line);
+        } else if matches!(kind, "struct" | "enum" | "interface" | "class" | "type") {
+            self.collect_type_refs_in(node, node.end_byte(), label, line);
+        }
+
+        self.contracts.push(NodeContract {
+            label: label.to_string(),
+            name: name.to_string(),
+            kind: kind.to_string(),
+            line,
+            end_line,
+            signature,
+            doc_lead,
+            shape,
+            arity_min,
+            arity_max,
+            sig_hash,
+        });
+    }
+
     fn emit_node(&mut self, name: &str, kind: &str, node: Node<'_>) -> Option<String> {
         let name = name.trim();
         if !label_ok(name) {
@@ -210,6 +553,7 @@ impl<'a> Walker<'a> {
         self.nodes
             .push((name.to_string(), q.clone(), kind.to_string(), line_of(node, self.line_offset)));
         self.node_ends.push(end_line_of(node, self.line_offset));
+        self.record_contract(name, &q, kind, node);
         Some(q)
     }
 
@@ -226,6 +570,7 @@ impl<'a> Walker<'a> {
             line_of(node, self.line_offset),
         ));
         self.node_ends.push(end_line_of(node, self.line_offset));
+        self.record_contract(name, lbl, kind, node);
         Some(lbl.to_string())
     }
 
@@ -241,6 +586,7 @@ impl<'a> Walker<'a> {
             .unwrap_or_else(|| ("<module>".to_string(), self.file.to_string()));
         self.edges
             .push((src, label, target.to_string(), line_of(node, self.line_offset)));
+        self.edge_args.push(call_arg_count(node, self.source));
     }
 
     fn walk_children(&mut self, node: Node<'_>) {
@@ -1079,6 +1425,10 @@ fn parse_unit(
         nodes: &mut out.nodes,
         node_ends: &mut out.node_ends,
         edges: &mut out.edges,
+        edge_args: &mut out.edge_args,
+        contracts: &mut out.contracts,
+        type_refs: &mut out.type_refs,
+        seen_type_refs: std::collections::HashSet::new(),
     };
     walker.visit(tree.root_node());
     extract_bodies_from_tree(tree.root_node(), source, line_offset, &mut out.fn_bodies);
@@ -1095,6 +1445,9 @@ pub(super) fn parse_with_cache(
         nodes: Vec::new(),
         node_ends: Vec::new(),
         edges: Vec::new(),
+        edge_args: Vec::new(),
+        contracts: Vec::new(),
+        type_refs: Vec::new(),
         source: None,
         fn_bodies: Vec::new(),
     };
