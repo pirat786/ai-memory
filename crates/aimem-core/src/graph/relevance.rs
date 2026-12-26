@@ -14,6 +14,7 @@ struct Concept {
     aliases: Vec<String>,
     evidence: HashMap<String, i32>,
     occurrences: HashMap<String, Vec<u32>>,
+    literals: HashMap<String, Vec<u32>>,
 }
 
 // Use the local corpus, including comments and docstrings. Rare matches carry more weight.
@@ -28,6 +29,7 @@ fn concepts(root: &Path, query: &str) -> Vec<Concept> {
                 aliases,
                 evidence: HashMap::new(),
                 occurrences: HashMap::new(),
+                literals: HashMap::new(),
             }
         })
         .collect();
@@ -66,25 +68,44 @@ fn concepts(root: &Path, query: &str) -> Vec<Concept> {
             continue;
         };
         let lower = source.to_lowercase();
+        let source_lines: Vec<_> = lower.lines().collect();
         for (group, prefix) in groups.iter_mut().zip(&prefixes) {
             if prefix.is_empty() || !lower.contains(prefix) {
                 continue;
             }
-            let lines: Vec<_> = lower
-                .lines()
+            let mut metadata = false;
+            let mut literals = Vec::new();
+            let lines: Vec<_> = source_lines
+                .iter()
                 .enumerate()
                 .filter(|(_, line)| line.contains(prefix))
-                .map(|(index, _)| index as u32 + 1)
+                .map(|(index, line)| {
+                    // Decorators belong to the following definition, not the preceding body.
+                    let mut position = index;
+                    if path.ends_with(".py") && line.trim_start().starts_with('@') {
+                        metadata = true;
+                        while position + 1 < source_lines.len()
+                            && source_lines[position].trim_start().starts_with('@')
+                        {
+                            position += 1;
+                        }
+                    }
+                    if line
+                        .split(|ch: char| !ch.is_alphanumeric())
+                        .any(|word| word == group.aliases[0])
+                    {
+                        literals.push(position as u32 + 1);
+                    }
+                    position as u32 + 1
+                })
                 .take(512)
                 .collect();
             let count = lines.len().min(4) as i32;
             group.occurrences.insert(path.clone(), lines);
             let exact = lower.contains(&group.aliases[0]);
-            // Python decorators describe the entire definition, even when its body uses a parameter.
-            let metadata = path.ends_with(".py")
-                && lower
-                    .lines()
-                    .any(|line| line.trim_start().starts_with('@') && line.contains(prefix));
+            if !literals.is_empty() {
+                group.literals.insert(path.clone(), literals);
+            }
             group.evidence.insert(
                 path.clone(),
                 count + if exact { 4 } else { 1 } + if metadata { 5 } else { 0 },
@@ -194,6 +215,14 @@ fn candidates(
                     score += 12 + 8i32.saturating_sub((position - line) as i32).max(0);
                 }
             }
+            // A whole word in a small set of documents carries more evidence than a prefix.
+            if let Some(positions) = concept.literals.get(&file) {
+                let first = positions.partition_point(|position| *position < line);
+                if positions.get(first).is_some_and(|position| *position < end) {
+                    let ratio = (file_count + 1) as f32 / (concept.literals.len() + 1) as f32;
+                    score += (ratio.log2().max(0.) * 9.) as i32;
+                }
+            }
             // Attenuate evidence shared across many source files without discarding identifiers.
             if file_count > 1 && concept.evidence.len() > 1 {
                 let fraction = concept.evidence.len() as f32 / file_count as f32;
@@ -230,9 +259,6 @@ fn candidates(
                 score += ((similarity - 0.25) * 210.) as i32;
             }
         }
-        if score == 0 && !file.ends_with(".py") {
-            continue;
-        }
         score += coverage * 18;
         if ambiguous.contains(&lower.to_ascii_lowercase()) {
             score -= 5
@@ -250,9 +276,32 @@ fn candidates(
     Ok(hits)
 }
 
-fn imported_modules(root: &Path, hits: &[Hit], concepts: &[Concept]) -> HashMap<String, i32> {
+#[derive(Default)]
+struct TestEvidence {
+    modules: HashMap<String, i32>,
+    calls: HashMap<&'static str, HashMap<String, i32>>,
+}
+
+fn test_evidence(
+    c: &Connection,
+    root: &Path,
+    hits: &[Hit],
+    concepts: &[Concept],
+) -> Result<TestEvidence> {
+    let mut evidence = TestEvidence::default();
+    let mut calls = c.prepare_cached("SELECT DISTINCT dst FROM calls JOIN files ON calls.file=files.id WHERE path=?1 AND src=?2 LIMIT 64")?;
+    for test in hits.iter().filter(|hit| hit.test && hit.score > 0).take(12) {
+        for row in calls.query_map(params![test.file, test.name], |row| row.get::<_, String>(0))? {
+            evidence
+                .calls
+                .entry(query::lang_family(&test.file))
+                .or_default()
+                .entry(row?)
+                .or_insert(test.score);
+        }
+    }
     let mut seen = HashSet::new();
-    let mut modules = HashMap::new();
+    let modules = &mut evidence.modules;
     for hit in hits
         .iter()
         .filter(|h| h.score > 0 && h.test && h.file.ends_with(".py"))
@@ -274,22 +323,36 @@ fn imported_modules(root: &Path, hits: &[Hit], concepts: &[Concept]) -> HashMap<
             .filter_map(|term| term.evidence.get(&hit.file))
             .sum();
         let weight = 10 + anchors * 2;
+        let references: HashSet<_> = body
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("from "))
+            .flat_map(|line| line.split(|ch: char| !ch.is_alphanumeric() && ch != '_'))
+            .collect();
         for line in body.lines().map(str::trim).take(200) {
             if let Some((package, items)) = line
                 .strip_prefix("from ")
                 .and_then(|s| s.split_once(" import "))
             {
                 let package = package.replace('.', "/");
-                modules.entry(format!("/{package}.py")).or_insert(weight);
-                for item in items.split(',').filter_map(|s| s.split_whitespace().next()) {
+                for item in items
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|item| !item.is_empty())
+                {
+                    let (name, binding) = item.split_once(" as ").unwrap_or((item, item));
+                    if !references.contains(binding) {
+                        continue;
+                    }
+                    // A referenced submodule narrows the target more than a package import.
+                    modules.entry(format!("/{package}.py")).or_insert(weight);
                     modules
-                        .entry(format!("/{package}/{item}.py"))
-                        .or_insert(weight);
+                        .entry(format!("/{package}/{name}.py"))
+                        .or_insert(weight + hit.score / 2);
                 }
             }
         }
     }
-    modules
+    Ok(evidence)
 }
 
 fn links(
@@ -309,26 +372,34 @@ fn links(
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
     })? {
         let (path, caller) = row?;
+        if query::lang_family(&path) != query::lang_family(&hit.file) {
+            continue;
+        }
+        let qualifier = if ambiguous.contains(&hit.name.to_ascii_lowercase()) {
+            " [ambiguous]"
+        } else {
+            ""
+        };
         if query::is_test_path(&path) {
-            let qualifier = if ambiguous.contains(&hit.name.to_ascii_lowercase()) {
-                " [ambiguous]"
-            } else {
-                ""
-            };
             test_edge
                 .get_or_insert_with(|| format!("{caller} -> {} ({path}){qualifier}", hit.name));
             let score = tests.entry(path).or_default();
             *score = (*score).max((hit.score - 5).min(60));
-        } else if related.edges.len() < 5 && !ambiguous.contains(&hit.name.to_ascii_lowercase()) {
+        } else if related.edges.len() == previous
+            && (qualifier.is_empty() || caller.to_lowercase().contains(&hit.name.to_lowercase()))
+        {
             related
                 .edges
-                .push(format!("{caller} -> {} ({path})", hit.name));
+                .push(format!("{caller} -> {} ({path}){qualifier}", hit.name));
         }
     }
     if related.edges.len() == previous {
         if let Some(edge) = test_edge {
             related.edges.push(edge)
         }
+    }
+    if related.edges.len() > previous {
+        return Ok(());
     }
     let mut outgoing=c.prepare_cached("SELECT DISTINCT dst FROM calls JOIN files ON calls.file=files.id
         WHERE src=?1 AND path=?2 AND EXISTS(SELECT 1 FROM nodes WHERE name=dst) ORDER BY dst LIMIT 32")?;
@@ -349,29 +420,40 @@ pub fn related_code(root: &Path, id: &str, query: &str) -> Result<RelatedCode> {
     let concepts = concepts(&root, query);
     let ambiguous = query::ambiguous_names(&c)?;
     let mut hits = candidates(&c, &concepts, &query.trim().to_lowercase(), &ambiguous)?;
-    let imports = imported_modules(&root, &hits, &concepts);
+    let evidence = test_evidence(&c, &root, &hits, &concepts)?;
     let mut tests = BTreeMap::new();
-    let mut destinations = HashSet::new();
-    let mut calls = c.prepare_cached("SELECT DISTINCT dst FROM calls JOIN files ON calls.file=files.id WHERE path=?1 AND src=?2 LIMIT 64")?;
-    for test in hits.iter().filter(|hit| hit.test && hit.score > 0).take(12) {
-        for row in calls.query_map(params![test.file, test.name], |row| row.get::<_, String>(0))? {
-            destinations.insert(row?);
-        }
-    }
+    let mut module_scores = HashMap::new();
     for hit in &mut hits {
-        if hit.test && hit.score > 0 {
-            tests.entry(hit.file.clone()).or_insert(hit.score);
-        } else if let Some(weight) = imports
-            .iter()
-            .filter(|(suffix, _)| hit.file.ends_with(suffix.as_str()) || hit.file == suffix[1..])
-            .map(|(_, weight)| weight)
-            .max()
+        if hit.test {
+            if hit.score > 0 {
+                tests.entry(hit.file.clone()).or_insert(hit.score);
+            }
+            continue;
+        }
+        let weight = *module_scores.entry(hit.file.clone()).or_insert_with(|| {
+            evidence
+                .modules
+                .iter()
+                .filter(|(suffix, _)| {
+                    hit.file.ends_with(suffix.as_str()) || hit.file == suffix[1..]
+                })
+                .map(|(_, weight)| *weight)
+                .max()
+                .unwrap_or(0)
+        });
+        // Imported modules often share query text with the test. Avoid counting it twice.
+        hit.score = hit.score.max(weight) + hit.score.min(weight) / 3;
+        if let Some(score) = evidence
+            .calls
+            .get(query::lang_family(&hit.file))
+            .and_then(|calls| calls.get(&hit.name))
         {
-            hit.score += weight;
-            if destinations.contains(&hit.name)
-                && !ambiguous.contains(&hit.name.to_ascii_lowercase())
-            {
-                hit.score += 18;
+            if !ambiguous.contains(&hit.name.to_ascii_lowercase()) {
+                hit.score += if weight > 0 {
+                    18
+                } else {
+                    (*score * 2 / 3).min(80)
+                };
             }
         }
     }
@@ -396,6 +478,25 @@ pub fn related_code(root: &Path, id: &str, query: &str) -> Result<RelatedCode> {
         }
         if related.definitions.len() >= 6 {
             break;
+        }
+    }
+    // Give tests named after a selected module a chance alongside high-frequency text hits.
+    let modules: HashSet<_> = related
+        .paths
+        .iter()
+        .flat_map(|path| Path::new(path).iter().rev().take(2))
+        .filter_map(|part| Path::new(part).file_stem()?.to_str())
+        .collect();
+    for (path, score) in &mut tests {
+        let stem = Path::new(path)
+            .file_stem()
+            .and_then(|part| part.to_str())
+            .unwrap_or_default();
+        if stem
+            .split(|ch: char| !ch.is_alphanumeric())
+            .any(|part| !part.is_empty() && modules.contains(part))
+        {
+            *score += top / 4;
         }
     }
     let mut tests: Vec<_> = tests.into_iter().collect();

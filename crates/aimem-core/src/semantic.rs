@@ -1,8 +1,10 @@
 //! Local static multilingual embeddings. No model or network access is required for lexical search.
+mod lexicon;
 use crate::{
     context::split_camel_and_snake,
     db::{Memory, SearchResult},
 };
+use lexicon::Lexicon;
 use serde::Deserialize;
 use std::{
     collections::HashMap,
@@ -24,7 +26,7 @@ struct Vocabulary {
     vocab: Vec<(String, f32)>,
 }
 struct Model {
-    words: HashMap<String, (usize, f32)>,
+    words: Lexicon,
     path: PathBuf,
     offset: u64,
 }
@@ -67,17 +69,7 @@ impl Model {
         if fs::metadata(&tokenizer).ok()?.len() > 32 * 1024 * 1024 {
             return None;
         }
-        let tokens: Tokenizer = serde_json::from_slice(&fs::read(tokenizer).ok()?).ok()?;
-        if tokens.model.vocab.len() as u64 != rows {
-            return None;
-        }
-        let words = tokens
-            .model
-            .vocab
-            .into_iter()
-            .enumerate()
-            .map(|(index, (piece, score))| (piece, (index, score)))
-            .collect();
+        let words = Lexicon::load(&tokenizer, rows as usize)?;
         Some(Self {
             words,
             path,
@@ -98,7 +90,7 @@ impl Model {
             }
             for (end, last) in text[start..].char_indices().take(64) {
                 let end = start + end + last.len_utf8();
-                if let Some(&(id, weight)) = self.words.get(&text[start..end]) {
+                if let Some((id, weight)) = self.words.get(&text[start..end]) {
                     if score + weight > best[end].0 {
                         best[end] = (score + weight, start, Some(id));
                     }
@@ -281,12 +273,14 @@ mod tests {
         let model = Model {
             path: PathBuf::new(),
             offset: 0,
-            words: HashMap::from([
-                ("▁ab".to_owned(), (1, -1.)),
-                ("▁a".to_owned(), (2, -2.)),
-                ("bc".to_owned(), (3, -1.)),
-                ("c".to_owned(), (4, -8.)),
-            ]),
+            words: Lexicon::build(vec![
+                ("unused".to_owned(), 0.),
+                ("▁ab".to_owned(), -1.),
+                ("▁a".to_owned(), -2.),
+                ("bc".to_owned(), -1.),
+                ("c".to_owned(), -8.),
+            ])
+            .unwrap(),
         };
         let mut ids = model.pieces("abc");
         ids.sort();

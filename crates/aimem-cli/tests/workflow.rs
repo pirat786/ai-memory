@@ -445,3 +445,50 @@ fn local_vectors_respect_filters_and_corrupt_model_falls_back() {
     assert!(!run(&["search", "колесо"]).contains("wheel"));
     assert!(run(&["search", "garden"]).contains("garden"));
 }
+
+#[test]
+fn discovery_follows_calls_in_other_languages_and_scopes_decorators() {
+    let repo = Repo::new();
+    repo.write("library.ts", "export function compress() { return 1; }\n");
+    repo.write(
+        "tests/codec.test.ts",
+        "function exercise() { compress('quartzsample'); unrelated(); }\n",
+    );
+    repo.write("pkg/first.py", "def unrelated():\n    pass\n");
+    repo.write("pkg/second.py", "def compute():\n    pass\n");
+    repo.write("tests/test_bindings.py","from pkg import first, second as worker\ndef test_previous():\n    pass\n@cases('ambermarker')\n@option\ndef test_target():\n    worker.compute()\n");
+    repo.commit();
+    let task = repo.ok(&["task", "quartzsample"]);
+    assert!(
+        task.contains("library.ts") && task.contains("compress") && !task.contains("first.py"),
+        "{task}"
+    );
+    let task = repo.ok(&["task", "ambermarker"]);
+    assert!(
+        task.contains("test_target -> compute")
+            && !task.contains("unrelated")
+            && !task.contains("codec.test.ts"),
+        "{task}"
+    );
+}
+
+#[test]
+fn rare_literals_outrank_repeated_prefixes() {
+    let repo = Repo::new();
+    for index in 0..12 {
+        repo.write(
+            &format!("module{index}.py"),
+            &format!("def operation{index}():\n    return 'pulsarfield'\n"),
+        );
+    }
+    repo.write(
+        "signal.py",
+        "def first():\n    return 'pulsarfield'\ndef receive():\n    return 'pulsar'\n",
+    );
+    repo.commit();
+    let result = repo.ok(&["task", "pulsar"]);
+    assert!(
+        result.lines().nth(1).unwrap().contains("receive"),
+        "{result}"
+    );
+}
