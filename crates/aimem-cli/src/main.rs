@@ -1188,97 +1188,324 @@ fn context_mode_str(mode: ContextMode) -> &'static str {
     }
 }
 
+fn run_handoff_cmd(action: HandoffAction) -> Result<(), String> {
+    let proj = detect_project(None);
+    match action {
+        HandoffAction::Save {
+            title,
+            summary,
+            next_steps,
+            files,
+            agent,
+        } => {
+            let h = aimem_core::telemetry::save_handoff(
+                &proj.id,
+                &title,
+                &summary,
+                &next_steps,
+                &files,
+                &agent,
+            )
+            .map_err(|e| e.to_string())?;
+            println!("{}", serde_json::to_string(&h).unwrap());
+        }
+        HandoffAction::List { all, json } => {
+            let list = aimem_core::telemetry::list_handoffs(&proj.id, all)
+                .map_err(|e| e.to_string())?;
+            if json {
+                println!("{}", serde_json::to_string(&list).unwrap());
+            } else if list.is_empty() {
+                println!("No pending handoffs.");
+            } else {
+                for h in list {
+                    println!(
+                        "[{}#{}] {} (from={} claimed={})",
+                        h.status, h.id, h.title, h.from_agent, h.claimed_by
+                    );
+                }
+            }
+        }
+        HandoffAction::Claim { id, agent } => {
+            let ok = aimem_core::telemetry::claim_handoff(&id, &agent)
+                .map_err(|e| e.to_string())?;
+            if !ok {
+                return Err(format!("Handoff not found: {id}"));
+            }
+            println!("Claimed {id} by {agent}");
+        }
+        HandoffAction::Done { id } => {
+            let ok = aimem_core::telemetry::complete_handoff(&id)
+                .map_err(|e| e.to_string())?;
+            if !ok {
+                return Err(format!("Handoff not found: {id}"));
+            }
+            println!("Completed {id}");
+        }
+    }
+    Ok(())
+}
+
+fn run_session_cmd(action: SessionAction) -> Result<(), String> {
+    let proj = detect_project(None);
+    match action {
+        SessionAction::Reads { session, json } => {
+            let key = resolve_session_key(session, "default");
+            let map = aimem_core::telemetry::session_read_files(&key, &proj.id);
+            if json {
+                println!("{}", serde_json::json!({ "session": key, "files": map }));
+            } else if map.is_empty() {
+                println!("No files recorded as read for session '{key}'.");
+            } else {
+                for f in map.keys() {
+                    println!("{f}");
+                }
+            }
+        }
+        SessionAction::MarkRead { files, session } => {
+            let key = resolve_session_key(session, "default");
+            for f in &files {
+                let st = daemon::file_stamp(&proj.root_path.join(f));
+                aimem_core::telemetry::record_file_read(&key, &proj.id, f, &st)
+                    .map_err(|e| e.to_string())?;
+            }
+            println!("Marked {} file(s) as read for session '{key}'.", files.len());
+        }
+        SessionAction::Reset { session } => {
+            let key = resolve_session_key(session, "default");
+            let n = aimem_core::telemetry::reset_session_reads(&key, Some(&proj.id))
+                .map_err(|e| e.to_string())?;
+            println!("Cleared {n} read file record(s) for session '{key}'.");
+        }
+    }
+    Ok(())
+}
+
+fn run_inbox_cmd(action: InboxAction) -> Result<(), String> {
+    match action {
+        InboxAction::Setup { directory } => {
+            let mut settings = InboxSettings::load().map_err(|e| e.to_string())?;
+            let dir = directory
+                .or_else(configured_inbox_dir)
+                .unwrap_or_else(|| data_dir().join("agent-inbox"));
+            if !dir.is_absolute() {
+                return Err("Use an absolute private directory".into());
+            }
+            let project = detect_project(None);
+            if project.id == "global" {
+                return Err("Run inside a project".into());
+            }
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            if dir.canonicalize().map_err(|e| e.to_string())?.starts_with(
+                project
+                    .root_path
+                    .canonicalize()
+                    .map_err(|e| e.to_string())?,
+            ) {
+                return Err("Keep the memory mirror outside the repository".into());
+            }
+            let db = Database::open_default().map_err(|e| e.to_string())?;
+            settings.projects.push(project.id);
+            export_mirror(&db, &dir).map_err(|e| e.to_string())?;
+            InboxSettings::save_with_options(
+                Some(dir.clone()),
+                settings.projects,
+                settings.allow_all_projects,
+            )
+            .map_err(|e| e.to_string())?;
+            println!("Private mirror and project inbox: {}", dir.display());
+        }
+        InboxAction::Status => {
+            let settings = InboxSettings::load().unwrap_or_default();
+            let env_dir = std::env::var("AIMEM_INBOX_DIR")
+                .ok()
+                .filter(|s| !s.trim().is_empty());
+            println!(
+                "Inbox dir (config): {}",
+                settings
+                    .directory
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "not configured".into())
+            );
+            println!(
+                "AIMEM_INBOX_DIR:    {}",
+                env_dir.as_deref().unwrap_or("not set")
+            );
+            println!("Allow all projects: {}", settings.allow_all_projects);
+            println!("Allowed projects:   {}", settings.projects.len());
+            let active_dir = env_dir.map(std::path::PathBuf::from).or(settings.directory);
+            let pending = active_dir
+                .as_deref()
+                .map(count_pending_inbox_files)
+                .unwrap_or(0);
+            println!("Pending requests:   {pending}");
+            let mirror_info = active_dir
+                .as_ref()
+                .map(|d| d.join(MIRROR_FILENAME))
+                .map(|p| match std::fs::metadata(&p) {
+                    Ok(m) => format!("{} ({})", p.display(), format_bytes(m.len())),
+                    Err(_) => "missing".to_string(),
+                })
+                .unwrap_or_else(|| "not configured".to_string());
+            println!("Read mirror:        {mirror_info}");
+        }
+        InboxAction::Import => {
+            let report = import_configured().map_err(|e| e.to_string())?;
+            if report.imported > 0 {
+                if let Ok(db) = Database::open_read_only_default() {
+                    refresh_mirror_if_configured(&db);
+                }
+            }
+            println!(
+                "Inbox import: {} imported, {} duplicates, {} skipped, {} invalid, {} pending.",
+                report.imported,
+                report.duplicates,
+                report.skipped,
+                report.invalid,
+                report.pending
+            );
+        }
+    }
+    Ok(())
+}
+
+fn run_setup_cmd(all_rules: bool, no_mcp: bool) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let bin_dir = default_cli_bin_dir();
+    std::fs::create_dir_all(&bin_dir).map_err(|e| e.to_string())?;
+    let bin_name = if cfg!(windows) { "aimem.exe" } else { "aimem" };
+    let target_bin = bin_dir.join(bin_name);
+    if exe != target_bin {
+        std::fs::copy(&exe, &target_bin).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&target_bin)
+                .map_err(|e| e.to_string())?
+                .permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&target_bin, perms).map_err(|e| e.to_string())?;
+        }
+        println!("Installed CLI binary: {}", target_bin.display());
+    } else {
+        println!("CLI binary already in place: {}", target_bin.display());
+    }
+    let path_ok = ensure_dir_in_path(&bin_dir);
+    println!(
+        "PATH configured ({}): {}",
+        bin_dir.display(),
+        if path_ok { "ok" } else { "check manually" }
+    );
+    let _ = Database::open_default().map_err(|e| e.to_string())?;
+    let rules = install_global_rules_selective(all_rules).map_err(|e| e.to_string())?;
+    println!("Configured {} agent rule/hook files.", rules.len());
+    if !no_mcp {
+        let mcps = install_mcp_configs_selective(all_rules).map_err(|e| e.to_string())?;
+        println!("Configured {} MCP server config files.", mcps.len());
+    }
+    println!("Done. Open a new shell and run `aimem doctor` or `aimem status`.");
+    Ok(())
+}
+
+fn run_consolidate_cmd(project: Option<String>, cwd: Option<PathBuf>, json: bool) -> Result<(), String> {
+    let db = Database::open_read_only_default().map_err(|e| e.to_string())?;
+    let pid = project.unwrap_or_else(|| detect_project(cwd.as_deref()).id);
+    let cfg = load_config();
+    let packet = db
+        .consolidation_packet(&pid, cfg.context_max_chars)
+        .map_err(|e| e.to_string())?;
+    if json {
+        println!("{}", serde_json::to_string(&packet).unwrap());
+    } else {
+        println!(
+            "Consolidation packet for {} ({} active, {}/{} chars, missing_summary={}):",
+            packet.project_id,
+            packet.active_count,
+            packet.active_chars,
+            packet.budget_chars,
+            packet.missing_summary
+        );
+        println!("  Exact/high-sim duplicate groups: {}", packet.duplicate_groups.len());
+        for g in &packet.duplicate_groups {
+            let ids: Vec<_> = g.memories.iter().map(|m| short_id(&m.id)).collect();
+            println!("    [{}] {}", g.reason, ids.join(", "));
+        }
+        println!("  Near-duplicate clusters (0.40..0.72): {}", packet.near_clusters.len());
+        for c in &packet.near_clusters {
+            let ids: Vec<_> = c.items.iter().map(|i| format!("{}({})", i.id, i.kind)).collect();
+            println!("    [sim={:.2}] {}", c.similarity, ids.join(", "));
+        }
+        println!("  Oversized (>700 chars): {}", packet.oversized.len());
+        for i in &packet.oversized {
+            println!("    [{}#{}] {} chars — {}", i.kind, i.id, i.chars, i.snippet);
+        }
+        println!("  Stale unpinned bugs (>30d): {}", packet.stale_bugs.len());
+        for i in &packet.stale_bugs {
+            println!("    [{}#{}] {}", i.kind, i.id, i.snippet);
+        }
+        println!("  Inactive/superseded items: {}", packet.inactive_items.len());
+        println!(
+            "  Stale code links (deleted/renamed symbols/files): {}",
+            packet.stale_code_links.len()
+        );
+        for l in &packet.stale_code_links {
+            println!(
+                "    [#{}] missing {}:{}",
+                short_id(&l.memory_id),
+                l.target_kind,
+                l.target_key
+            );
+        }
+        println!(
+            "\nActions: merge duplicates via 'aimem merge <target> <src...>', resolve fixed bugs via 'aimem resolve <id>', replace outdated facts via 'aimem add --supersedes <id>', set summary via 'aimem project-summary --set \"...\"'."
+        );
+    }
+    Ok(())
+}
+
+fn run_status_cmd(cwd: Option<PathBuf>) -> Result<(), String> {
+    let store = open_read_store()?;
+    let cfg = load_config();
+    let detected = detect_project(cwd.as_deref());
+    let projects = store.list_projects()?;
+    let active_memories = store.count_memories()?;
+    let db_size = std::fs::metadata(data_dir().join("memory.db"))
+        .map(|m| format_bytes(m.len()))
+        .unwrap_or_else(|_| "via mirror".into());
+    let inbox = InboxSettings::load().ok();
+    let inbox_dir = configured_inbox_dir();
+    let inbox_summary = match inbox_dir {
+        Some(ref dir) => {
+            let pending = count_pending_inbox_files(dir);
+            let allow_all = inbox.as_ref().is_some_and(|s| s.allow_all_projects);
+            let proj_cnt = inbox.as_ref().map(|s| s.projects.len()).unwrap_or(0);
+            let mirror_ok = dir.join(MIRROR_FILENAME).is_file();
+            format!(
+                "{} (allow_all={allow_all}, projects={proj_cnt}, pending={pending}, mirror={mirror_ok})",
+                dir.display()
+            )
+        }
+        None => "not configured".to_string(),
+    };
+    println!("Data source:      {}", store.source_label());
+    println!("Database size:    {db_size}");
+    println!("Current project:  {} ({})", detected.name, detected.id);
+    println!("Projects:         {}", projects.len());
+    println!("Active memories:  {}", active_memories);
+    println!("Inbox:            {inbox_summary}");
+    println!("Google connected: {}", cfg.google_refresh_token.is_some());
+    println!(
+        "Last sync:        {}",
+        cfg.last_sync_at.as_deref().unwrap_or("never")
+    );
+    Ok(())
+}
+
 fn run(cmd: Commands) -> Result<(), String> {
     match cmd {
         Commands::Mcp => mcp::serve()?,
-        Commands::Handoff { action } => {
-            let proj = detect_project(None);
-            match action {
-                HandoffAction::Save {
-                    title,
-                    summary,
-                    next_steps,
-                    files,
-                    agent,
-                } => {
-                    let h = aimem_core::telemetry::save_handoff(
-                        &proj.id,
-                        &title,
-                        &summary,
-                        &next_steps,
-                        &files,
-                        &agent,
-                    )
-                    .map_err(|e| e.to_string())?;
-                    println!("{}", serde_json::to_string(&h).unwrap());
-                }
-                HandoffAction::List { all, json } => {
-                    let list = aimem_core::telemetry::list_handoffs(&proj.id, all)
-                        .map_err(|e| e.to_string())?;
-                    if json {
-                        println!("{}", serde_json::to_string(&list).unwrap());
-                    } else if list.is_empty() {
-                        println!("No pending handoffs.");
-                    } else {
-                        for h in list {
-                            println!(
-                                "[{}#{}] {} (from={} claimed={})",
-                                h.status, h.id, h.title, h.from_agent, h.claimed_by
-                            );
-                        }
-                    }
-                }
-                HandoffAction::Claim { id, agent } => {
-                    let ok = aimem_core::telemetry::claim_handoff(&id, &agent)
-                        .map_err(|e| e.to_string())?;
-                    if !ok {
-                        return Err(format!("Handoff not found: {id}"));
-                    }
-                    println!("Claimed {id} by {agent}");
-                }
-                HandoffAction::Done { id } => {
-                    let ok = aimem_core::telemetry::complete_handoff(&id)
-                        .map_err(|e| e.to_string())?;
-                    if !ok {
-                        return Err(format!("Handoff not found: {id}"));
-                    }
-                    println!("Completed {id}");
-                }
-            }
-        }
-        Commands::Session { action } => {
-            let proj = detect_project(None);
-            match action {
-                SessionAction::Reads { session, json } => {
-                    let key = resolve_session_key(session, "default");
-                    let map = aimem_core::telemetry::session_read_files(&key, &proj.id);
-                    if json {
-                        println!("{}", serde_json::json!({ "session": key, "files": map }));
-                    } else if map.is_empty() {
-                        println!("No files recorded as read for session '{key}'.");
-                    } else {
-                        for f in map.keys() {
-                            println!("{f}");
-                        }
-                    }
-                }
-                SessionAction::MarkRead { files, session } => {
-                    let key = resolve_session_key(session, "default");
-                    for f in &files {
-                        let st = daemon::file_stamp(&proj.root_path.join(f));
-                        aimem_core::telemetry::record_file_read(&key, &proj.id, f, &st)
-                            .map_err(|e| e.to_string())?;
-                    }
-                    println!("Marked {} file(s) as read for session '{key}'.", files.len());
-                }
-                SessionAction::Reset { session } => {
-                    let key = resolve_session_key(session, "default");
-                    let n = aimem_core::telemetry::reset_session_reads(&key, Some(&proj.id))
-                        .map_err(|e| e.to_string())?;
-                    println!("Cleared {n} read file record(s) for session '{key}'.");
-                }
-            }
-        }
+        Commands::Handoff { action } => run_handoff_cmd(action)?,
+        Commands::Session { action } => run_session_cmd(action)?,
         Commands::Daemon { action } => daemon::run(action)?,
         Commands::Stats(args) => stats::run(args)?,
         Commands::Benchmark(args) => benchmark::run(*args)?,
@@ -1322,32 +1549,10 @@ fn run(cmd: Commands) -> Result<(), String> {
         }
         Commands::Code { cwd, action } => {
             let abs_cwd = cwd.or_else(|| std::env::current_dir().ok());
-            match &action {
-                code::Action::Tree { json } => {
-                    if let Some(res) = daemon::try_call(daemon::DaemonOp::CodeTree {
-                        cwd: abs_cwd.clone(),
-                        json: *json,
-                    }) {
-                        return res;
-                    }
+            if let Some(op) = action.daemon_op(abs_cwd.clone()) {
+                if let Some(res) = daemon::try_call(op) {
+                    return res;
                 }
-                code::Action::Brief {
-                    target,
-                    limit,
-                    json,
-                } => {
-                    if let Some(res) = daemon::try_call(daemon::DaemonOp::CodeBrief(
-                        daemon::CodeBriefRequest {
-                            cwd: abs_cwd.clone(),
-                            target: target.clone(),
-                            limit: *limit,
-                            json: *json,
-                        },
-                    )) {
-                        return res;
-                    }
-                }
-                _ => {}
             }
             code::run(action, abs_cwd.as_deref()).map_err(|e| e.to_string())?
         }
@@ -1556,60 +1761,7 @@ fn run(cmd: Commands) -> Result<(), String> {
                 merged.content
             );
         }
-        Commands::Consolidate { project, cwd, json } => {
-            let db = Database::open_read_only_default().map_err(|e| e.to_string())?;
-            let pid = project.unwrap_or_else(|| detect_project(cwd.as_deref()).id);
-            let cfg = load_config();
-            let packet = db
-                .consolidation_packet(&pid, cfg.context_max_chars)
-                .map_err(|e| e.to_string())?;
-            if json {
-                println!("{}", serde_json::to_string(&packet).unwrap());
-            } else {
-                println!(
-                    "Consolidation packet for {} ({} active, {}/{} chars, missing_summary={}):",
-                    packet.project_id,
-                    packet.active_count,
-                    packet.active_chars,
-                    packet.budget_chars,
-                    packet.missing_summary
-                );
-                println!("  Exact/high-sim duplicate groups: {}", packet.duplicate_groups.len());
-                for g in &packet.duplicate_groups {
-                    let ids: Vec<_> = g.memories.iter().map(|m| short_id(&m.id)).collect();
-                    println!("    [{}] {}", g.reason, ids.join(", "));
-                }
-                println!("  Near-duplicate clusters (0.40..0.72): {}", packet.near_clusters.len());
-                for c in &packet.near_clusters {
-                    let ids: Vec<_> = c.items.iter().map(|i| format!("{}({})", i.id, i.kind)).collect();
-                    println!("    [sim={:.2}] {}", c.similarity, ids.join(", "));
-                }
-                println!("  Oversized (>700 chars): {}", packet.oversized.len());
-                for i in &packet.oversized {
-                    println!("    [{}#{}] {} chars — {}", i.kind, i.id, i.chars, i.snippet);
-                }
-                println!("  Stale unpinned bugs (>30d): {}", packet.stale_bugs.len());
-                for i in &packet.stale_bugs {
-                    println!("    [{}#{}] {}", i.kind, i.id, i.snippet);
-                }
-                println!("  Inactive/superseded items: {}", packet.inactive_items.len());
-                println!(
-                    "  Stale code links (deleted/renamed symbols/files): {}",
-                    packet.stale_code_links.len()
-                );
-                for l in &packet.stale_code_links {
-                    println!(
-                        "    [#{}] missing {}:{}",
-                        short_id(&l.memory_id),
-                        l.target_kind,
-                        l.target_key
-                    );
-                }
-                println!(
-                    "\nActions: merge duplicates via 'aimem merge <target> <src...>', resolve fixed bugs via 'aimem resolve <id>', replace outdated facts via 'aimem add --supersedes <id>', set summary via 'aimem project-summary --set \"...\"'."
-                );
-            }
-        }
+        Commands::Consolidate { project, cwd, json } => run_consolidate_cmd(project, cwd, json)?,
         Commands::ProjectSummary { set, project, cwd } => {
             let detected = detect_project(cwd.as_deref());
             let pid = project.unwrap_or_else(|| detected.id.clone());
@@ -1707,42 +1859,7 @@ fn run(cmd: Commands) -> Result<(), String> {
                 }
             }
         }
-        Commands::Setup { all_rules, no_mcp } => {
-            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            let bin_dir = default_cli_bin_dir();
-            std::fs::create_dir_all(&bin_dir).map_err(|e| e.to_string())?;
-            let bin_name = if cfg!(windows) { "aimem.exe" } else { "aimem" };
-            let target_bin = bin_dir.join(bin_name);
-            if exe != target_bin {
-                std::fs::copy(&exe, &target_bin).map_err(|e| e.to_string())?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let mut perms = std::fs::metadata(&target_bin)
-                        .map_err(|e| e.to_string())?
-                        .permissions();
-                    perms.set_mode(0o755);
-                    std::fs::set_permissions(&target_bin, perms).map_err(|e| e.to_string())?;
-                }
-                println!("Installed CLI binary: {}", target_bin.display());
-            } else {
-                println!("CLI binary already in place: {}", target_bin.display());
-            }
-            let path_ok = ensure_dir_in_path(&bin_dir);
-            println!(
-                "PATH configured ({}): {}",
-                bin_dir.display(),
-                if path_ok { "ok" } else { "check manually" }
-            );
-            let _ = Database::open_default().map_err(|e| e.to_string())?;
-            let rules = install_global_rules_selective(all_rules).map_err(|e| e.to_string())?;
-            println!("Configured {} agent rule/hook files.", rules.len());
-            if !no_mcp {
-                let mcps = install_mcp_configs_selective(all_rules).map_err(|e| e.to_string())?;
-                println!("Configured {} MCP server config files.", mcps.len());
-            }
-            println!("Done. Open a new shell and run `aimem doctor` or `aimem status`.");
-        }
+        Commands::Setup { all_rules, no_mcp } => run_setup_cmd(all_rules, no_mcp)?,
         Commands::InstallRules { local, all } => {
             let global_files = install_global_rules_selective(all).map_err(|e| e.to_string())?;
             println!("Updated global agent rules & hooks:");
@@ -1791,91 +1908,7 @@ fn run(cmd: Commands) -> Result<(), String> {
                 report.tombstones_purged
             );
         }
-        Commands::Inbox { action } => match action {
-            InboxAction::Setup { directory } => {
-                let mut settings = InboxSettings::load().map_err(|e| e.to_string())?;
-                let dir = directory
-                    .or_else(configured_inbox_dir)
-                    .unwrap_or_else(|| data_dir().join("agent-inbox"));
-                if !dir.is_absolute() {
-                    return Err("Use an absolute private directory".into());
-                }
-                let project = detect_project(None);
-                if project.id == "global" {
-                    return Err("Run inside a project".into());
-                }
-                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-                if dir.canonicalize().map_err(|e| e.to_string())?.starts_with(
-                    project
-                        .root_path
-                        .canonicalize()
-                        .map_err(|e| e.to_string())?,
-                ) {
-                    return Err("Keep the memory mirror outside the repository".into());
-                }
-                let db = Database::open_default().map_err(|e| e.to_string())?;
-                settings.projects.push(project.id);
-                export_mirror(&db, &dir).map_err(|e| e.to_string())?;
-                InboxSettings::save_with_options(
-                    Some(dir.clone()),
-                    settings.projects,
-                    settings.allow_all_projects,
-                )
-                .map_err(|e| e.to_string())?;
-                println!("Private mirror and project inbox: {}", dir.display());
-            }
-            InboxAction::Status => {
-                let settings = InboxSettings::load().unwrap_or_default();
-                let env_dir = std::env::var("AIMEM_INBOX_DIR")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty());
-                println!(
-                    "Inbox dir (config): {}",
-                    settings
-                        .directory
-                        .as_ref()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|| "not configured".into())
-                );
-                println!(
-                    "AIMEM_INBOX_DIR:    {}",
-                    env_dir.as_deref().unwrap_or("not set")
-                );
-                println!("Allow all projects: {}", settings.allow_all_projects);
-                println!("Allowed projects:   {}", settings.projects.len());
-                let active_dir = env_dir.map(std::path::PathBuf::from).or(settings.directory);
-                let pending = active_dir
-                    .as_deref()
-                    .map(count_pending_inbox_files)
-                    .unwrap_or(0);
-                println!("Pending requests:   {pending}");
-                let mirror_info = active_dir
-                    .as_ref()
-                    .map(|d| d.join(MIRROR_FILENAME))
-                    .map(|p| match std::fs::metadata(&p) {
-                        Ok(m) => format!("{} ({})", p.display(), format_bytes(m.len())),
-                        Err(_) => "missing".to_string(),
-                    })
-                    .unwrap_or_else(|| "not configured".to_string());
-                println!("Read mirror:        {mirror_info}");
-            }
-            InboxAction::Import => {
-                let report = import_configured().map_err(|e| e.to_string())?;
-                if report.imported > 0 {
-                    if let Ok(db) = Database::open_read_only_default() {
-                        refresh_mirror_if_configured(&db);
-                    }
-                }
-                println!(
-                    "Inbox import: {} imported, {} duplicates, {} skipped, {} invalid, {} pending.",
-                    report.imported,
-                    report.duplicates,
-                    report.skipped,
-                    report.invalid,
-                    report.pending
-                );
-            }
-        },
+        Commands::Inbox { action } => run_inbox_cmd(action)?,
         Commands::Doctor { fix } => {
             run_doctor(fix);
         }
@@ -1927,42 +1960,7 @@ fn run(cmd: Commands) -> Result<(), String> {
                 .ok_or("Unknown context link")?;
             save_config(&mut cfg).map_err(|e| e.to_string())?;
         }
-        Commands::Status { cwd } => {
-            let store = open_read_store()?;
-            let cfg = load_config();
-            let detected = detect_project(cwd.as_deref());
-            let projects = store.list_projects()?;
-            let active_memories = store.count_memories()?;
-            let db_size = std::fs::metadata(data_dir().join("memory.db"))
-                .map(|m| format_bytes(m.len()))
-                .unwrap_or_else(|_| "via mirror".into());
-            let inbox = InboxSettings::load().ok();
-            let inbox_dir = configured_inbox_dir();
-            let inbox_summary = match inbox_dir {
-                Some(ref dir) => {
-                    let pending = count_pending_inbox_files(dir);
-                    let allow_all = inbox.as_ref().is_some_and(|s| s.allow_all_projects);
-                    let proj_cnt = inbox.as_ref().map(|s| s.projects.len()).unwrap_or(0);
-                    let mirror_ok = dir.join(MIRROR_FILENAME).is_file();
-                    format!(
-                        "{} (allow_all={allow_all}, projects={proj_cnt}, pending={pending}, mirror={mirror_ok})",
-                        dir.display()
-                    )
-                }
-                None => "not configured".to_string(),
-            };
-            println!("Data source:      {}", store.source_label());
-            println!("Database size:    {db_size}");
-            println!("Current project:  {} ({})", detected.name, detected.id);
-            println!("Projects:         {}", projects.len());
-            println!("Active memories:  {}", active_memories);
-            println!("Inbox:            {inbox_summary}");
-            println!("Google connected: {}", cfg.google_refresh_token.is_some());
-            println!(
-                "Last sync:        {}",
-                cfg.last_sync_at.as_deref().unwrap_or("never")
-            );
-        }
+        Commands::Status { cwd } => run_status_cmd(cwd)?,
     }
     Ok(())
 }

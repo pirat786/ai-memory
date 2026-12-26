@@ -208,6 +208,8 @@ fn tool_definitions() -> Value {
                                     "ignore_case": { "type": "boolean" },
                                     "path": { "type": "string" },
                                     "ext": { "type": "string" },
+                                    "glob": { "type": "string" },
+                                    "exclude": { "type": "string" },
                                     "mode": { "type": "string", "enum": ["content", "files", "count"] },
                                     "context": { "type": "integer" },
                                     "max_results": { "type": "integer" }
@@ -219,6 +221,8 @@ fn tool_definitions() -> Value {
                         "ignore_case": { "type": "boolean" },
                         "path": { "type": "string" },
                         "ext": { "type": "string" },
+                        "glob": { "type": "string" },
+                        "exclude": { "type": "string" },
                         "mode": { "type": "string", "enum": ["content", "files", "count"] },
                         "max_chars": { "type": "integer" },
                         "cwd": { "type": "string" },
@@ -247,6 +251,8 @@ fn tool_definitions() -> Value {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
+                        "tier": { "type": "string", "enum": ["all", "exact", "ast", "near", "drift"] },
+                        "threshold": { "type": "number" },
                         "limit": { "type": "integer" },
                         "cwd": { "type": "string" },
                         "force": { "type": "boolean" }
@@ -341,27 +347,54 @@ fn is_dedupable_read(name: &str) -> bool {
     )
 }
 
-fn call_tool(
+fn parse_code_search_queries(args: &Value) -> Result<Vec<graph::CodeSearchQuery>, String> {
+    let default_mode = crate::code::parse_search_mode(
+        args.get("mode").and_then(Value::as_str).unwrap_or("content"),
+    )
+    .map_err(|e| e.to_string())?;
+    let parse_one = |item: &Value, mode_fallback: graph::SearchMode| -> Result<graph::CodeSearchQuery, String> {
+        let pattern = item
+            .get("pattern")
+            .and_then(Value::as_str)
+            .ok_or("Each query requires a pattern")?
+            .to_string();
+        let mode = match item.get("mode").and_then(Value::as_str) {
+            Some(m) => crate::code::parse_search_mode(m).map_err(|e| e.to_string())?,
+            None => mode_fallback,
+        };
+        Ok(graph::CodeSearchQuery {
+            pattern,
+            regex: item.get("regex").and_then(Value::as_bool).unwrap_or(false),
+            ignore_case: item
+                .get("ignore_case")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            path: item.get("path").and_then(Value::as_str).map(str::to_string),
+            ext: item.get("ext").and_then(Value::as_str).map(str::to_string),
+            glob: item.get("glob").and_then(Value::as_str).map(str::to_string),
+            exclude: item.get("exclude").and_then(Value::as_str).map(str::to_string),
+            mode,
+            context: item.get("context").and_then(Value::as_u64).unwrap_or(0) as usize,
+            max_results: item.get("max_results").and_then(Value::as_u64).unwrap_or(40) as usize,
+        })
+    };
+    if let Some(arr) = args.get("queries").and_then(Value::as_array) {
+        arr.iter().map(|item| parse_one(item, default_mode)).collect()
+    } else if args.get("pattern").is_some() {
+        Ok(vec![parse_one(args, default_mode)?])
+    } else {
+        Err("Provide queries or pattern".into())
+    }
+}
+
+fn call_memory_tool(
     name: &str,
     args: &Value,
+    cwd: Option<&Path>,
+    cwd_buf: Option<&PathBuf>,
     dedup_cache: &mut HashMap<(String, String), String>,
 ) -> Result<String, String> {
-    let cwd_buf = arg_cwd(args);
-    let cwd = cwd_buf.as_deref();
-    let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
-    let dedupable = is_dedupable_read(name);
-    let stamp = dedupable.then(|| state_stamp(cwd));
-    let cache_key = dedupable.then(|| (name.to_string(), canonical_args(args)));
-
-    if !force {
-        if let (Some(ref key), Some(ref cur_stamp)) = (&cache_key, &stamp) {
-            if dedup_cache.get(key) == Some(cur_stamp) {
-                return Ok("[dedup: unchanged since earlier call in this session; pass force=true to re-emit]".into());
-            }
-        }
-    }
-
-    let output = match name {
+    match name {
         "aimem_context" => {
             let query = args.get("query").and_then(Value::as_str).unwrap_or("").to_string();
             let smart = args.get("smart").and_then(Value::as_bool).unwrap_or(true);
@@ -384,7 +417,7 @@ fn call_tool(
                 code: false,
                 repo: None,
                 project: None,
-                cwd: cwd_buf.clone(),
+                cwd: cwd_buf.cloned(),
                 limit: None,
                 max_chars: None,
                 token_budget,
@@ -395,7 +428,7 @@ fn call_tool(
             match crate::daemon::try_call_raw(&op) {
                 Some(Ok(s)) => Ok(s),
                 _ => crate::render_context(req).map(|c| c.stdout),
-            }?
+            }
         }
         "aimem_task" => {
             let query = args
@@ -411,12 +444,12 @@ fn call_tool(
                 base,
                 tokens: false,
                 json: false,
-                cwd: cwd_buf.clone(),
+                cwd: cwd_buf.cloned(),
             };
             let op = DaemonOp::Task(req.clone());
             match crate::daemon::try_call_raw(&op) {
-                Some(Ok(s)) => s,
-                _ => crate::assistant::render_task(&req, false, None)?.stdout,
+                Some(Ok(s)) => Ok(s),
+                _ => crate::assistant::render_task(&req, false, None).map(|c| c.stdout),
             }
         }
         "aimem_search" => {
@@ -433,7 +466,7 @@ fn call_tool(
                 mode: None,
                 project_only,
                 project: None,
-                cwd: cwd_buf.clone(),
+                cwd: cwd_buf.cloned(),
                 kind,
                 tag: None,
                 include_inactive: false,
@@ -444,8 +477,8 @@ fn call_tool(
             };
             let op = DaemonOp::Search(req.clone());
             match crate::daemon::try_call_raw(&op) {
-                Some(Ok(s)) => s,
-                _ => crate::render_search(req)?.stdout,
+                Some(Ok(s)) => Ok(s),
+                _ => crate::render_search(req).map(|c| c.stdout),
             }
         }
         "aimem_add" => {
@@ -484,13 +517,26 @@ fn call_tool(
                 crate::add::save_memory_direct(&entry, &pname, remote.as_deref(), &supersedes)
                     .map_err(|e| e.to_string())?;
             dedup_cache.clear();
-            format!(
+            Ok(format!(
                 "{} [{}#{}] -> {pid}",
                 if inserted { "Saved" } else { "Already exists" },
                 mem.kind,
                 aimem_core::text::short_id(&mem.id)
-            )
+            ))
         }
+        _ => unreachable!(),
+    }
+}
+
+fn call_code_tool(
+    name: &str,
+    args: &Value,
+    cwd: Option<&Path>,
+    cwd_buf: Option<&PathBuf>,
+    force: bool,
+) -> Result<String, String> {
+    let proj = detect_project(cwd);
+    match name {
         "aimem_code_brief" => {
             let target = args
                 .get("target")
@@ -498,7 +544,6 @@ fn call_tool(
                 .ok_or("Missing required argument: target")?
                 .to_string();
             let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(8) as usize;
-            let proj = detect_project(cwd);
             let sess = default_session_key(args);
             let read_note = if let Some(prev) = telemetry::session_read_files(&sess, &proj.id).get(&target) {
                 let cur = file_stamp(&proj.root_path.join(&target));
@@ -511,7 +556,7 @@ fn call_tool(
                 ""
             };
             let op = DaemonOp::CodeBrief(CodeBriefRequest {
-                cwd: cwd_buf.clone(),
+                cwd: cwd_buf.cloned(),
                 target: target.clone(),
                 limit,
                 json: false,
@@ -522,14 +567,13 @@ fn call_tool(
                     .map_err(|e| e.to_string())?
                     .stdout,
             };
-            format!("{read_note}{body}")
+            Ok(format!("{read_note}{body}"))
         }
         "aimem_code_architecture" => {
             let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(15) as usize;
-            let proj = detect_project(cwd);
             graph::ensure_indexed(&proj.root_path, &proj.id).map_err(|e| e.to_string())?;
             let rep = graph::architecture(&proj.root_path, &proj.id, limit).map_err(|e| e.to_string())?;
-            graph::format_architecture(&rep)
+            Ok(graph::format_architecture(&rep))
         }
         "aimem_code_trace" => {
             let symbol = args
@@ -539,10 +583,9 @@ fn call_tool(
             let direction = args.get("direction").and_then(Value::as_str).unwrap_or("both");
             let depth = args.get("depth").and_then(Value::as_u64).unwrap_or(4) as usize;
             let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
-            let proj = detect_project(cwd);
             graph::ensure_indexed(&proj.root_path, &proj.id).map_err(|e| e.to_string())?;
             let rep = graph::trace(&proj.id, symbol, direction, depth, limit).map_err(|e| e.to_string())?;
-            graph::format_trace(&rep)
+            Ok(graph::format_trace(&rep))
         }
         "aimem_code_impact" => {
             let symbol = args
@@ -551,17 +594,15 @@ fn call_tool(
                 .ok_or("Missing required argument: symbol")?;
             let depth = args.get("depth").and_then(Value::as_u64).unwrap_or(3) as usize;
             let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
-            let proj = detect_project(cwd);
             graph::ensure_indexed(&proj.root_path, &proj.id).map_err(|e| e.to_string())?;
             let rep = graph::impact_analysis(&proj.id, symbol, depth, limit).map_err(|e| e.to_string())?;
-            graph::format_impact(&rep)
+            Ok(graph::format_impact(&rep))
         }
         "aimem_code_explain" => {
             let file = args
                 .get("file")
                 .and_then(Value::as_str)
                 .ok_or("Missing required argument: file")?;
-            let proj = detect_project(cwd);
             let sess = default_session_key(args);
             let cur_stamp = file_stamp(&proj.root_path.join(file));
             let already = telemetry::session_read_files(&sess, &proj.id)
@@ -579,7 +620,7 @@ fn call_tool(
             } else {
                 ""
             };
-            format!("{prefix}{}", graph::format_explain(&rep))
+            Ok(format!("{prefix}{}", graph::format_explain(&rep)))
         }
         "aimem_code_outline" => {
             let files: Vec<String> = args
@@ -595,74 +636,15 @@ fn call_tool(
             let min_lines = args.get("min_lines").and_then(Value::as_u64).unwrap_or(0) as usize;
             let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(40) as usize;
             let max_chars = args.get("max_chars").and_then(Value::as_u64).unwrap_or(8000) as usize;
-            let proj = detect_project(cwd);
             let outlines = graph::outline(&proj.root_path, &proj.id, &files, min_lines, limit)
                 .map_err(|e| e.to_string())?;
-            graph::format_outline(&outlines, max_chars)
+            Ok(graph::format_outline(&outlines, max_chars))
         }
         "aimem_code_search" => {
-            let default_mode = crate::code::parse_search_mode(
-                args.get("mode").and_then(Value::as_str).unwrap_or("content"),
-            )
-            .map_err(|e| e.to_string())?;
             let max_chars = args.get("max_chars").and_then(Value::as_u64).unwrap_or(8500) as usize;
-            let queries: Vec<graph::CodeSearchQuery> =
-                if let Some(arr) = args.get("queries").and_then(Value::as_array) {
-                    let mut out = Vec::with_capacity(arr.len());
-                    for item in arr {
-                        let pattern = item
-                            .get("pattern")
-                            .and_then(Value::as_str)
-                            .ok_or("Each query requires a pattern")?
-                            .to_string();
-                        let mode = match item.get("mode").and_then(Value::as_str) {
-                            Some(m) => crate::code::parse_search_mode(m).map_err(|e| e.to_string())?,
-                            None => default_mode,
-                        };
-                        out.push(graph::CodeSearchQuery {
-                            pattern,
-                            regex: item.get("regex").and_then(Value::as_bool).unwrap_or(false),
-                            ignore_case: item
-                                .get("ignore_case")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false),
-                            path: item.get("path").and_then(Value::as_str).map(str::to_string),
-                            ext: item.get("ext").and_then(Value::as_str).map(str::to_string),
-                            mode,
-                            context: item.get("context").and_then(Value::as_u64).unwrap_or(0) as usize,
-                            max_results: item
-                                .get("max_results")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(40) as usize,
-                        });
-                    }
-                    out
-                } else {
-                    let pattern = args
-                        .get("pattern")
-                        .and_then(Value::as_str)
-                        .ok_or("Provide queries or pattern")?
-                        .to_string();
-                    vec![graph::CodeSearchQuery {
-                        pattern,
-                        regex: args.get("regex").and_then(Value::as_bool).unwrap_or(false),
-                        ignore_case: args
-                            .get("ignore_case")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false),
-                        path: args.get("path").and_then(Value::as_str).map(str::to_string),
-                        ext: args.get("ext").and_then(Value::as_str).map(str::to_string),
-                        mode: default_mode,
-                        context: args.get("context").and_then(Value::as_u64).unwrap_or(0) as usize,
-                        max_results: args
-                            .get("max_results")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(40) as usize,
-                    }]
-                };
-            let proj = detect_project(cwd);
+            let queries = parse_code_search_queries(args)?;
             let report = graph::batch_search(&proj.root_path, &queries).map_err(|e| e.to_string())?;
-            graph::format_batch_search(&report, max_chars)
+            Ok(graph::format_batch_search(&report, max_chars))
         }
         "aimem_code_slice" => {
             let specs: Vec<String> = args
@@ -676,7 +658,6 @@ fn call_tool(
                 })
                 .ok_or("Missing required argument: specs")?;
             let max_chars = args.get("max_chars").and_then(Value::as_u64).unwrap_or(8500) as usize;
-            let proj = detect_project(cwd);
             let sess = default_session_key(args);
             let (slices, skipped) = crate::code::read_slices_with_session(
                 &proj.root_path,
@@ -694,16 +675,39 @@ fn call_tool(
             if !slices.is_empty() {
                 out.push_str(&graph::format_slices(&slices, max_chars));
             }
-            out
+            Ok(out)
         }
         "aimem_code_duplicates" => {
             let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
-            let proj = detect_project(cwd);
+            let tier = graph::DuplicateTier::parse(
+                args.get("tier").and_then(Value::as_str).unwrap_or("all"),
+            )
+            .map_err(|e| e.to_string())?;
+            let threshold = args.get("threshold").and_then(Value::as_f64).unwrap_or(0.72);
             graph::ensure_indexed(&proj.root_path, &proj.id).map_err(|e| e.to_string())?;
-            let rows = graph::review(&proj.root_path, &proj.id, "duplicates", None, limit)
-                .map_err(|e| e.to_string())?;
-            rows.join("\n")
+            let rows = graph::duplicates_filtered(
+                &proj.root_path,
+                &proj.id,
+                &graph::DuplicateOptions {
+                    tier,
+                    threshold,
+                    limit,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(rows.join("\n"))
         }
+        _ => unreachable!(),
+    }
+}
+
+fn call_ops_tool(
+    name: &str,
+    args: &Value,
+    cwd: Option<&Path>,
+    dedup_cache: &mut HashMap<(String, String), String>,
+) -> Result<String, String> {
+    match name {
         "aimem_checks_diagnose" => {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             let mut cmd = std::process::Command::new(exe);
@@ -717,9 +721,9 @@ fn call_tool(
             }
             let out = cmd.output().map_err(|e| e.to_string())?;
             if out.status.success() {
-                String::from_utf8_lossy(&out.stdout).into_owned()
+                Ok(String::from_utf8_lossy(&out.stdout).into_owned())
             } else {
-                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+                Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
             }
         }
         "aimem_release_readiness" => {
@@ -735,9 +739,9 @@ fn call_tool(
             }
             let out = cmd.output().map_err(|e| e.to_string())?;
             if out.status.success() {
-                String::from_utf8_lossy(&out.stdout).into_owned()
+                Ok(String::from_utf8_lossy(&out.stdout).into_owned())
             } else {
-                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+                Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
             }
         }
         "aimem_handoff" => {
@@ -768,28 +772,28 @@ fn call_tool(
                     let h = telemetry::save_handoff(&proj.id, title, summary, next_steps, &files, agent)
                         .map_err(|e| e.to_string())?;
                     dedup_cache.clear();
-                    serde_json::to_string(&h).unwrap_or_default()
+                    Ok(serde_json::to_string(&h).unwrap_or_default())
                 }
                 "list" => {
                     let include_done = args.get("include_done").and_then(Value::as_bool).unwrap_or(false);
                     let list = telemetry::list_handoffs(&proj.id, include_done)
                         .map_err(|e| e.to_string())?;
-                    serde_json::to_string(&list).unwrap_or_default()
+                    Ok(serde_json::to_string(&list).unwrap_or_default())
                 }
                 "claim" => {
                     let id = args.get("id").and_then(Value::as_str).ok_or("Missing id")?;
                     let agent = args.get("agent").and_then(Value::as_str).unwrap_or("mcp");
                     let ok = telemetry::claim_handoff(id, agent).map_err(|e| e.to_string())?;
                     dedup_cache.clear();
-                    json!({ "ok": ok, "id": id, "claimed_by": agent }).to_string()
+                    Ok(json!({ "ok": ok, "id": id, "claimed_by": agent }).to_string())
                 }
                 "done" => {
                     let id = args.get("id").and_then(Value::as_str).ok_or("Missing id")?;
                     let ok = telemetry::complete_handoff(id).map_err(|e| e.to_string())?;
                     dedup_cache.clear();
-                    json!({ "ok": ok, "id": id }).to_string()
+                    Ok(json!({ "ok": ok, "id": id }).to_string())
                 }
-                _ => return Err(format!("Unknown handoff action: {action}")),
+                _ => Err(format!("Unknown handoff action: {action}")),
             }
         }
         "aimem_session_read" => {
@@ -815,21 +819,52 @@ fn call_tool(
                         let st = file_stamp(&proj.root_path.join(f));
                         let _ = telemetry::record_file_read(&sess, &proj.id, f, &st);
                     }
-                    json!({ "marked": files.len(), "session": sess }).to_string()
+                    Ok(json!({ "marked": files.len(), "session": sess }).to_string())
                 }
                 "list" => {
                     let map = telemetry::session_read_files(&sess, &proj.id);
-                    json!({ "session": sess, "files": map }).to_string()
+                    Ok(json!({ "session": sess, "files": map }).to_string())
                 }
                 "reset" => {
                     let n = telemetry::reset_session_reads(&sess, Some(&proj.id))
                         .map_err(|e| e.to_string())?;
-                    json!({ "reset": n, "session": sess }).to_string()
+                    Ok(json!({ "reset": n, "session": sess }).to_string())
                 }
-                _ => return Err(format!("Unknown session_read action: {action}")),
+                _ => Err(format!("Unknown session_read action: {action}")),
             }
         }
-        _ => return Err(format!("Unknown tool: {name}")),
+        _ => Err(format!("Unknown tool: {name}")),
+    }
+}
+
+fn call_tool(
+    name: &str,
+    args: &Value,
+    dedup_cache: &mut HashMap<(String, String), String>,
+) -> Result<String, String> {
+    let cwd_buf = arg_cwd(args);
+    let cwd = cwd_buf.as_deref();
+    let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+    let dedupable = is_dedupable_read(name);
+    let stamp = dedupable.then(|| state_stamp(cwd));
+    let cache_key = dedupable.then(|| (name.to_string(), canonical_args(args)));
+
+    if !force {
+        if let (Some(ref key), Some(ref cur_stamp)) = (&cache_key, &stamp) {
+            if dedup_cache.get(key) == Some(cur_stamp) {
+                return Ok("[dedup: unchanged since earlier call in this session; pass force=true to re-emit]".into());
+            }
+        }
+    }
+
+    let output = match name {
+        "aimem_context" | "aimem_task" | "aimem_search" | "aimem_add" => {
+            call_memory_tool(name, args, cwd, cwd_buf.as_ref(), dedup_cache)?
+        }
+        n if n.starts_with("aimem_code_") => {
+            call_code_tool(n, args, cwd, cwd_buf.as_ref(), force)?
+        }
+        _ => call_ops_tool(name, args, cwd, dedup_cache)?,
     };
 
     if let (Some(key), Some(cur_stamp)) = (cache_key, stamp) {

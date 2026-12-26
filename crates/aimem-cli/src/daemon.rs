@@ -140,6 +140,33 @@ pub(crate) struct CodeBriefRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct CodeOutlineRequest {
+    pub cwd: Option<PathBuf>,
+    pub files: Vec<String>,
+    pub min_lines: usize,
+    pub limit: usize,
+    pub max_chars: usize,
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct CodeSearchRequest {
+    pub cwd: Option<PathBuf>,
+    pub queries: Vec<graph::CodeSearchQuery>,
+    pub max_chars: usize,
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct CodeDuplicatesRequest {
+    pub cwd: Option<PathBuf>,
+    pub tier: String,
+    pub threshold: f64,
+    pub limit: usize,
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct DaemonInfo {
     pid: u32,
     port: u16,
@@ -172,6 +199,9 @@ pub(crate) enum DaemonOp {
     Task(TaskRequest),
     CodeTree { cwd: Option<PathBuf>, json: bool },
     CodeBrief(CodeBriefRequest),
+    CodeOutline(CodeOutlineRequest),
+    CodeSearch(CodeSearchRequest),
+    CodeDuplicates(CodeDuplicatesRequest),
     NotifyChange { cwd: PathBuf, files: Vec<String> },
 }
 
@@ -516,6 +546,24 @@ fn request_stamp(op: &DaemonOp, state: &ServerState) -> (String, bool, Option<Ve
             let gs = file_stamp(&graph::graph_db_path(&proj.id));
             (format!("{mem}|{gs}|{dirty}"), fresh_hint, None)
         }
+        DaemonOp::CodeOutline(req) => {
+            let proj = detect_project(req.cwd.as_deref());
+            let (dirty, fresh_hint, _) = register_watched(state, &proj.id, &proj.root_path);
+            let gs = file_stamp(&graph::graph_db_path(&proj.id));
+            (format!("{gs}|{dirty}"), fresh_hint, None)
+        }
+        DaemonOp::CodeSearch(req) => {
+            let proj = detect_project(req.cwd.as_deref());
+            let (dirty, fresh_hint, _) = register_watched(state, &proj.id, &proj.root_path);
+            let gs = file_stamp(&graph::graph_db_path(&proj.id));
+            (format!("{gs}|{dirty}"), fresh_hint, None)
+        }
+        DaemonOp::CodeDuplicates(req) => {
+            let proj = detect_project(req.cwd.as_deref());
+            let (dirty, fresh_hint, _) = register_watched(state, &proj.id, &proj.root_path);
+            let gs = file_stamp(&graph::graph_db_path(&proj.id));
+            (format!("{gs}|{dirty}"), fresh_hint, None)
+        }
         DaemonOp::Context(req) => {
             let proj = detect_project(req.cwd.as_deref());
             let gs = if req.code {
@@ -635,6 +683,15 @@ fn execute_op(op: DaemonOp, state: &ServerState) -> DaemonResponse {
         DaemonOp::CodeBrief(req) => {
             crate::code::render_brief(req.cwd.as_deref(), &req.target, req.limit, req.json, skip_verify)
                 .map_err(|e| e.to_string())
+        }
+        DaemonOp::CodeOutline(req) => {
+            crate::code::render_outline(&req).map_err(|e| e.to_string())
+        }
+        DaemonOp::CodeSearch(req) => {
+            crate::code::render_search(&req).map_err(|e| e.to_string())
+        }
+        DaemonOp::CodeDuplicates(req) => {
+            crate::code::render_duplicates(&req, skip_verify).map_err(|e| e.to_string())
         }
         _ => unreachable!(),
     };

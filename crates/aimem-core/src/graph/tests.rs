@@ -33,6 +33,7 @@ fn index_pagination_and_cascades() {
             .map(|i| ("load".into(), "Repo::load".into(), "Stock".into(), i))
             .collect(),
         node_ends: vec![],
+                fn_bodies: vec![],
         source: None,
     };
     insert(&c, p, "1").unwrap();
@@ -198,6 +199,7 @@ fn project_tree_and_file_symbols_work() {
             ],
             edges: vec![("query_all".into(), "query_all".into(), "open_db".into(), 22)],
             node_ends: vec![],
+                fn_bodies: vec![],
             source: None,
         },
         "1",
@@ -213,6 +215,7 @@ fn project_tree_and_file_symbols_work() {
                 ("run_cli".into(), "run_cli".into(), "query_all".into(), 8),
             ],
             node_ends: vec![],
+                fn_bodies: vec![],
             source: None,
         },
         "2",
@@ -254,6 +257,7 @@ fn tree_filters_generic_noise_and_respects_language_boundaries() {
                 ("sync_stock".into(), "WildberriesParser.sync_stock".into(), "str".into(), 7),
             ],
             node_ends: vec![],
+                fn_bodies: vec![],
             source: None,
         },
         "1",
@@ -271,6 +275,7 @@ fn tree_filters_generic_noise_and_respects_language_boundaries() {
             ],
             edges: vec![("SyncDashboard".into(), "SyncDashboard".into(), "get".into(), 5)],
             node_ends: vec![],
+                fn_bodies: vec![],
             source: None,
         },
         "2",
@@ -283,6 +288,7 @@ fn tree_filters_generic_noise_and_respects_language_boundaries() {
             nodes: vec![("run_worker".into(), "run_worker".into(), "function".into(), 1)],
             edges: vec![("run_worker".into(), "run_worker".into(), "sync_stock".into(), 2)],
             node_ends: vec![],
+                fn_bodies: vec![],
             source: None,
         },
         "3",
@@ -339,6 +345,7 @@ fn brief_and_compact_map_and_prompt_hints_work() {
                 nodes: vec![("build_plan".into(), "build_plan".into(), "function".into(), 10)],
                 edges: vec![("build_plan".into(), "build_plan".into(), "validate_plan".into(), 12)],
                 node_ends: vec![],
+                fn_bodies: vec![],
                 source: None,
             },
             "1",
@@ -351,6 +358,7 @@ fn brief_and_compact_map_and_prompt_hints_work() {
                 nodes: vec![("execute_cli".into(), "execute_cli".into(), "function".into(), 5)],
                 edges: vec![("execute_cli".into(), "execute_cli".into(), "build_plan".into(), 8)],
                 node_ends: vec![],
+                fn_bodies: vec![],
                 source: None,
             },
             "2",
@@ -363,6 +371,7 @@ fn brief_and_compact_map_and_prompt_hints_work() {
                 nodes: vec![("test_plan".into(), "test_plan".into(), "function".into(), 1)],
                 edges: vec![("test_plan".into(), "test_plan".into(), "build_plan".into(), 3)],
                 node_ends: vec![],
+                fn_bodies: vec![],
                 source: None,
             },
             "3",
@@ -504,6 +513,7 @@ fn ambiguity_depends_on_project_definitions() {
                 nodes: vec![("id".into(), "id".into(), "function".into(), 1)],
                 edges: vec![],
                 node_ends: vec![],
+                fn_bodies: vec![],
                 source: None,
             },
             "1",
@@ -770,6 +780,47 @@ fn ast_duplicates_detect_type2_type3_and_helper_drift() {
         "standalone helper-drift missing: {drift_only:?}"
     );
 
+    // Verify fn_bodies SQLite cache is populated and filtered tiers work directly from it.
+    let db = read(&storage::path(&project.id)).unwrap();
+    let cached_count: i64 = db
+        .query_row("SELECT count(*) FROM fn_bodies", [], |r| r.get(0))
+        .unwrap();
+    assert!(cached_count >= 4, "expected cached fn_bodies, got {cached_count}");
+    let ast_only = duplicates_filtered(
+        &dir,
+        &project.id,
+        &DuplicateOptions {
+            tier: DuplicateTier::Ast,
+            threshold: 0.72,
+            limit: 20,
+        },
+    )
+    .unwrap();
+    assert!(ast_only.iter().all(|l| l.contains("[ast-clone]")), "{ast_only:?}");
+    let near_only = duplicates_filtered(
+        &dir,
+        &project.id,
+        &DuplicateOptions {
+            tier: DuplicateTier::Near,
+            threshold: 0.70,
+            limit: 20,
+        },
+    )
+    .unwrap();
+    assert!(near_only.iter().all(|l| l.contains("[near-clone")), "{near_only:?}");
+    assert!(!near_only.is_empty(), "{near_only:?}");
+    let drift_tier = duplicates_filtered(
+        &dir,
+        &project.id,
+        &DuplicateOptions {
+            tier: DuplicateTier::Drift,
+            threshold: 0.72,
+            limit: 20,
+        },
+    )
+    .unwrap();
+    assert!(drift_tier.iter().any(|l| l.contains("normalize_path_custom")), "{drift_tier:?}");
+
     let _ = storage::clear(&project.id);
     let _ = fs::remove_dir_all(&dir);
 }
@@ -790,6 +841,10 @@ fn batch_search_and_read_slices_respect_filters_and_traversal() {
     fs::write(dir.join("README.md"), "# alpha guide\n").unwrap();
     fs::write(dir.join("ui/style.css"), ".alpha { color: red; }\n").unwrap();
     fs::write(dir.join("secrets/key.txt"), "alpha secret\n").unwrap();
+    fs::create_dir_all(dir.join("ignored_dir")).unwrap();
+    fs::write(dir.join("ignored_dir/skip.rs"), "fn alpha() {}\n").unwrap();
+    fs::write(dir.join("skip_me.txt"), "alpha ignored\n").unwrap();
+    fs::write(dir.join(".gitignore"), "ignored_dir/\nskip_me.txt\n").unwrap();
 
     let queries = vec![
         CodeSearchQuery {
@@ -798,6 +853,8 @@ fn batch_search_and_read_slices_respect_filters_and_traversal() {
             ignore_case: false,
             path: Some("src".into()),
             ext: Some("rs".into()),
+            glob: None,
+            exclude: None,
             mode: SearchMode::Count,
             context: 0,
             max_results: 20,
@@ -808,6 +865,8 @@ fn batch_search_and_read_slices_respect_filters_and_traversal() {
             ignore_case: false,
             path: None,
             ext: None,
+            glob: None,
+            exclude: None,
             mode: SearchMode::Content,
             context: 0,
             max_results: 20,
@@ -818,6 +877,8 @@ fn batch_search_and_read_slices_respect_filters_and_traversal() {
             ignore_case: false,
             path: None,
             ext: Some("toml".into()),
+            glob: None,
+            exclude: None,
             mode: SearchMode::Files,
             context: 0,
             max_results: 20,
@@ -828,13 +889,27 @@ fn batch_search_and_read_slices_respect_filters_and_traversal() {
             ignore_case: false,
             path: None,
             ext: None,
+            glob: None,
+            exclude: None,
+            mode: SearchMode::Files,
+            context: 0,
+            max_results: 20,
+        },
+        CodeSearchQuery {
+            pattern: "alpha".into(),
+            regex: false,
+            ignore_case: false,
+            path: None,
+            ext: None,
+            glob: Some("*.rs,*.css".into()),
+            exclude: Some("*one.rs".into()),
             mode: SearchMode::Files,
             context: 0,
             max_results: 20,
         },
     ];
     let rep = batch_search(&dir, &queries).unwrap();
-    assert_eq!(rep.results.len(), 4);
+    assert_eq!(rep.results.len(), 5);
     assert_eq!(rep.results[0].total_matches, 2);
     assert_eq!(rep.results[0].files_matched, 1);
     assert_eq!(rep.results[0].file_counts, vec![("src/one.rs".into(), 2)]);
@@ -849,6 +924,14 @@ fn batch_search_and_read_slices_respect_filters_and_traversal() {
     assert!(matched_all.contains(&"README.md"), "{matched_all:?}");
     assert!(matched_all.contains(&"ui/style.css"), "{matched_all:?}");
     assert!(!matched_all.contains(&"secrets/key.txt"), "{matched_all:?}");
+    assert!(!matched_all.contains(&"ignored_dir/skip.rs"), "{matched_all:?}");
+    assert!(!matched_all.contains(&"skip_me.txt"), "{matched_all:?}");
+    let matched_glob: Vec<&str> = rep.results[4]
+        .file_counts
+        .iter()
+        .map(|(p, _)| p.as_str())
+        .collect();
+    assert_eq!(matched_glob, vec!["ui/style.css"]);
 
     // Windows drive-letter preservation in slice spec parsing
     let win_spec = parse_slice_spec(r"C:\repo\file.rs:10-20,30").unwrap();

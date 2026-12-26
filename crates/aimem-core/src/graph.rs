@@ -18,7 +18,7 @@ pub use inspect::{
 };
 pub use memcache::{enable_memory_cache, memory_cache_stats};
 pub use relevance::{related_code, RelatedCode};
-pub use review::{review, verify, Verification};
+pub use review::{duplicates_filtered, review, verify, DuplicateOptions, DuplicateTier, Verification};
 mod engine;
 mod parser;
 mod query;
@@ -92,7 +92,11 @@ fn schema(c: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS api_calls(file INTEGER REFERENCES files(id) ON DELETE CASCADE, symbol TEXT NOT NULL DEFAULT '', method TEXT NOT NULL, route TEXT NOT NULL, line INTEGER NOT NULL);
         CREATE INDEX IF NOT EXISTS apicall_route ON api_calls(route);
         CREATE TABLE IF NOT EXISTS config_refs(file INTEGER REFERENCES files(id) ON DELETE CASCADE, key TEXT NOT NULL, line INTEGER NOT NULL);
-        CREATE INDEX IF NOT EXISTS config_key ON config_refs(key);")?;
+        CREATE INDEX IF NOT EXISTS config_key ON config_refs(key);
+        CREATE TABLE IF NOT EXISTS fn_bodies(file INTEGER REFERENCES files(id) ON DELETE CASCADE, name TEXT NOT NULL, line INTEGER NOT NULL, end_line INTEGER NOT NULL, exact_hash BLOB NOT NULL, norm_hash BLOB NOT NULL, token_count INTEGER NOT NULL, shingles BLOB NOT NULL);
+        CREATE INDEX IF NOT EXISTS fn_body_file ON fn_bodies(file);
+        CREATE INDEX IF NOT EXISTS fn_body_exact ON fn_bodies(exact_hash);
+        CREATE INDEX IF NOT EXISTS fn_body_norm ON fn_bodies(norm_hash);")?;
     if !nodes_has_end_line(c) {
         c.execute(
             "ALTER TABLE nodes ADD COLUMN end_line INTEGER NOT NULL DEFAULT 0",
@@ -301,6 +305,43 @@ fn index_parsed_file(
     Ok(syms)
 }
 
+fn encode_shingles(shingles: &[u64]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(shingles.len() * 8);
+    for &s in shingles {
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    out
+}
+
+pub(super) fn decode_shingles(blob: &[u8]) -> Vec<u64> {
+    let (chunks, _) = blob.as_chunks::<8>();
+    chunks.iter().map(|c| u64::from_le_bytes(*c)).collect()
+}
+
+fn insert_fn_bodies(c: &Connection, file_id: i64, bodies: &[parser::ExtractedBody]) -> Result<()> {
+    if bodies.is_empty() {
+        return Ok(());
+    }
+    let mut stmt = c.prepare_cached(
+        "INSERT INTO fn_bodies(file, name, line, end_line, exact_hash, norm_hash, token_count, shingles)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+    )?;
+    for b in bodies {
+        let sh_blob = encode_shingles(&b.shingles);
+        stmt.execute(params![
+            file_id,
+            &b.name,
+            b.line as u32,
+            b.end_line as u32,
+            &b.exact_hash[..],
+            &b.norm_hash[..],
+            b.token_count as u32,
+            sh_blob
+        ])?;
+    }
+    Ok(())
+}
+
 fn insert_full(
     c: &Connection,
     p: engine::Parsed,
@@ -316,6 +357,7 @@ fn insert_full(
         params![p.file, stamp],
     )?;
     let id = c.last_insert_rowid();
+    insert_fn_bodies(c, id, &p.fn_bodies)?;
     let mut node_names = Vec::with_capacity(p.nodes.len());
     let mut node_rows = Vec::with_capacity(p.nodes.len());
     {
@@ -499,15 +541,66 @@ fn refresh(c: &mut Connection, root: &Path, id: &str, force: bool) -> Result<(us
             changes.push((file, tag, size));
         }
     }
+    // Fast path: skip ML encoder, vocab rebuild, and tree_cache rewrite when nothing changed.
+    if changes.is_empty() && old.is_empty() && !force {
+        let meta_val = |key: &str| -> Option<String> {
+            c.query_row("SELECT value FROM meta_kv WHERE key=?1", [key], |r| r.get(0))
+                .ok()
+        };
+        let search_ok = meta_val("search_schema").as_deref() == Some("3");
+        let arch_ok = meta_val("arch_schema").as_deref() == Some("1");
+        let body_ok = meta_val("body_schema").as_deref() == Some("1");
+        let indexed_head = meta_val("head");
+        let vocab_empty: bool = c
+            .query_row("SELECT NOT EXISTS(SELECT 1 FROM vocab LIMIT 1)", [], |r| {
+                r.get(0)
+            })
+            .unwrap_or(true);
+        if search_ok && arch_ok && body_ok && !vocab_empty && indexed_head == head && skipped == 0 {
+            return Ok((0, 0));
+        }
+        if search_ok && arch_ok && !body_ok && !vocab_empty && skipped == 0 {
+            let tx = c.transaction()?;
+            tx.execute("DELETE FROM fn_bodies", [])?;
+            let files: Vec<(i64, String)> = tx
+                .prepare("SELECT id, path FROM files ORDER BY path")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut parsers = HashMap::new();
+            for (fid, rel) in files {
+                if let Ok(source) = fs::read_to_string(root.join(&rel)) {
+                    let bodies =
+                        parser::extract_function_bodies_with_cache(&mut parsers, &rel, &source);
+                    insert_fn_bodies(&tx, fid, &bodies)?;
+                }
+            }
+            tx.execute("INSERT OR REPLACE INTO meta_kv VALUES('body_schema','1')", [])?;
+            tx.execute("DELETE FROM meta_kv WHERE key='head'", [])?;
+            if let Some(h) = head {
+                tx.execute("INSERT INTO meta_kv VALUES('head',?1)", [h])?;
+            }
+            tx.commit()?;
+            return Ok((0, 0));
+        }
+    }
     let tx = c.transaction()?;
     for deleted in old.keys() {
         delete_file_by_path(&tx, deleted)?;
     }
-    let mut encoder = crate::semantic::Encoder::new();
+    let mut encoder = if !changes.is_empty() {
+        crate::semantic::Encoder::new()
+    } else {
+        None
+    };
     let encoder_fp = encoder
         .as_ref()
         .map(|e| e.fingerprint().to_string())
-        .unwrap_or_default();
+        .unwrap_or_else(|| {
+            tx.query_row("SELECT value FROM meta_kv WHERE key='vec_model'", [], |r| {
+                r.get(0)
+            })
+            .unwrap_or_default()
+        });
     let mut parsed = 0;
     let mut start = 0;
     while start < changes.len() {
@@ -556,6 +649,7 @@ fn refresh(c: &mut Connection, root: &Path, id: &str, force: bool) -> Result<(us
     }
     tx.execute("INSERT OR REPLACE INTO meta_kv VALUES('search_schema','3')", [])?;
     tx.execute("INSERT OR REPLACE INTO meta_kv VALUES('arch_schema','1')", [])?;
+    tx.execute("INSERT OR REPLACE INTO meta_kv VALUES('body_schema','1')", [])?;
     tx.execute(
         "INSERT OR REPLACE INTO meta_kv VALUES('vec_model',?1)",
         [&encoder_fp],
@@ -575,7 +669,14 @@ fn refresh(c: &mut Connection, root: &Path, id: &str, force: bool) -> Result<(us
             tx.execute("INSERT INTO meta_kv VALUES('head',?1)", [head])?;
         }
     }
-    update_tree_cache(&tx, &updated)?;
+    let tree_empty: bool = tx
+        .query_row("SELECT NOT EXISTS(SELECT 1 FROM tree_cache LIMIT 1)", [], |r| {
+            r.get(0)
+        })
+        .unwrap_or(true);
+    if parsed > 0 || !old.is_empty() || force || tree_empty {
+        update_tree_cache(&tx, &updated)?;
+    }
     tx.commit()?;
     Ok((parsed, old.len()))
 }
@@ -865,7 +966,9 @@ pub fn index(root: &Path, id: &str, force: bool) -> Result<Report> {
         let _ = fs::remove_file(&path);
     }
     let (parsed, removed) = build?;
-    memcache::invalidate(id);
+    if parsed > 0 || removed > 0 || force {
+        memcache::invalidate(id);
+    }
     let stats = stats(&path)?;
     let evicted = storage::trim(limit, Some(&path))?;
     Ok(Report {

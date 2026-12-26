@@ -399,9 +399,109 @@ fn helper_drift(c: &Connection, limit: usize) -> Result<Vec<String>> {
     Ok(rows.into_iter().map(|(_, s)| s).collect())
 }
 
-fn duplicates(root: &Path, c: &Connection, limit: usize) -> Result<Vec<String>> {
-    use std::collections::HashSet;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DuplicateTier {
+    #[default]
+    All,
+    Exact,
+    Ast,
+    Near,
+    Drift,
+}
+
+impl DuplicateTier {
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "all" => Ok(Self::All),
+            "exact" => Ok(Self::Exact),
+            "ast" | "type2" | "ast-clone" => Ok(Self::Ast),
+            "near" | "type3" | "near-clone" => Ok(Self::Near),
+            "drift" | "helper-drift" => Ok(Self::Drift),
+            other => Err(fail(format!(
+                "Invalid duplicate tier '{other}' (expected all, exact, ast, near, or drift)"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub struct DuplicateOptions {
+    #[serde(default)]
+    pub tier: DuplicateTier,
+    #[serde(default = "default_dup_threshold")]
+    pub threshold: f64,
+    #[serde(default = "default_dup_limit")]
+    pub limit: usize,
+}
+
+fn default_dup_threshold() -> f64 {
+    0.72
+}
+
+fn default_dup_limit() -> usize {
+    20
+}
+
+pub fn duplicates_filtered(root: &Path, id: &str, opts: &DuplicateOptions) -> Result<Vec<String>> {
+    let root = validate(root, id)?;
+    let c = read(&storage::path(id))?;
+    duplicates_with_opts(&root, &c, opts)
+}
+
+fn load_body_records(root: &Path, c: &Connection) -> Result<Vec<BodyRecord>> {
+    let has_cache = table_exists(c, "fn_bodies")
+        && table_exists(c, "meta_kv")
+        && c.query_row(
+            "SELECT value FROM meta_kv WHERE key='body_schema'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .as_deref()
+            == Some("1");
     let mut records: Vec<BodyRecord> = Vec::new();
+    if has_cache {
+        let mut stmt = c.prepare(
+            "SELECT f.path, b.name, b.line, b.end_line, b.exact_hash, b.norm_hash, b.token_count, b.shingles
+             FROM fn_bodies b JOIN files f ON f.id = b.file
+             ORDER BY f.path, b.line",
+        )?;
+        for row in stmt.query_map([], |r| {
+            let exact_vec: Vec<u8> = r.get(4)?;
+            let norm_vec: Vec<u8> = r.get(5)?;
+            let sh_blob: Vec<u8> = r.get(7)?;
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, u32>(2)? as usize,
+                r.get::<_, u32>(3)? as usize,
+                exact_vec,
+                norm_vec,
+                r.get::<_, u32>(6)? as usize,
+                sh_blob,
+            ))
+        })? {
+            let (file, name, line, end_line, exact_vec, norm_vec, token_count, sh_blob) = row?;
+            let (Ok(exact_hash), Ok(norm_hash)) = (exact_vec.try_into(), norm_vec.try_into())
+            else {
+                continue;
+            };
+            records.push(BodyRecord {
+                file,
+                body: parser::ExtractedBody {
+                    name,
+                    line,
+                    end_line,
+                    exact_hash,
+                    norm_hash,
+                    token_count,
+                    shingles: decode_shingles(&sh_blob),
+                },
+            });
+        }
+        return Ok(records);
+    }
     let mut stmt = c.prepare("SELECT path FROM files ORDER BY path")?;
     let mut parsers = HashMap::new();
     for path in stmt.query_map([], |r| r.get::<_, String>(0))? {
@@ -419,6 +519,17 @@ fn duplicates(root: &Path, c: &Connection, limit: usize) -> Result<Vec<String>> 
             });
         }
     }
+    Ok(records)
+}
+
+fn duplicates_with_opts(root: &Path, c: &Connection, opts: &DuplicateOptions) -> Result<Vec<String>> {
+    use std::collections::HashSet;
+    let limit = opts.limit.clamp(1, 500);
+    if opts.tier == DuplicateTier::Drift {
+        return helper_drift(c, limit);
+    }
+    let threshold = opts.threshold.clamp(0.30, 0.99);
+    let records = load_body_records(root, c)?;
 
     let mut out: Vec<String> = Vec::new();
     let mut reported_pairs: HashSet<(usize, usize)> = HashSet::new();
@@ -443,115 +554,126 @@ fn duplicates(root: &Path, c: &Connection, limit: usize) -> Result<Vec<String>> 
     let mut exact_groups: Vec<String> = Vec::new();
     for idxs in exact_map.values().filter(|v| v.len() > 1) {
         record_group_pairs(idxs, &mut reported_pairs);
-        let sites = idxs
-            .iter()
-            .map(|&i| format!("{}:{}", records[i].file, records[i].body.line))
-            .collect::<Vec<_>>()
-            .join(" = ");
-        exact_groups.push(format!("{sites} [exact]"));
+        if matches!(opts.tier, DuplicateTier::All | DuplicateTier::Exact) {
+            let sites = idxs
+                .iter()
+                .map(|&i| format!("{}:{}", records[i].file, records[i].body.line))
+                .collect::<Vec<_>>()
+                .join(" = ");
+            exact_groups.push(format!("{sites} [exact]"));
+        }
     }
-    exact_groups.sort();
-    out.extend(exact_groups);
+    if matches!(opts.tier, DuplicateTier::All | DuplicateTier::Exact) {
+        exact_groups.sort();
+        out.extend(exact_groups);
+    }
 
     // Tier 2: Type-2 parameterized AST clones ([ast-clone])
-    let mut norm_map: BTreeMap<[u8; 32], Vec<usize>> = BTreeMap::new();
-    for (idx, rec) in records.iter().enumerate() {
-        if rec.body.token_count >= 14 && (rec.body.end_line - rec.body.line + 1) >= 5 {
-            norm_map.entry(rec.body.norm_hash).or_default().push(idx);
-        }
-    }
-    let mut ast_groups: Vec<String> = Vec::new();
-    for idxs in norm_map.values().filter(|v| v.len() > 1) {
-        let first_exact = records[idxs[0]].body.exact_hash;
-        if idxs.iter().all(|&i| records[i].body.exact_hash == first_exact) {
-            continue;
-        }
-        record_group_pairs(idxs, &mut reported_pairs);
-        let sites = idxs
-            .iter()
-            .map(|&i| {
-                let r = &records[i];
-                format!("{}:L{}-L{} ({})", r.file, r.body.line, r.body.end_line, r.body.name)
-            })
-            .collect::<Vec<_>>()
-            .join(" ~= ");
-        ast_groups.push(format!("{sites} [ast-clone]"));
-    }
-    ast_groups.sort();
-    out.extend(ast_groups);
-
-    // Tier 3: Type-3 near-clones via inverted 5-shingle index (Jaccard >= 0.72)
-    let mut inv: HashMap<u64, Vec<usize>> = HashMap::new();
-    for (idx, rec) in records.iter().enumerate() {
-        if rec.body.shingles.is_empty() {
-            continue;
-        }
-        for &sh in &rec.body.shingles {
-            inv.entry(sh).or_default().push(idx);
-        }
-    }
-    let mut pair_shared: HashMap<(usize, usize), usize> = HashMap::new();
-    for posting in inv.values() {
-        if posting.len() < 2 || posting.len() > 25 {
-            continue;
-        }
-        for a in 0..posting.len() {
-            for b in (a + 1)..posting.len() {
-                let (i, j) = if posting[a] <= posting[b] {
-                    (posting[a], posting[b])
-                } else {
-                    (posting[b], posting[a])
-                };
-                if reported_pairs.contains(&(i, j)) {
-                    continue;
-                }
-                *pair_shared.entry((i, j)).or_insert(0) += 1;
+    if matches!(opts.tier, DuplicateTier::All | DuplicateTier::Ast | DuplicateTier::Near) {
+        let mut norm_map: BTreeMap<[u8; 32], Vec<usize>> = BTreeMap::new();
+        for (idx, rec) in records.iter().enumerate() {
+            if rec.body.token_count >= 14 && (rec.body.end_line - rec.body.line + 1) >= 5 {
+                norm_map.entry(rec.body.norm_hash).or_default().push(idx);
             }
         }
-    }
-    let mut near_clones: Vec<(f64, String)> = Vec::new();
-    for ((i, j), shared) in pair_shared {
-        if shared < 8 {
-            continue;
+        let mut ast_groups: Vec<String> = Vec::new();
+        for idxs in norm_map.values().filter(|v| v.len() > 1) {
+            let first_exact = records[idxs[0]].body.exact_hash;
+            if idxs.iter().all(|&i| records[i].body.exact_hash == first_exact) {
+                continue;
+            }
+            record_group_pairs(idxs, &mut reported_pairs);
+            if matches!(opts.tier, DuplicateTier::All | DuplicateTier::Ast) {
+                let sites = idxs
+                    .iter()
+                    .map(|&i| {
+                        let r = &records[i];
+                        format!("{}:L{}-L{} ({})", r.file, r.body.line, r.body.end_line, r.body.name)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ~= ");
+                ast_groups.push(format!("{sites} [ast-clone]"));
+            }
         }
-        let a = &records[i];
-        let b = &records[j];
-        // Skip nested/overlapping spans within the same file.
-        if a.file == b.file && a.body.line <= b.body.end_line && b.body.line <= a.body.end_line {
-            continue;
-        }
-        let union = a.body.shingles.len() + b.body.shingles.len() - shared;
-        if union == 0 {
-            continue;
-        }
-        let jac = shared as f64 / union as f64;
-        if jac >= 0.72 {
-            let pct = (jac * 100.0).round() as usize;
-            near_clones.push((
-                jac,
-                format!(
-                    "{}:L{}-L{} ({}) ~= {}:L{}-L{} ({}) [near-clone {pct}%]",
-                    a.file,
-                    a.body.line,
-                    a.body.end_line,
-                    a.body.name,
-                    b.file,
-                    b.body.line,
-                    b.body.end_line,
-                    b.body.name
-                ),
-            ));
+        if matches!(opts.tier, DuplicateTier::All | DuplicateTier::Ast) {
+            ast_groups.sort();
+            out.extend(ast_groups);
         }
     }
-    near_clones.sort_by(|a, b| {
-        b.0.partial_cmp(&a.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.1.cmp(&b.1))
-    });
-    out.extend(near_clones.into_iter().map(|(_, s)| s));
+
+    // Tier 3: Type-3 near-clones via inverted 5-shingle index
+    if matches!(opts.tier, DuplicateTier::All | DuplicateTier::Near) {
+        let mut inv: HashMap<u64, Vec<usize>> = HashMap::new();
+        for (idx, rec) in records.iter().enumerate() {
+            if rec.body.shingles.is_empty() {
+                continue;
+            }
+            for &sh in &rec.body.shingles {
+                inv.entry(sh).or_default().push(idx);
+            }
+        }
+        let mut pair_shared: HashMap<(usize, usize), usize> = HashMap::new();
+        for posting in inv.values() {
+            if posting.len() < 2 || posting.len() > 25 {
+                continue;
+            }
+            for a in 0..posting.len() {
+                for b in (a + 1)..posting.len() {
+                    let (i, j) = if posting[a] <= posting[b] {
+                        (posting[a], posting[b])
+                    } else {
+                        (posting[b], posting[a])
+                    };
+                    if reported_pairs.contains(&(i, j)) {
+                        continue;
+                    }
+                    *pair_shared.entry((i, j)).or_insert(0) += 1;
+                }
+            }
+        }
+        let mut near_clones: Vec<(f64, String)> = Vec::new();
+        for ((i, j), shared) in pair_shared {
+            if shared < 8 {
+                continue;
+            }
+            let a = &records[i];
+            let b = &records[j];
+            if a.file == b.file && a.body.line <= b.body.end_line && b.body.line <= a.body.end_line {
+                continue;
+            }
+            let union = a.body.shingles.len() + b.body.shingles.len() - shared;
+            if union == 0 {
+                continue;
+            }
+            let jac = shared as f64 / union as f64;
+            if jac >= threshold {
+                let pct = (jac * 100.0).round() as usize;
+                near_clones.push((
+                    jac,
+                    format!(
+                        "{}:L{}-L{} ({}) ~= {}:L{}-L{} ({}) [near-clone {pct}%]",
+                        a.file,
+                        a.body.line,
+                        a.body.end_line,
+                        a.body.name,
+                        b.file,
+                        b.body.line,
+                        b.body.end_line,
+                        b.body.name
+                    ),
+                ));
+            }
+        }
+        near_clones.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        out.extend(near_clones.into_iter().map(|(_, s)| s));
+    }
 
     // Tier 4: drifted helper function names across distinct non-test files
-    if out.len() < limit {
+    if opts.tier == DuplicateTier::All && out.len() < limit {
         let remaining = limit - out.len();
         out.extend(helper_drift(c, remaining)?);
     }
@@ -633,7 +755,15 @@ pub fn review(
     let limit = limit.clamp(1, 500);
     match kind {
         "broken-refs" => broken(&c, &root, base, limit),
-        "duplicates" => duplicates(&root, &c, limit),
+        "duplicates" => duplicates_with_opts(
+            &root,
+            &c,
+            &DuplicateOptions {
+                tier: DuplicateTier::All,
+                threshold: 0.72,
+                limit,
+            },
+        ),
         "helper-drift" => helper_drift(&c, limit),
         "hotspots" => hotspots(&root, &c, limit),
         "unused" => {

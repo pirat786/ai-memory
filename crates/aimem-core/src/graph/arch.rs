@@ -492,6 +492,416 @@ fn looks_like_api_route(norm_route: &str) -> bool {
         && !norm_route.ends_with(".html")
 }
 
+fn extract_imports_from_line(
+    ext: &str,
+    trimmed: &str,
+    line_no: u32,
+    in_go_import_block: &mut bool,
+    router_prefix: &mut String,
+    facts: &mut FileArchFacts,
+    seen_imp: &mut HashSet<(String, String)>,
+) {
+    match ext {
+        "rs" => {
+            if let Some(rest) = trimmed
+                .strip_prefix("pub ")
+                .or_else(|| trimmed.strip_prefix("pub(crate) "))
+                .or_else(|| trimmed.strip_prefix("pub(super) "))
+                .unwrap_or(trimmed)
+                .strip_prefix("use ")
+            {
+                let cleaned = rest.trim_end_matches(';').trim();
+                let base = cleaned
+                    .split('{')
+                    .next()
+                    .unwrap_or(cleaned)
+                    .trim_end_matches("::")
+                    .trim();
+                if base.starts_with("crate::")
+                    || base.starts_with("super::")
+                    || base.starts_with("self::")
+                {
+                    if let Some((mod_part, sym_part)) = base.rsplit_once("::") {
+                        let target = mod_part.to_string();
+                        let sym = if sym_part == "*" {
+                            String::new()
+                        } else {
+                            sym_part.split(" as ").next().unwrap_or(sym_part).trim().to_string()
+                        };
+                        if seen_imp.insert((target.clone(), sym.clone())) {
+                            facts.imports.push((target, sym, line_no));
+                        }
+                        if seen_imp.insert((base.to_string(), String::new())) {
+                            facts.imports.push((base.to_string(), String::new(), line_no));
+                        }
+                    }
+                } else if let Some(first) = base.split("::").next() {
+                    let ext_crate = first.trim();
+                    if !ext_crate.is_empty()
+                        && seen_imp.insert((ext_crate.to_string(), String::new()))
+                    {
+                        facts.imports.push((ext_crate.to_string(), String::new(), line_no));
+                    }
+                }
+            } else if let Some(rest) = trimmed
+                .strip_prefix("pub ")
+                .or_else(|| trimmed.strip_prefix("pub(crate) "))
+                .or_else(|| trimmed.strip_prefix("pub(super) "))
+                .unwrap_or(trimmed)
+                .strip_prefix("mod ")
+            {
+                let m = ident_prefix(rest.trim());
+                if !m.is_empty()
+                    && rest.trim().ends_with(';')
+                    && seen_imp.insert((format!("self::{m}"), String::new()))
+                {
+                    facts.imports.push((format!("self::{m}"), String::new(), line_no));
+                }
+            }
+        }
+        "py" => {
+            if let Some(rest) = trimmed.strip_prefix("from ") {
+                if let Some((mod_name, imported)) = rest.split_once(" import ") {
+                    let target = mod_name.trim().to_string();
+                    for part in imported
+                        .split('#')
+                        .next()
+                        .unwrap_or("")
+                        .trim_matches(['(', ')'])
+                        .split(',')
+                    {
+                        let sym = part
+                            .trim()
+                            .split(" as ")
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        if !target.is_empty()
+                            && sym != "*"
+                            && seen_imp.insert((target.clone(), sym.clone()))
+                        {
+                            facts.imports.push((target.clone(), sym, line_no));
+                        }
+                    }
+                    if !target.is_empty() && seen_imp.insert((target.clone(), String::new())) {
+                        facts.imports.push((target, String::new(), line_no));
+                    }
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("import ") {
+                for part in rest.split('#').next().unwrap_or("").split(',') {
+                    let mod_name = part
+                        .trim()
+                        .split(" as ")
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if !mod_name.is_empty() && seen_imp.insert((mod_name.clone(), String::new())) {
+                        facts.imports.push((mod_name, String::new(), line_no));
+                    }
+                }
+            }
+            if trimmed.contains("APIRouter(") && trimmed.contains("prefix=") {
+                if let Some(pos) = trimmed.find("prefix=") {
+                    if let Some((val, _)) = extract_quoted_at(trimmed[pos + 7..].trim_start()) {
+                        *router_prefix = val;
+                    }
+                }
+            }
+        }
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "vue" | "svelte" => {
+            if trimmed.starts_with("import ") || trimmed.starts_with("export ") {
+                if let Some((_, after_from)) = trimmed.split_once(" from ") {
+                    if let Some((target, _)) = extract_quoted_at(after_from.trim_start()) {
+                        let syms = if let Some((l, _)) = trimmed.split_once(" from ") {
+                            extract_js_imported_symbols(l)
+                        } else {
+                            Vec::new()
+                        };
+                        if syms.is_empty() {
+                            if seen_imp.insert((target.clone(), String::new())) {
+                                facts.imports.push((target, String::new(), line_no));
+                            }
+                        } else {
+                            for s in syms {
+                                if seen_imp.insert((target.clone(), s.clone())) {
+                                    facts.imports.push((target.clone(), s, line_no));
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(rest) = trimmed.strip_prefix("import ") {
+                    let r = rest.trim_start();
+                    if let Some((target, _)) = extract_quoted_at(r) {
+                        if seen_imp.insert((target.clone(), String::new())) {
+                            facts.imports.push((target, String::new(), line_no));
+                        }
+                    }
+                }
+            }
+            for req in ["require(", "import("] {
+                for (target, _) in extract_call_arg_string(trimmed, req) {
+                    if seen_imp.insert((target.clone(), String::new())) {
+                        facts.imports.push((target, String::new(), line_no));
+                    }
+                }
+            }
+        }
+        "go" => {
+            if trimmed.starts_with("import (") {
+                *in_go_import_block = true;
+            } else if *in_go_import_block {
+                if trimmed.starts_with(')') {
+                    *in_go_import_block = false;
+                } else if let Some(target) = find_first_quoted(trimmed) {
+                    if seen_imp.insert((target.clone(), String::new())) {
+                        facts.imports.push((target, String::new(), line_no));
+                    }
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("import ") {
+                if let Some(target) = find_first_quoted(rest) {
+                    if seen_imp.insert((target.clone(), String::new())) {
+                        facts.imports.push((target, String::new(), line_no));
+                    }
+                }
+            }
+        }
+        "c" | "cc" | "cpp" | "h" | "hpp" => {
+            if let Some(rest) = trimmed.strip_prefix("#include") {
+                if let Some((target, _)) = extract_quoted_at(rest.trim_start()) {
+                    if seen_imp.insert((target.clone(), String::new())) {
+                        facts.imports.push((target, String::new(), line_no));
+                    }
+                }
+            }
+        }
+        "java" | "kt" => {
+            if let Some(rest) = trimmed.strip_prefix("import ") {
+                let target = rest.trim_end_matches(';').trim();
+                if !target.is_empty() && seen_imp.insert((target.to_string(), String::new())) {
+                    facts.imports.push((target.to_string(), String::new(), line_no));
+                }
+            }
+        }
+        "cs" => {
+            if let Some(rest) = trimmed.strip_prefix("using ") {
+                if !rest.contains('(') {
+                    let target = rest.trim_end_matches(';').trim();
+                    if !target.is_empty() && seen_imp.insert((target.to_string(), String::new())) {
+                        facts.imports.push((target.to_string(), String::new(), line_no));
+                    }
+                }
+            }
+        }
+        "rb" => {
+            for (target, _) in extract_call_arg_string(trimmed, "require_relative ") {
+                if seen_imp.insert((target.clone(), String::new())) {
+                    facts.imports.push((target, String::new(), line_no));
+                }
+            }
+        }
+        "php" => {
+            if let Some(rest) = trimmed.strip_prefix("use ") {
+                let target = rest.trim_end_matches(';').trim();
+                if !target.is_empty() && seen_imp.insert((target.to_string(), String::new())) {
+                    facts.imports.push((target.to_string(), String::new(), line_no));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_endpoints_from_line(
+    ext: &str,
+    trimmed: &str,
+    line_no: u32,
+    router_prefix: &str,
+    sorted_syms: &[(String, u32)],
+    facts: &mut FileArchFacts,
+    seen_ep: &mut HashSet<(String, String)>,
+) {
+    if ext == "rs" {
+        if trimmed.starts_with("#[tauri::command") {
+            let sym = symbol_at_or_after(sorted_syms, line_no);
+            let route = format!("tauri://{}", sym.to_ascii_lowercase());
+            if sym != "<module>" && seen_ep.insert(("IPC".to_string(), route.clone())) {
+                facts.endpoints.push((sym, "IPC".to_string(), route, line_no));
+            }
+        }
+        for attr in ["#[get(", "#[post(", "#[put(", "#[delete(", "#[patch("] {
+            if let Some(pos) = trimmed.find(attr) {
+                if let Some((raw, _)) =
+                    extract_quoted_at(trimmed[pos + attr.len()..].trim_start())
+                {
+                    if let Some(route) = normalize_route(&raw) {
+                        let method = attr[2..attr.len() - 1].to_ascii_uppercase();
+                        let sym = symbol_at_or_after(sorted_syms, line_no);
+                        if seen_ep.insert((method.clone(), route.clone())) {
+                            facts.endpoints.push((sym, method, route, line_no));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(pos) = trimmed.find(".route(") {
+            if let Some((raw, _)) = extract_quoted_at(trimmed[pos + 7..].trim_start()) {
+                if let Some(route) = normalize_route(&raw) {
+                    let sym = symbol_at_or_before(sorted_syms, line_no);
+                    if seen_ep.insert(("ANY".to_string(), route.clone())) {
+                        facts.endpoints.push((sym, "ANY".to_string(), route, line_no));
+                    }
+                }
+            }
+        }
+    } else if ext == "py" && trimmed.starts_with('@') {
+        if let Some(dot) = trimmed.find('.') {
+            let after_dot = &trimmed[dot + 1..];
+            let mname = ident_prefix(after_dot);
+            if let Some(method) = parse_http_method(mname) {
+                let after_m = after_dot[mname.len()..].trim_start();
+                if let Some(after_paren) = after_m.strip_prefix('(') {
+                    if let Some((raw, _)) = extract_quoted_at(after_paren.trim_start()) {
+                        let full = join_route(router_prefix, &raw);
+                        if let Some(route) = normalize_route(&full) {
+                            let sym = symbol_at_or_after(sorted_syms, line_no);
+                            if seen_ep.insert((method.to_string(), route.clone())) {
+                                facts
+                                    .endpoints
+                                    .push((sym, method.to_string(), route, line_no));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if matches!(ext, "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs") {
+        for obj in ["router.", "app.", "fastify.", "server."] {
+            if let Some(pos) = trimmed.find(obj) {
+                let after = &trimmed[pos + obj.len()..];
+                let mname = ident_prefix(after);
+                if let Some(method) = parse_http_method(mname) {
+                    let rest = after[mname.len()..].trim_start();
+                    if let Some(after_paren) = rest.strip_prefix('(') {
+                        if let Some((raw, _)) = extract_quoted_at(after_paren.trim_start()) {
+                            if let Some(route) = normalize_route(&raw) {
+                                let sym = symbol_at_or_before(sorted_syms, line_no);
+                                if seen_ep.insert((method.to_string(), route.clone())) {
+                                    facts
+                                        .endpoints
+                                        .push((sym, method.to_string(), route, line_no));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(after_at) = trimmed.strip_prefix('@') {
+            let dec = ident_prefix(after_at);
+            if let Some(method) = parse_http_method(dec) {
+                let rest = after_at[dec.len()..].trim_start();
+                if let Some(after_paren) = rest.strip_prefix('(') {
+                    if let Some((raw, _)) = extract_quoted_at(after_paren.trim_start()) {
+                        if let Some(route) = normalize_route(&raw) {
+                            let sym = symbol_at_or_after(sorted_syms, line_no);
+                            if seen_ep.insert((method.to_string(), route.clone())) {
+                                facts
+                                    .endpoints
+                                    .push((sym, method.to_string(), route, line_no));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if ext == "go" {
+        for pat in ["HandleFunc(", ".GET(", ".POST(", ".PUT(", ".DELETE(", ".PATCH("] {
+            if let Some(pos) = trimmed.find(pat) {
+                if let Some((raw, _)) =
+                    extract_quoted_at(trimmed[pos + pat.len()..].trim_start())
+                {
+                    if let Some(route) = normalize_route(&raw) {
+                        let method = if pat == "HandleFunc(" {
+                            "ANY"
+                        } else {
+                            &pat[1..pat.len() - 1]
+                        };
+                        let sym = symbol_at_or_before(sorted_syms, line_no);
+                        if seen_ep.insert((method.to_string(), route.clone())) {
+                            facts
+                                .endpoints
+                                .push((sym, method.to_string(), route, line_no));
+                        }
+                    }
+                }
+            }
+        }
+    } else if matches!(ext, "java" | "kt" | "cs") {
+        for pat in [
+            "@GetMapping(",
+            "@PostMapping(",
+            "@PutMapping(",
+            "@DeleteMapping(",
+            "@RequestMapping(",
+            "[HttpGet(",
+            "[HttpPost(",
+            "[HttpPut(",
+            "[HttpDelete(",
+        ] {
+            if let Some(pos) = trimmed.find(pat) {
+                if let Some((raw, _)) =
+                    extract_quoted_at(trimmed[pos + pat.len()..].trim_start())
+                {
+                    if let Some(route) = normalize_route(&raw) {
+                        let upper = pat.to_ascii_uppercase();
+                        let method = if upper.contains("GET") {
+                            "GET"
+                        } else if upper.contains("POST") {
+                            "POST"
+                        } else if upper.contains("PUT") {
+                            "PUT"
+                        } else if upper.contains("DELETE") {
+                            "DELETE"
+                        } else {
+                            "ANY"
+                        };
+                        let sym = symbol_at_or_after(sorted_syms, line_no);
+                        if seen_ep.insert((method.to_string(), route.clone())) {
+                            facts
+                                .endpoints
+                                .push((sym, method.to_string(), route, line_no));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn extract_client_api_from_line(
+    ext: &str,
+    trimmed: &str,
+    line_no: u32,
+    sorted_syms: &[(String, u32)],
+    facts: &mut FileArchFacts,
+    seen_api: &mut HashSet<(String, String, String)>,
+) {
+    if !matches!(ext, "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "vue" | "svelte") {
+        return;
+    }
+    let sym = symbol_at_or_before(sorted_syms, line_no);
+    let mut found = Vec::new();
+    extract_ts_invoke_calls(trimmed, &sym, line_no, &mut found);
+    extract_http_client_calls(trimmed, &sym, line_no, &mut found);
+    for (s, m, r, l) in found {
+        if seen_api.insert((m.clone(), r.clone(), s.clone())) {
+            facts.api_calls.push((s, m, r, l));
+        }
+    }
+}
+
 /// Extract imports, backend endpoints, frontend API/IPC calls, and env/config refs from any source file.
 pub(super) fn extract_file_facts(
     path: &str,
@@ -518,437 +928,37 @@ pub(super) fn extract_file_facts(
     for (idx, raw_line) in source.lines().enumerate() {
         let line_no = idx as u32 + 1;
         let trimmed = raw_line.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty()
+            || trimmed.starts_with("//")
+            || trimmed.starts_with("/*")
+            || trimmed.starts_with('*')
+            || (ext == "py" && trimmed.starts_with('#'))
+        {
             continue;
         }
-        // Skip pure comment lines (keep Rust #[...] and Python/TS @... attributes/decorators).
-        if trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*') {
-            continue;
-        }
-        if ext == "py" && trimmed.starts_with('#') {
-            continue;
-        }
-
-        // 1. Config / Env references (all languages)
         extract_env_keys_from_line(trimmed, line_no, &mut facts.config_refs, &mut seen_env);
-
-        // 2. Imports per language family
-        match ext.as_str() {
-            "rs" => {
-                if let Some(rest) = trimmed
-                    .strip_prefix("pub ")
-                    .or_else(|| trimmed.strip_prefix("pub(crate) "))
-                    .or_else(|| trimmed.strip_prefix("pub(super) "))
-                    .unwrap_or(trimmed)
-                    .strip_prefix("use ")
-                {
-                    let cleaned = rest.trim_end_matches(';').trim();
-                    let base = cleaned
-                        .split('{')
-                        .next()
-                        .unwrap_or(cleaned)
-                        .trim_end_matches("::")
-                        .trim();
-                    if base.starts_with("crate::")
-                        || base.starts_with("super::")
-                        || base.starts_with("self::")
-                    {
-                        if let Some((mod_part, sym_part)) = base.rsplit_once("::") {
-                            let target = mod_part.to_string();
-                            let sym = if sym_part == "*" {
-                                String::new()
-                            } else {
-                                sym_part.split(" as ").next().unwrap_or(sym_part).trim().to_string()
-                            };
-                            if seen_imp.insert((target.clone(), sym.clone())) {
-                                facts.imports.push((target, sym, line_no));
-                            }
-                            if seen_imp.insert((base.to_string(), String::new())) {
-                                facts.imports.push((base.to_string(), String::new(), line_no));
-                            }
-                        }
-                    } else if let Some(first) = base.split("::").next() {
-                        let ext_crate = first.trim();
-                        if !ext_crate.is_empty()
-                            && seen_imp.insert((ext_crate.to_string(), String::new()))
-                        {
-                            facts.imports.push((ext_crate.to_string(), String::new(), line_no));
-                        }
-                    }
-                } else if let Some(rest) = trimmed
-                    .strip_prefix("pub ")
-                    .or_else(|| trimmed.strip_prefix("pub(crate) "))
-                    .or_else(|| trimmed.strip_prefix("pub(super) "))
-                    .unwrap_or(trimmed)
-                    .strip_prefix("mod ")
-                {
-                    let m = ident_prefix(rest.trim());
-                    if !m.is_empty()
-                        && rest.trim().ends_with(';')
-                        && seen_imp.insert((format!("self::{m}"), String::new()))
-                    {
-                        facts.imports.push((format!("self::{m}"), String::new(), line_no));
-                    }
-                }
-            }
-            "py" => {
-                if let Some(rest) = trimmed.strip_prefix("from ") {
-                    if let Some((mod_name, imported)) = rest.split_once(" import ") {
-                        let target = mod_name.trim().to_string();
-                        for part in imported
-                            .split('#')
-                            .next()
-                            .unwrap_or("")
-                            .trim_matches(['(', ')'])
-                            .split(',')
-                        {
-                            let sym = part
-                                .trim()
-                                .split(" as ")
-                                .next()
-                                .unwrap_or("")
-                                .trim()
-                                .to_string();
-                            if !target.is_empty()
-                                && sym != "*"
-                                && seen_imp.insert((target.clone(), sym.clone()))
-                            {
-                                facts.imports.push((target.clone(), sym, line_no));
-                            }
-                        }
-                        if !target.is_empty()
-                            && seen_imp.insert((target.clone(), String::new()))
-                        {
-                            facts.imports.push((target, String::new(), line_no));
-                        }
-                    }
-                } else if let Some(rest) = trimmed.strip_prefix("import ") {
-                    for part in rest.split('#').next().unwrap_or("").split(',') {
-                        let mod_name = part
-                            .trim()
-                            .split(" as ")
-                            .next()
-                            .unwrap_or("")
-                            .trim()
-                            .to_string();
-                        if !mod_name.is_empty()
-                            && seen_imp.insert((mod_name.clone(), String::new()))
-                        {
-                            facts.imports.push((mod_name, String::new(), line_no));
-                        }
-                    }
-                }
-                if trimmed.contains("APIRouter(") && trimmed.contains("prefix=") {
-                    if let Some(pos) = trimmed.find("prefix=") {
-                        if let Some((val, _)) =
-                            extract_quoted_at(trimmed[pos + 7..].trim_start())
-                        {
-                            router_prefix = val;
-                        }
-                    }
-                }
-            }
-            "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "vue" | "svelte" => {
-                if trimmed.starts_with("import ") || trimmed.starts_with("export ") {
-                    if let Some((_, after_from)) = trimmed.split_once(" from ") {
-                        if let Some((target, _)) = extract_quoted_at(after_from.trim_start()) {
-                            let syms = if let Some((l, _)) = trimmed.split_once(" from ") {
-                                extract_js_imported_symbols(l)
-                            } else {
-                                Vec::new()
-                            };
-                            if syms.is_empty() {
-                                if seen_imp.insert((target.clone(), String::new())) {
-                                    facts.imports.push((target, String::new(), line_no));
-                                }
-                            } else {
-                                for s in syms {
-                                    if seen_imp.insert((target.clone(), s.clone())) {
-                                        facts.imports.push((target.clone(), s, line_no));
-                                    }
-                                }
-                            }
-                        }
-                    } else if let Some(rest) = trimmed.strip_prefix("import ") {
-                        let r = rest.trim_start();
-                        if let Some((target, _)) = extract_quoted_at(r) {
-                            if seen_imp.insert((target.clone(), String::new())) {
-                                facts.imports.push((target, String::new(), line_no));
-                            }
-                        }
-                    }
-                }
-                for req in ["require(", "import("] {
-                    for (target, _) in extract_call_arg_string(trimmed, req) {
-                        if seen_imp.insert((target.clone(), String::new())) {
-                            facts.imports.push((target, String::new(), line_no));
-                        }
-                    }
-                }
-            }
-            "go" => {
-                if trimmed.starts_with("import (") {
-                    in_go_import_block = true;
-                } else if in_go_import_block {
-                    if trimmed.starts_with(')') {
-                        in_go_import_block = false;
-                    } else if let Some(target) = find_first_quoted(trimmed) {
-                        if seen_imp.insert((target.clone(), String::new())) {
-                            facts.imports.push((target, String::new(), line_no));
-                        }
-                    }
-                } else if let Some(rest) = trimmed.strip_prefix("import ") {
-                    if let Some(target) = find_first_quoted(rest) {
-                        if seen_imp.insert((target.clone(), String::new())) {
-                            facts.imports.push((target, String::new(), line_no));
-                        }
-                    }
-                }
-            }
-            "c" | "cc" | "cpp" | "h" | "hpp" => {
-                if let Some(rest) = trimmed.strip_prefix("#include") {
-                    if let Some((target, _)) = extract_quoted_at(rest.trim_start()) {
-                        if seen_imp.insert((target.clone(), String::new())) {
-                            facts.imports.push((target, String::new(), line_no));
-                        }
-                    }
-                }
-            }
-            "java" | "kt" => {
-                if let Some(rest) = trimmed.strip_prefix("import ") {
-                    let target = rest.trim_end_matches(';').trim();
-                    if !target.is_empty()
-                        && seen_imp.insert((target.to_string(), String::new()))
-                    {
-                        facts.imports.push((target.to_string(), String::new(), line_no));
-                    }
-                }
-            }
-            "cs" => {
-                if let Some(rest) = trimmed.strip_prefix("using ") {
-                    if !rest.contains('(') {
-                        let target = rest.trim_end_matches(';').trim();
-                        if !target.is_empty()
-                            && seen_imp.insert((target.to_string(), String::new()))
-                        {
-                            facts.imports.push((target.to_string(), String::new(), line_no));
-                        }
-                    }
-                }
-            }
-            "rb" => {
-                for (target, _) in extract_call_arg_string(trimmed, "require_relative ") {
-                    if seen_imp.insert((target.clone(), String::new())) {
-                        facts.imports.push((target, String::new(), line_no));
-                    }
-                }
-            }
-            "php" => {
-                if let Some(rest) = trimmed.strip_prefix("use ") {
-                    let target = rest.trim_end_matches(';').trim();
-                    if !target.is_empty()
-                        && seen_imp.insert((target.to_string(), String::new()))
-                    {
-                        facts.imports.push((target.to_string(), String::new(), line_no));
-                    }
-                }
-            }
-            _ => {}
-        }
-
+        extract_imports_from_line(
+            &ext,
+            trimmed,
+            line_no,
+            &mut in_go_import_block,
+            &mut router_prefix,
+            &mut facts,
+            &mut seen_imp,
+        );
         if is_test {
             continue;
         }
-
-        // 3. Backend endpoints & Tauri IPC commands
-        if ext == "rs" {
-            if trimmed.starts_with("#[tauri::command") {
-                let sym = symbol_at_or_after(&sorted_syms, line_no);
-                let route = format!("tauri://{}", sym.to_ascii_lowercase());
-                if sym != "<module>" && seen_ep.insert(("IPC".to_string(), route.clone())) {
-                    facts.endpoints.push((sym, "IPC".to_string(), route, line_no));
-                }
-            }
-            for attr in ["#[get(", "#[post(", "#[put(", "#[delete(", "#[patch("] {
-                if let Some(pos) = trimmed.find(attr) {
-                    if let Some((raw, _)) =
-                        extract_quoted_at(trimmed[pos + attr.len()..].trim_start())
-                    {
-                        if let Some(route) = normalize_route(&raw) {
-                            let method = attr[2..attr.len() - 1].to_ascii_uppercase();
-                            let sym = symbol_at_or_after(&sorted_syms, line_no);
-                            if seen_ep.insert((method.clone(), route.clone())) {
-                                facts.endpoints.push((sym, method, route, line_no));
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some(pos) = trimmed.find(".route(") {
-                if let Some((raw, _)) = extract_quoted_at(trimmed[pos + 7..].trim_start()) {
-                    if let Some(route) = normalize_route(&raw) {
-                        let sym = symbol_at_or_before(&sorted_syms, line_no);
-                        if seen_ep.insert(("ANY".to_string(), route.clone())) {
-                            facts.endpoints.push((sym, "ANY".to_string(), route, line_no));
-                        }
-                    }
-                }
-            }
-        } else if ext == "py" && trimmed.starts_with('@') {
-            if let Some(dot) = trimmed.find('.') {
-                let after_dot = &trimmed[dot + 1..];
-                let mname = ident_prefix(after_dot);
-                if let Some(method) = parse_http_method(mname) {
-                    let after_m = after_dot[mname.len()..].trim_start();
-                    if let Some(after_paren) = after_m.strip_prefix('(') {
-                        if let Some((raw, _)) = extract_quoted_at(after_paren.trim_start()) {
-                            let full = join_route(&router_prefix, &raw);
-                            if let Some(route) = normalize_route(&full) {
-                                let sym = symbol_at_or_after(&sorted_syms, line_no);
-                                if seen_ep.insert((method.to_string(), route.clone())) {
-                                    facts.endpoints.push((
-                                        sym,
-                                        method.to_string(),
-                                        route,
-                                        line_no,
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        } else if matches!(ext.as_str(), "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs") {
-            // Express / Fastify / Hono / Koa / NestJS server routes
-            for obj in ["router.", "app.", "fastify.", "server."] {
-                if let Some(pos) = trimmed.find(obj) {
-                    let after = &trimmed[pos + obj.len()..];
-                    let mname = ident_prefix(after);
-                    if let Some(method) = parse_http_method(mname) {
-                        let rest = after[mname.len()..].trim_start();
-                        if let Some(after_paren) = rest.strip_prefix('(') {
-                            if let Some((raw, _)) = extract_quoted_at(after_paren.trim_start()) {
-                                if let Some(route) = normalize_route(&raw) {
-                                    let sym = symbol_at_or_before(&sorted_syms, line_no);
-                                    if seen_ep.insert((method.to_string(), route.clone())) {
-                                        facts.endpoints.push((
-                                            sym,
-                                            method.to_string(),
-                                            route,
-                                            line_no,
-                                        ));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some(after_at) = trimmed.strip_prefix('@') {
-                let dec = ident_prefix(after_at);
-                if let Some(method) = parse_http_method(dec) {
-                    let rest = after_at[dec.len()..].trim_start();
-                    if let Some(after_paren) = rest.strip_prefix('(') {
-                        if let Some((raw, _)) = extract_quoted_at(after_paren.trim_start()) {
-                            if let Some(route) = normalize_route(&raw) {
-                                let sym = symbol_at_or_after(&sorted_syms, line_no);
-                                if seen_ep.insert((method.to_string(), route.clone())) {
-                                    facts.endpoints.push((
-                                        sym,
-                                        method.to_string(),
-                                        route,
-                                        line_no,
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        } else if ext == "go" {
-            for pat in ["HandleFunc(", ".GET(", ".POST(", ".PUT(", ".DELETE(", ".PATCH("] {
-                if let Some(pos) = trimmed.find(pat) {
-                    if let Some((raw, _)) =
-                        extract_quoted_at(trimmed[pos + pat.len()..].trim_start())
-                    {
-                        if let Some(route) = normalize_route(&raw) {
-                            let method = if pat == "HandleFunc(" {
-                                "ANY"
-                            } else {
-                                &pat[1..pat.len() - 1]
-                            };
-                            let sym = symbol_at_or_before(&sorted_syms, line_no);
-                            if seen_ep.insert((method.to_string(), route.clone())) {
-                                facts.endpoints.push((
-                                    sym,
-                                    method.to_string(),
-                                    route,
-                                    line_no,
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
-        } else if matches!(ext.as_str(), "java" | "kt" | "cs") {
-            for pat in [
-                "@GetMapping(",
-                "@PostMapping(",
-                "@PutMapping(",
-                "@DeleteMapping(",
-                "@RequestMapping(",
-                "[HttpGet(",
-                "[HttpPost(",
-                "[HttpPut(",
-                "[HttpDelete(",
-            ] {
-                if let Some(pos) = trimmed.find(pat) {
-                    if let Some((raw, _)) =
-                        extract_quoted_at(trimmed[pos + pat.len()..].trim_start())
-                    {
-                        if let Some(route) = normalize_route(&raw) {
-                            let upper = pat.to_ascii_uppercase();
-                            let method = if upper.contains("GET") {
-                                "GET"
-                            } else if upper.contains("POST") {
-                                "POST"
-                            } else if upper.contains("PUT") {
-                                "PUT"
-                            } else if upper.contains("DELETE") {
-                                "DELETE"
-                            } else {
-                                "ANY"
-                            };
-                            let sym = symbol_at_or_after(&sorted_syms, line_no);
-                            if seen_ep.insert((method.to_string(), route.clone())) {
-                                facts.endpoints.push((
-                                    sym,
-                                    method.to_string(),
-                                    route,
-                                    line_no,
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // 4. Frontend / Client API & IPC calls
-        if matches!(
-            ext.as_str(),
-            "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "vue" | "svelte"
-        ) {
-            let sym = symbol_at_or_before(&sorted_syms, line_no);
-            let mut found = Vec::new();
-            extract_ts_invoke_calls(trimmed, &sym, line_no, &mut found);
-            extract_http_client_calls(trimmed, &sym, line_no, &mut found);
-            for (s, m, r, l) in found {
-                if seen_api.insert((m.clone(), r.clone(), s.clone())) {
-                    facts.api_calls.push((s, m, r, l));
-                }
-            }
-        }
+        extract_endpoints_from_line(
+            &ext,
+            trimmed,
+            line_no,
+            &router_prefix,
+            &sorted_syms,
+            &mut facts,
+            &mut seen_ep,
+        );
+        extract_client_api_from_line(&ext, trimmed, line_no, &sorted_syms, &mut facts, &mut seen_api);
     }
 
     facts

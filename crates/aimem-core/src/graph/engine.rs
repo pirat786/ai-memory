@@ -144,6 +144,8 @@ pub(super) struct Parsed {
     pub edges: Vec<(String, String, String, u32)>,
     #[serde(skip)]
     pub source: Option<String>,
+    #[serde(skip)]
+    pub fn_bodies: Vec<super::parser::ExtractedBody>,
 }
 
 pub(super) fn parse(root: &Path, files: &[String]) -> Result<Vec<Parsed>> {
@@ -334,8 +336,214 @@ pub(super) fn sources(root: &Path) -> Result<Vec<String>> {
     enumerate_files(root, eligible)
 }
 
+pub(super) fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            while pi < p.len() && p[pi] == b'*' {
+                pi += 1;
+            }
+            star_pi = Some(pi);
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+struct IgnoreRule {
+    base_dir: String,
+    pattern: String,
+    negated: bool,
+    dir_only: bool,
+    anchored: bool,
+}
+
+impl IgnoreRule {
+    fn matches(&self, rel: &str, is_dir: bool) -> bool {
+        if self.dir_only && !is_dir {
+            return false;
+        }
+        let scoped = if self.base_dir.is_empty() {
+            rel
+        } else if let Some(rest) = rel.strip_prefix(&self.base_dir) {
+            if let Some(after) = rest.strip_prefix('/') {
+                after
+            } else {
+                return false;
+            }
+        } else {
+            return false;
+        };
+        let scoped_lower = scoped.to_ascii_lowercase();
+        if self.anchored {
+            if wildcard_match(&self.pattern, &scoped_lower) {
+                return true;
+            }
+            // Also match nested children when a directory rule matched an ancestor.
+            let mut idx = 0;
+            while let Some(slash) = scoped_lower[idx..].find('/') {
+                let prefix = &scoped_lower[..idx + slash];
+                if wildcard_match(&self.pattern, prefix) {
+                    return true;
+                }
+                idx += slash + 1;
+            }
+            false
+        } else {
+            let basename = scoped_lower.rsplit('/').next().unwrap_or(&scoped_lower);
+            wildcard_match(&self.pattern, basename) || wildcard_match(&self.pattern, &scoped_lower)
+        }
+    }
+}
+
+fn load_gitignore_file(path: &Path, base_dir: &str, out: &mut Vec<IgnoreRule>) {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return;
+    };
+    for raw in content.lines() {
+        let mut line = raw.trim_end_matches('\r');
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let negated = if let Some(rest) = line.strip_prefix('!') {
+            line = rest;
+            true
+        } else {
+            false
+        };
+        let dir_only = if let Some(rest) = line.strip_suffix('/') {
+            line = rest;
+            true
+        } else {
+            false
+        };
+        let anchored = if let Some(rest) = line.strip_prefix('/') {
+            line = rest;
+            true
+        } else {
+            line.contains('/')
+        };
+        let pat = line.trim_matches('/').replace('\\', "/").to_ascii_lowercase();
+        if pat.is_empty() {
+            continue;
+        }
+        out.push(IgnoreRule {
+            base_dir: base_dir.to_string(),
+            pattern: pat,
+            negated,
+            dir_only,
+            anchored,
+        });
+    }
+}
+
+fn is_ignored_refs(rel: &str, is_dir: bool, rules: &[&IgnoreRule]) -> bool {
+    let mut ignored = false;
+    for rule in rules {
+        if rule.matches(rel, is_dir) {
+            ignored = !rule.negated;
+        }
+    }
+    ignored
+}
+
+fn walk_gitignore_filtered(root: &Path, accept: fn(&str) -> bool) -> Vec<String> {
+    let mut base_rules = Vec::new();
+    let exclude = root.join(".git").join("info").join("exclude");
+    if exclude.is_file() {
+        load_gitignore_file(&exclude, "", &mut base_rules);
+    }
+    let mut stack: Vec<(std::path::PathBuf, String, usize)> =
+        vec![(root.to_path_buf(), String::new(), 0)];
+    let mut paths = Vec::new();
+    let max_files = 10_000usize;
+    let mut rules_by_depth: Vec<(usize, Vec<IgnoreRule>)> = vec![(0, base_rules)];
+    while let Some((dir, rel_dir, depth)) = stack.pop() {
+        if paths.len() >= max_files {
+            break;
+        }
+        while rules_by_depth.last().is_some_and(|(d, _)| *d > depth) {
+            rules_by_depth.pop();
+        }
+        let gi = dir.join(".gitignore");
+        if gi.is_file() {
+            let mut local = Vec::new();
+            load_gitignore_file(&gi, &rel_dir, &mut local);
+            if !local.is_empty() {
+                rules_by_depth.push((depth + 1, local));
+            }
+        }
+        let mut flat_rules: Vec<&IgnoreRule> = Vec::new();
+        for (_, rlist) in &rules_by_depth {
+            for r in rlist {
+                flat_rules.push(r);
+            }
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut subdirs = Vec::new();
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            let full = entry.path();
+            let rel = if rel_dir.is_empty() {
+                name_str.to_string()
+            } else {
+                format!("{rel_dir}/{name_str}")
+            };
+            if ft.is_dir() {
+                let lower = name_str.to_ascii_lowercase();
+                if lower == ".git" || IGNORED_DIRS.contains(&lower.as_str()) {
+                    continue;
+                }
+                if is_ignored_refs(&rel, true, &flat_rules) {
+                    continue;
+                }
+                subdirs.push((full, rel, depth + 1));
+            } else if ft.is_file() {
+                let ignored = is_ignored_refs(&rel, false, &flat_rules);
+                if !ignored && accept(&rel) {
+                    paths.push(rel);
+                    if paths.len() >= max_files {
+                        break;
+                    }
+                }
+            }
+        }
+        for sd in subdirs.into_iter().rev() {
+            stack.push(sd);
+        }
+    }
+    paths.sort_unstable();
+    paths.dedup();
+    paths
+}
+
 pub(super) fn searchable_files(root: &Path) -> Result<Vec<String>> {
-    enumerate_files(root, searchable)
+    Ok(walk_gitignore_filtered(root, searchable))
 }
 
 // Git returns only names. A single minified line used to exceed the capture budget.

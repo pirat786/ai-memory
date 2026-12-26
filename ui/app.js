@@ -489,29 +489,29 @@ async function loadAnalytics() {
       .join('');
 
     const bdEl = document.getElementById('analyticsBreakdown');
-    let bdHtml = `
+    const renderBreakdownCol = (title, items, onclickFor, prefix = '') => `
       <div class="breakdown-col">
-        <h4>${escapeHtml(t('agentsBreakdownLabel'))}</h4>
-        ${a.by_agent.map((item) => `
-          <div class="breakdown-row" onclick="filterByAgentFromAnalytics('${escapeHtml(item.key)}')">
-            <span>@${escapeHtml(item.key)}</span>
+        <h4>${escapeHtml(title)}</h4>
+        ${items.map((item) => `
+          <div class="breakdown-row" onclick="${onclickFor(escapeHtml(item.key))}">
+            <span>${prefix}${escapeHtml(item.key)}</span>
             <span>${item.count} ${escapeHtml(t('entriesShort'))} · ${item.chars.toLocaleString()}</span>
           </div>
         `).join('')}
       </div>
     `;
+    let bdHtml = renderBreakdownCol(
+      t('agentsBreakdownLabel'),
+      a.by_agent,
+      (k) => `filterByAgentFromAnalytics('${k}')`,
+      '@'
+    );
     if (isAll && a.top_projects.length) {
-      bdHtml += `
-        <div class="breakdown-col">
-          <h4>${escapeHtml(t('topProjectsLabel'))}</h4>
-          ${a.top_projects.map((item) => `
-            <div class="breakdown-row" onclick="currentProjectId='${escapeHtml(item.key)}';loadProjects();loadAnalytics();resetAndLoadMemories();">
-              <span>${escapeHtml(item.key)}</span>
-              <span>${item.count} ${escapeHtml(t('entriesShort'))} · ${item.chars.toLocaleString()}</span>
-            </div>
-          `).join('')}
-        </div>
-      `;
+      bdHtml += renderBreakdownCol(
+        t('topProjectsLabel'),
+        a.top_projects,
+        (k) => `currentProjectId='${k}';loadProjects();loadAnalytics();resetAndLoadMemories();`
+      );
     }
     bdEl.innerHTML = bdHtml;
   } catch (e) {

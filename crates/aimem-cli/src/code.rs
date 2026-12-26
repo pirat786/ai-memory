@@ -116,8 +116,8 @@ pub enum Action {
     Verify,
     /// Calls to definitions removed since the base revision
     BrokenRefs(Review),
-    /// Identical function bodies of at least 40 bytes
-    Duplicates(Review),
+    /// Exact, Type-2 AST, Type-3 near-clone, and drifted-helper duplicate detection
+    Duplicates(DuplicatesArgs),
     /// File churn in the last 100 commits weighted by caller files
     Hotspots(Review),
     /// Functions without a known caller (heuristic)
@@ -148,6 +148,10 @@ pub enum Action {
         path: Option<String>,
         #[arg(long)]
         ext: Option<String>,
+        #[arg(long)]
+        glob: Option<String>,
+        #[arg(long)]
+        exclude: Option<String>,
         #[arg(long, default_value = "content")]
         mode: String,
         #[arg(short = 'C', long, default_value_t = 0)]
@@ -177,6 +181,20 @@ pub enum Action {
         #[arg(long, required = true)]
         yes: bool,
     },
+}
+
+#[derive(Args)]
+pub struct DuplicatesArgs {
+    #[arg(long)]
+    base: Option<String>,
+    #[arg(long, default_value = "all")]
+    tier: String,
+    #[arg(long, default_value_t = 0.72)]
+    threshold: f64,
+    #[arg(long, default_value_t = 20)]
+    limit: usize,
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args)]
@@ -353,6 +371,394 @@ fn print_json<T: serde::Serialize>(value: &T) {
     crate::stats::emit_stdout(&text);
 }
 
+pub(crate) fn render_outline(
+    req: &crate::daemon::CodeOutlineRequest,
+) -> aimem_core::db::Result<crate::daemon::CapturedOutput> {
+    let project = detect_project(req.cwd.as_deref());
+    let outlines = graph::outline(
+        &project.root_path,
+        &project.id,
+        &req.files,
+        req.min_lines,
+        req.limit,
+    )?;
+    let count: usize = outlines.iter().map(|o| o.symbols.len()).sum();
+    let stdout = if req.json {
+        format!("{}\n", serde_json::to_string(&outlines).unwrap())
+    } else {
+        graph::format_outline(&outlines, req.max_chars)
+    };
+    Ok(crate::daemon::CapturedOutput {
+        stdout,
+        stderr: String::new(),
+        result_count: Some(count),
+        project_id: Some(project.id),
+        tokens_exact: false,
+    })
+}
+
+pub(crate) fn render_search(
+    req: &crate::daemon::CodeSearchRequest,
+) -> aimem_core::db::Result<crate::daemon::CapturedOutput> {
+    let project = detect_project(req.cwd.as_deref());
+    let report = graph::batch_search(&project.root_path, &req.queries)?;
+    let total: usize = report.results.iter().map(|r| r.total_matches).sum();
+    let stdout = if req.json {
+        format!("{}\n", serde_json::to_string(&report).unwrap())
+    } else {
+        graph::format_batch_search(&report, req.max_chars)
+    };
+    Ok(crate::daemon::CapturedOutput {
+        stdout,
+        stderr: String::new(),
+        result_count: Some(total),
+        project_id: Some(project.id),
+        tokens_exact: false,
+    })
+}
+
+pub(crate) fn render_duplicates(
+    req: &crate::daemon::CodeDuplicatesRequest,
+    skip_verify: bool,
+) -> aimem_core::db::Result<crate::daemon::CapturedOutput> {
+    let project = detect_project(req.cwd.as_deref());
+    let stderr = ensure_indexed_if_needed(&project.root_path, &project.id, skip_verify)?;
+    let tier = graph::DuplicateTier::parse(&req.tier)?;
+    let rows = graph::duplicates_filtered(
+        &project.root_path,
+        &project.id,
+        &graph::DuplicateOptions {
+            tier,
+            threshold: req.threshold,
+            limit: req.limit,
+        },
+    )?;
+    let count = rows.len();
+    let stdout = if req.json {
+        format!("{}\n", serde_json::to_string(&rows).unwrap())
+    } else if rows.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", rows.join("\n"))
+    };
+    Ok(crate::daemon::CapturedOutput {
+        stdout,
+        stderr,
+        result_count: Some(count),
+        project_id: Some(project.id),
+        tokens_exact: false,
+    })
+}
+
+fn run_review_action(
+    project: &aimem_core::project::DetectedProject,
+    action: &Action,
+    opts: &Review,
+) -> aimem_core::db::Result<()> {
+    graph::ensure_indexed(&project.root_path, &project.id)?;
+    let kind = match action {
+        Action::BrokenRefs(_) => "broken-refs",
+        Action::Hotspots(_) => "hotspots",
+        _ => "unused",
+    };
+    let rows = graph::review(
+        &project.root_path,
+        &project.id,
+        kind,
+        opts.base.as_deref(),
+        opts.limit,
+    )?;
+    if opts.json {
+        print_json(&rows)
+    } else {
+        for row in rows {
+            println!("{row}")
+        }
+    }
+    Ok(())
+}
+
+fn run_symbol_query(
+    project: &aimem_core::project::DetectedProject,
+    action: &Action,
+    q: &Query,
+) -> aimem_core::db::Result<()> {
+    let id = &project.id;
+    let note = ensure_indexed_if_needed(&project.root_path, id, false)?;
+    if !note.is_empty() {
+        eprint!("{note}");
+    }
+    let n = q.limit.clamp(1, 200);
+    let view = graph::view(id, &q.symbol, n, q.offset)?;
+    let (rows, total, label) = match action {
+        Action::Callers(_) => (view.callers, view.incoming, "callers"),
+        Action::Callees(_) => (view.callees, view.outgoing, "callees"),
+        _ => (view.definitions.clone(), view.matches, "definitions"),
+    };
+    crate::stats::record_results(rows.len());
+    let linked = if let Ok(db) = aimem_core::db::Database::open_read_only_default() {
+        let mut seen_files: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut files: Vec<String> = Vec::new();
+        for f in rows
+            .iter()
+            .map(|r| &r.file)
+            .chain(view.definitions.iter().map(|d| &d.file))
+        {
+            if seen_files.insert(f.clone()) {
+                files.push(f.clone());
+            }
+        }
+        db.memories_for_code(id, &view.symbol, &files, 5)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if q.json {
+        let mem_json: Vec<_> = linked
+            .iter()
+            .map(|(m, reason)| {
+                serde_json::json!({
+                    "id": aimem_core::text::short_id(&m.id),
+                    "kind": m.kind,
+                    "via": reason,
+                    "content": m.content
+                })
+            })
+            .collect();
+        let mut payload =
+            serde_json::json!({"symbol":view.symbol,"total":total,"items":rows});
+        if !mem_json.is_empty() {
+            payload["memories"] = serde_json::Value::Array(mem_json);
+        }
+        print_json(&payload);
+    } else if rows.is_empty() {
+        println!("0 {label} for '{}'.", q.symbol);
+        if !matches!(action, Action::Find(_)) && !view.definitions.is_empty() {
+            println!("Matching definitions (retry with exact name):");
+            for d in view.definitions.iter().take(5) {
+                println!("  {} {}  {}:{}", d.kind, d.label, d.file, d.line);
+            }
+        }
+    } else {
+        for row in &rows {
+            println!("{} {}  {}:{}", row.kind, row.label, row.file, row.line);
+        }
+        let next = rows.len() + q.offset;
+        if next < total {
+            println!("{total} matches. Next: --offset {next}");
+        }
+        if !linked.is_empty() {
+            println!("\nLinked memories ({}):", linked.len());
+            for (m, reason) in &linked {
+                let sid = aimem_core::text::short_id(&m.id);
+                let snip = aimem_core::text::truncate_chars(&m.content, 140);
+                println!("  - [{}#{}] ({}) {}", m.kind, sid, reason, snip);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_inspect_action(
+    project: &aimem_core::project::DetectedProject,
+    action: &Action,
+    cwd: Option<&std::path::Path>,
+) -> aimem_core::db::Result<bool> {
+    let cwd_buf = cwd.map(std::path::PathBuf::from);
+    match action {
+        Action::Duplicates(opts) => {
+            let req = crate::daemon::CodeDuplicatesRequest {
+                cwd: cwd_buf,
+                tier: opts.tier.clone(),
+                threshold: opts.threshold,
+                limit: opts.limit,
+                json: opts.json,
+            };
+            render_duplicates(&req, false)?.emit();
+        }
+        Action::Outline {
+            files,
+            min_lines,
+            limit,
+            max_chars,
+            json,
+        } => {
+            let req = crate::daemon::CodeOutlineRequest {
+                cwd: cwd_buf,
+                files: files.clone(),
+                min_lines: *min_lines,
+                limit: *limit,
+                max_chars: *max_chars,
+                json: *json,
+            };
+            render_outline(&req)?.emit();
+        }
+        Action::Search {
+            patterns,
+            regex,
+            ignore_case,
+            path,
+            ext,
+            glob,
+            exclude,
+            mode,
+            context,
+            max_results,
+            max_chars,
+            json,
+        } => {
+            let search_mode = parse_search_mode(mode)?;
+            let queries: Vec<graph::CodeSearchQuery> = patterns
+                .iter()
+                .map(|pattern| graph::CodeSearchQuery {
+                    pattern: pattern.clone(),
+                    regex: *regex,
+                    ignore_case: *ignore_case,
+                    path: path.clone(),
+                    ext: ext.clone(),
+                    glob: glob.clone(),
+                    exclude: exclude.clone(),
+                    mode: search_mode,
+                    context: *context,
+                    max_results: *max_results,
+                })
+                .collect();
+            let req = crate::daemon::CodeSearchRequest {
+                cwd: cwd_buf,
+                queries,
+                max_chars: *max_chars,
+                json: *json,
+            };
+            render_search(&req)?.emit();
+        }
+        Action::Slice {
+            specs,
+            max_chars,
+            session,
+            force,
+            json,
+        } => {
+            let sess = session
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    std::env::var("AIMEM_SESSION_ID")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                });
+            let (slices, skipped) = read_slices_with_session(
+                &project.root_path,
+                &project.id,
+                specs,
+                *max_chars,
+                sess.as_deref(),
+                *force,
+            )?;
+            crate::stats::record_results(slices.len());
+            if *json {
+                print_json(&serde_json::json!({ "slices": slices, "skipped": skipped }));
+            } else {
+                let mut out = String::new();
+                for p in &skipped {
+                    out.push_str(&format!("## {p} [already read in session (unchanged)]\n"));
+                }
+                if !slices.is_empty() {
+                    out.push_str(&graph::format_slices(&slices, *max_chars));
+                }
+                crate::stats::emit_stdout(&out);
+            }
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+impl Action {
+    pub(crate) fn daemon_op(&self, cwd: Option<std::path::PathBuf>) -> Option<crate::daemon::DaemonOp> {
+        match self {
+            Action::Tree { json } => Some(crate::daemon::DaemonOp::CodeTree { cwd, json: *json }),
+            Action::Brief {
+                target,
+                limit,
+                json,
+            } => Some(crate::daemon::DaemonOp::CodeBrief(
+                crate::daemon::CodeBriefRequest {
+                    cwd,
+                    target: target.clone(),
+                    limit: *limit,
+                    json: *json,
+                },
+            )),
+            Action::Outline {
+                files,
+                min_lines,
+                limit,
+                max_chars,
+                json,
+            } => Some(crate::daemon::DaemonOp::CodeOutline(
+                crate::daemon::CodeOutlineRequest {
+                    cwd,
+                    files: files.clone(),
+                    min_lines: *min_lines,
+                    limit: *limit,
+                    max_chars: *max_chars,
+                    json: *json,
+                },
+            )),
+            Action::Search {
+                patterns,
+                regex,
+                ignore_case,
+                path,
+                ext,
+                glob,
+                exclude,
+                mode,
+                context,
+                max_results,
+                max_chars,
+                json,
+            } => {
+                let search_mode = parse_search_mode(mode).ok()?;
+                let queries = patterns
+                    .iter()
+                    .map(|pattern| graph::CodeSearchQuery {
+                        pattern: pattern.clone(),
+                        regex: *regex,
+                        ignore_case: *ignore_case,
+                        path: path.clone(),
+                        ext: ext.clone(),
+                        glob: glob.clone(),
+                        exclude: exclude.clone(),
+                        mode: search_mode,
+                        context: *context,
+                        max_results: *max_results,
+                    })
+                    .collect();
+                Some(crate::daemon::DaemonOp::CodeSearch(
+                    crate::daemon::CodeSearchRequest {
+                        cwd,
+                        queries,
+                        max_chars: *max_chars,
+                        json: *json,
+                    },
+                ))
+            }
+            Action::Duplicates(opts) => Some(crate::daemon::DaemonOp::CodeDuplicates(
+                crate::daemon::CodeDuplicatesRequest {
+                    cwd,
+                    tier: opts.tier.clone(),
+                    threshold: opts.threshold,
+                    limit: opts.limit,
+                    json: opts.json,
+                },
+            )),
+            _ => None,
+        }
+    }
+}
+
 pub fn run(action: Action, cwd: Option<&std::path::Path>) -> aimem_core::db::Result<()> {
     let project = detect_project(cwd);
     let id = &project.id;
@@ -420,31 +826,14 @@ pub fn run(action: Action, cwd: Option<&std::path::Path>) -> aimem_core::db::Res
                 ));
             }
         }
-        Action::BrokenRefs(opts)
-        | Action::Duplicates(opts)
-        | Action::Hotspots(opts)
-        | Action::Unused(opts) => {
-            graph::ensure_indexed(&project.root_path, id)?;
-            let kind = match action {
-                Action::BrokenRefs(_) => "broken-refs",
-                Action::Duplicates(_) => "duplicates",
-                Action::Hotspots(_) => "hotspots",
-                _ => "unused",
-            };
-            let rows = graph::review(
-                &project.root_path,
-                id,
-                kind,
-                opts.base.as_deref(),
-                opts.limit,
-            )?;
-            if opts.json {
-                print_json(&rows)
-            } else {
-                for row in rows {
-                    println!("{row}")
-                }
-            }
+        Action::BrokenRefs(opts) | Action::Hotspots(opts) | Action::Unused(opts) => {
+            run_review_action(&project, &action, opts)?;
+        }
+        Action::Duplicates(_)
+        | Action::Outline { .. }
+        | Action::Search { .. }
+        | Action::Slice { .. } => {
+            run_inspect_action(&project, &action, cwd)?;
         }
         Action::Tests {
             symbol,
@@ -482,89 +871,6 @@ pub fn run(action: Action, cwd: Option<&std::path::Path>) -> aimem_core::db::Res
             let d = graph::diff_from(&project.root_path, id, db.as_ref(), *limit, base.as_deref())?;
             crate::stats::record_results(d.changed_files.len());
             emit_output(*json, &d, || format!("{}\n", graph::format_diff_impact(&d)));
-        }
-        Action::Outline {
-            files,
-            min_lines,
-            limit,
-            max_chars,
-            json,
-        } => {
-            let outlines = graph::outline(&project.root_path, id, files, *min_lines, *limit)?;
-            let count: usize = outlines.iter().map(|o| o.symbols.len()).sum();
-            crate::stats::record_results(count);
-            emit_output(*json, &outlines, || graph::format_outline(&outlines, *max_chars));
-        }
-        Action::Search {
-            patterns,
-            regex,
-            ignore_case,
-            path,
-            ext,
-            mode,
-            context,
-            max_results,
-            max_chars,
-            json,
-        } => {
-            let search_mode = parse_search_mode(mode)?;
-            let queries: Vec<graph::CodeSearchQuery> = patterns
-                .iter()
-                .map(|pattern| graph::CodeSearchQuery {
-                    pattern: pattern.clone(),
-                    regex: *regex,
-                    ignore_case: *ignore_case,
-                    path: path.clone(),
-                    ext: ext.clone(),
-                    mode: search_mode,
-                    context: *context,
-                    max_results: *max_results,
-                })
-                .collect();
-            let report = graph::batch_search(&project.root_path, &queries)?;
-            let total: usize = report.results.iter().map(|r| r.total_matches).sum();
-            crate::stats::record_results(total);
-            emit_output(*json, &report, || {
-                graph::format_batch_search(&report, *max_chars)
-            });
-        }
-        Action::Slice {
-            specs,
-            max_chars,
-            session,
-            force,
-            json,
-        } => {
-            let sess = session
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_string)
-                .or_else(|| {
-                    std::env::var("AIMEM_SESSION_ID")
-                        .ok()
-                        .filter(|s| !s.trim().is_empty())
-                });
-            let (slices, skipped) = read_slices_with_session(
-                &project.root_path,
-                id,
-                specs,
-                *max_chars,
-                sess.as_deref(),
-                *force,
-            )?;
-            crate::stats::record_results(slices.len());
-            if *json {
-                print_json(&serde_json::json!({ "slices": slices, "skipped": skipped }));
-            } else {
-                let mut out = String::new();
-                for path in &skipped {
-                    out.push_str(&format!("## {path} [already read in session (unchanged)]\n"));
-                }
-                if !slices.is_empty() {
-                    out.push_str(&graph::format_slices(&slices, *max_chars));
-                }
-                crate::stats::emit_stdout(&out);
-            }
         }
         Action::Clear { yes: true } => graph::clear(id)?,
         Action::Clear { yes: false } => {
@@ -638,75 +944,7 @@ pub fn run(action: Action, cwd: Option<&std::path::Path>) -> aimem_core::db::Res
             emit_output(*json, &report, || graph::format_dependencies(&report));
         }
         Action::Find(q) | Action::Callers(q) | Action::Callees(q) => {
-            let note = ensure_indexed_if_needed(&project.root_path, id, false)?;
-            if !note.is_empty() {
-                eprint!("{note}");
-            }
-            let n = q.limit.clamp(1, 200);
-            let view = graph::view(id, &q.symbol, n, q.offset)?;
-            let (rows, total, label) = match action {
-                Action::Callers(_) => (view.callers, view.incoming, "callers"),
-                Action::Callees(_) => (view.callees, view.outgoing, "callees"),
-                _ => (view.definitions.clone(), view.matches, "definitions"),
-            };
-            crate::stats::record_results(rows.len());
-            let linked = if let Ok(db) = aimem_core::db::Database::open_read_only_default() {
-                let mut seen_files: std::collections::HashSet<String> =
-                    std::collections::HashSet::new();
-                let mut files: Vec<String> = Vec::new();
-                for f in rows.iter().map(|r| &r.file).chain(view.definitions.iter().map(|d| &d.file)) {
-                    if seen_files.insert(f.clone()) {
-                        files.push(f.clone());
-                    }
-                }
-                db.memories_for_code(id, &view.symbol, &files, 5)
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            if q.json {
-                let mem_json: Vec<_> = linked
-                    .iter()
-                    .map(|(m, reason)| {
-                        serde_json::json!({
-                            "id": aimem_core::text::short_id(&m.id),
-                            "kind": m.kind,
-                            "via": reason,
-                            "content": m.content
-                        })
-                    })
-                    .collect();
-                let mut payload =
-                    serde_json::json!({"symbol":view.symbol,"total":total,"items":rows});
-                if !mem_json.is_empty() {
-                    payload["memories"] = serde_json::Value::Array(mem_json);
-                }
-                print_json(&payload);
-            } else if rows.is_empty() {
-                println!("0 {label} for '{}'.", q.symbol);
-                if !matches!(action, Action::Find(_)) && !view.definitions.is_empty() {
-                    println!("Matching definitions (retry with exact name):");
-                    for d in view.definitions.iter().take(5) {
-                        println!("  {} {}  {}:{}", d.kind, d.label, d.file, d.line);
-                    }
-                }
-            } else {
-                for row in &rows {
-                    println!("{} {}  {}:{}", row.kind, row.label, row.file, row.line);
-                }
-                let next = rows.len() + q.offset;
-                if next < total {
-                    println!("{total} matches. Next: --offset {next}");
-                }
-                if !linked.is_empty() {
-                    println!("\nLinked memories ({}):", linked.len());
-                    for (m, reason) in &linked {
-                        let sid = aimem_core::text::short_id(&m.id);
-                        let snip = aimem_core::text::truncate_chars(&m.content, 140);
-                        println!("  - [{}#{}] ({}) {}", m.kind, sid, reason, snip);
-                    }
-                }
-            }
+            run_symbol_query(&project, &action, q)?;
         }
     }
     Ok(())

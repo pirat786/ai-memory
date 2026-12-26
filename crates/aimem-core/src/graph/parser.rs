@@ -1069,6 +1069,7 @@ fn parse_unit(
         edges: &mut out.edges,
     };
     walker.visit(tree.root_node());
+    extract_bodies_from_tree(tree.root_node(), source, line_offset, &mut out.fn_bodies);
 }
 
 pub(super) fn parse_with_cache(
@@ -1083,6 +1084,7 @@ pub(super) fn parse_with_cache(
         node_ends: Vec::new(),
         edges: Vec::new(),
         source: None,
+        fn_bodies: Vec::new(),
     };
     match lang {
         Lang::Vue | Lang::Svelte => {
@@ -1095,6 +1097,7 @@ pub(super) fn parse_with_cache(
     Some(out)
 }
 
+#[derive(Debug, Clone)]
 pub(super) struct ExtractedBody {
     pub name: String,
     pub line: usize,
@@ -1195,30 +1198,14 @@ fn body_fn_name(node: Node<'_>, source: &str) -> String {
     "<anon>".to_string()
 }
 
-pub(super) fn extract_function_bodies_with_cache(
-    parsers: &mut HashMap<Lang, Parser>,
-    file: &str,
+fn extract_bodies_from_tree(
+    root: Node<'_>,
     source: &str,
-) -> Vec<ExtractedBody> {
+    line_offset: u32,
+    out: &mut Vec<ExtractedBody>,
+) {
     use sha2::{Digest, Sha256};
-    let mut result = Vec::new();
-    let Some(lang) = detect(file) else {
-        return result;
-    };
-    let parser = parsers.entry(lang).or_insert_with(|| {
-        let mut p = Parser::new();
-        if let Some(ts_lang) = ts_language(lang) {
-            let _ = p.set_language(&ts_lang);
-        }
-        p
-    });
-    if parser.language().is_none() {
-        return result;
-    }
-    let Some(tree) = parser.parse(source, None) else {
-        return result;
-    };
-    let mut stack = vec![tree.root_node()];
+    let mut stack = vec![root];
     let mut tokens = Vec::new();
     while let Some(node) = stack.pop() {
         if matches!(
@@ -1234,8 +1221,8 @@ pub(super) fn extract_function_bodies_with_cache(
             if let Some(body) = node.child_by_field_name("body") {
                 let code = text(body, source);
                 if code.len() >= 40 && !body.has_error() {
-                    let line = node.start_position().row + 1;
-                    let end_line = (node.end_position().row + 1).max(line);
+                    let line = node.start_position().row + 1 + line_offset as usize;
+                    let end_line = (node.end_position().row + 1 + line_offset as usize).max(line);
                     let exact_hash: [u8; 32] = Sha256::digest(code.as_bytes()).into();
                     tokens.clear();
                     normalized_ast_tokens(body, source, &mut tokens);
@@ -1253,7 +1240,7 @@ pub(super) fn extract_function_bodies_with_cache(
                     } else {
                         Vec::new()
                     };
-                    result.push(ExtractedBody {
+                    out.push(ExtractedBody {
                         name: body_fn_name(node, source),
                         line,
                         end_line,
@@ -1268,6 +1255,31 @@ pub(super) fn extract_function_bodies_with_cache(
         let mut cursor = node.walk();
         stack.extend(node.named_children(&mut cursor));
     }
+}
+
+pub(super) fn extract_function_bodies_with_cache(
+    parsers: &mut HashMap<Lang, Parser>,
+    file: &str,
+    source: &str,
+) -> Vec<ExtractedBody> {
+    let mut result = Vec::new();
+    let Some(lang) = detect(file) else {
+        return result;
+    };
+    let parser = parsers.entry(lang).or_insert_with(|| {
+        let mut p = Parser::new();
+        if let Some(ts_lang) = ts_language(lang) {
+            let _ = p.set_language(&ts_lang);
+        }
+        p
+    });
+    if parser.language().is_none() {
+        return result;
+    }
+    let Some(tree) = parser.parse(source, None) else {
+        return result;
+    };
+    extract_bodies_from_tree(tree.root_node(), source, 0, &mut result);
     result
 }
 

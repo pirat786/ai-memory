@@ -46,6 +46,10 @@ pub struct CodeSearchQuery {
     #[serde(default)]
     pub ext: Option<String>,
     #[serde(default)]
+    pub glob: Option<String>,
+    #[serde(default)]
+    pub exclude: Option<String>,
+    #[serde(default)]
     pub mode: SearchMode,
     #[serde(default)]
     pub context: usize,
@@ -437,6 +441,8 @@ struct PreparedQuery<'a> {
     matcher: CompiledMatcher,
     path_prefix: Option<String>,
     ext_filter: Option<String>,
+    glob_patterns: Vec<String>,
+    exclude_patterns: Vec<String>,
     max_results: usize,
     ctx_lines: usize,
     matched_files: HashSet<String>,
@@ -446,19 +452,46 @@ struct PreparedQuery<'a> {
     truncated: bool,
 }
 
+fn parse_pattern_list(raw: Option<&str>) -> Vec<String> {
+    raw.map(|s| {
+        s.split(',')
+            .map(|p| p.trim().replace('\\', "/").to_ascii_lowercase())
+            .filter(|p| !p.is_empty())
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+fn matches_any_glob(patterns: &[String], rel_lower: &str) -> bool {
+    let base = rel_lower.rsplit('/').next().unwrap_or(rel_lower);
+    patterns.iter().any(|pat| {
+        if pat.contains('/') {
+            engine::wildcard_match(pat, rel_lower)
+        } else {
+            engine::wildcard_match(pat, base)
+        }
+    })
+}
+
 impl<'a> PreparedQuery<'a> {
     fn accepts_file(&self, rel: &str) -> bool {
+        let lower = rel.to_ascii_lowercase();
         if let Some(ref prefix) = self.path_prefix {
-            let lower = rel.to_ascii_lowercase();
             if !lower.starts_with(prefix) && !lower.contains(&format!("/{prefix}")) {
                 return false;
             }
         }
         if let Some(ref ext) = self.ext_filter {
-            let actual = rel.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+            let actual = lower.rsplit('.').next().unwrap_or("");
             if actual != *ext {
                 return false;
             }
+        }
+        if !self.glob_patterns.is_empty() && !matches_any_glob(&self.glob_patterns, &lower) {
+            return false;
+        }
+        if !self.exclude_patterns.is_empty() && matches_any_glob(&self.exclude_patterns, &lower) {
+            return false;
         }
         true
     }
@@ -505,6 +538,8 @@ pub fn batch_search(root: &Path, queries: &[CodeSearchQuery]) -> Result<BatchSea
             matcher,
             path_prefix,
             ext_filter,
+            glob_patterns: parse_pattern_list(q.glob.as_deref()),
+            exclude_patterns: parse_pattern_list(q.exclude.as_deref()),
             max_results: q.max_results.clamp(1, 200),
             ctx_lines: q.context.min(5),
             matched_files: HashSet::new(),

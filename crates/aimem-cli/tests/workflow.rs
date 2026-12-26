@@ -1201,6 +1201,12 @@ fn code_inspect_cli_and_mcp_work() {
     let srch = repo.ok(&["code", "search", "total", "acc", "--mode", "count"]);
     assert!(srch.contains("src/alpha.py") && srch.contains("src/beta.py"), "{srch}");
 
+    let srch_glob = repo.ok(&["code", "search", "compute", "--glob", "*.py", "--exclude", "*beta.py", "--mode", "files"]);
+    assert!(srch_glob.contains("src/alpha.py") && !srch_glob.contains("src/beta.py"), "{srch_glob}");
+
+    let dup_ast = repo.ok(&["code", "duplicates", "--tier", "ast", "--limit", "10"]);
+    assert!(dup_ast.contains("[ast-clone]"), "{dup_ast}");
+
     let sl1 = repo.ok(&["code", "slice", "src/alpha.py:1-3", "--session", "insp1"]);
     assert!(sl1.contains("def compute_alpha"), "{sl1}");
     let sl2 = repo.ok(&["code", "slice", "src/alpha.py:1-3", "--session", "insp1"]);
@@ -1228,7 +1234,7 @@ fn code_inspect_cli_and_mcp_work() {
         serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"aimem_code_search","arguments":{"queries":[{"pattern":"compute_alpha","mode":"count"},{"pattern":"compute_beta","mode":"files"}],"cwd":cwd}}}),
         serde_json::json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"aimem_code_slice","arguments":{"specs":["src/alpha.py:1-4"],"session":"mcp-s1","cwd":cwd}}}),
         serde_json::json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"aimem_code_slice","arguments":{"specs":["src/alpha.py:1-4"],"session":"mcp-s1","cwd":cwd}}}),
-        serde_json::json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"aimem_code_duplicates","arguments":{"limit":10,"cwd":cwd}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"aimem_code_duplicates","arguments":{"tier":"ast","threshold":0.72,"limit":10,"cwd":cwd}}}),
     ];
     for m in msgs {
         writeln!(stdin, "{m}").unwrap();
