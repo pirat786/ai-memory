@@ -109,6 +109,12 @@ pub struct FileSlice {
     pub path: String,
     pub total_lines: usize,
     pub chunks: Vec<SliceChunk>,
+    #[serde(skip)]
+    pub stamp: String,
+    #[serde(skip)]
+    pub skipped: bool,
+    #[serde(skip)]
+    pub remaining: Option<String>,
 }
 
 fn is_forbidden_rel(rel: &str) -> bool {
@@ -181,7 +187,7 @@ fn load_call_counts(
     (incoming_map, outgoing_map)
 }
 
-fn outline_from_source(
+pub(super) fn outline_from_source(
     parsers: &mut HashMap<parser::Lang, tree_sitter::Parser>,
     rel: &str,
     source: &str,
@@ -783,84 +789,156 @@ fn merge_ranges(mut ranges: Vec<(usize, usize)>, total_lines: usize) -> Vec<(usi
     merged
 }
 
-/// Read budgeted line slices from multiple project files while enforcing root and secret guards.
-pub fn read_slices(root: &Path, specs: &[SliceSpec], max_chars: usize) -> Result<Vec<FileSlice>> {
-    if specs.is_empty() {
-        return Err(fail("Provide at least one slice spec"));
+pub(crate) fn read_guarded_source(root: &Path, raw: &str) -> Result<(String, String)> {
+    let (abs, rel) = resolve_safe_file(&root.canonicalize()?, raw)?;
+    if fs::metadata(&abs)?.len() > 2 * 1024 * 1024 {
+        return Err(fail(format!("File too large for slice (>2 MiB): {rel}")));
     }
-    if specs.len() > 30 {
-        return Err(fail("At most 30 slice specs are supported per call"));
-    }
-    let canon_root = root.canonicalize().map_err(DbError::from)?;
-    let mut remaining = max_chars.max(200);
-    let mut out = Vec::new();
-    for spec in specs {
-        let (abs, rel) = resolve_safe_file(&canon_root, &spec.path)?;
-        let meta = fs::metadata(&abs)?;
-        if meta.len() > 2 * 1024 * 1024 {
-            return Err(fail(format!("File too large for slice (>2 MiB): {rel}")));
-        }
-        let text = fs::read_to_string(&abs)?;
-        let all_lines: Vec<&str> = text.lines().collect();
-        let total_lines = all_lines.len();
-        let merged = merge_ranges(spec.ranges.clone(), total_lines);
-        let mut chunks = Vec::new();
-        for (start, end) in merged {
-            if remaining == 0 {
+    Ok((rel, fs::read_to_string(abs)?))
+}
+
+fn subtract_ranges(requests: &[(usize, usize)], seen: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut missing = Vec::new();
+    let mut index = 0;
+    for &(start, end) in requests {
+        let mut next = start;
+        while index < seen.len() && seen[index].0 <= end {
+            let (lo, hi) = seen[index];
+            if lo > next {
+                missing.push((next, lo - 1));
+            }
+            next = next.max(hi + 1);
+            if hi >= end {
                 break;
             }
-            let mut lines = Vec::new();
-            for line_no in start..=end {
-                let content = all_lines[line_no - 1];
-                let cost = content.len() + 8;
-                if cost > remaining && !lines.is_empty() {
-                    remaining = 0;
-                    break;
-                }
-                remaining = remaining.saturating_sub(cost);
-                lines.push((line_no, content.to_string()));
-            }
-            if !lines.is_empty() {
-                let actual_end = lines.last().map(|(n, _)| *n).unwrap_or(end);
-                chunks.push(SliceChunk {
-                    start,
-                    end: actual_end,
-                    lines,
-                });
+            index += 1;
+        }
+        if next <= end {
+            missing.push((next, end));
+        }
+    }
+    missing
+}
+
+fn range_list(ranges: &[(usize, usize)]) -> String {
+    ranges.iter().map(|(s, e)| format!("{s}-{e}")).collect::<Vec<_>>().join(",")
+}
+
+fn source_stamp(source: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(source.as_bytes()))
+}
+
+fn slice_header(path: &str, start: usize, end: usize, total: usize) -> String {
+    format!("## {path}:{start}-{end} (of {total} lines)\n")
+}
+
+fn slice_row(n: usize, text: &str) -> String {
+    format!("{n:>4}: {text}\n")
+}
+
+impl FileSlice {
+    pub fn full_read_stamp(root: &Path, path: &str) -> Result<(String, String)> {
+        let (rel, text) = read_guarded_source(root, path)?;
+        Ok((rel, source_stamp(&text)))
+    }
+
+    /// Build the page and its receipts from the same source snapshot. The formatter
+    /// uses the same headers and rows so it cannot silently drop a recorded line.
+    pub fn read_page(
+        root: &Path,
+        specs: &[SliceSpec],
+        max_chars: usize,
+        history: &HashMap<String, String>,
+        force: bool,
+    ) -> Result<Vec<Self>> {
+        if specs.is_empty() || specs.len() > 30 {
+            return Err(fail("Provide between 1 and 30 slice specs"));
+        }
+        let canon = root.canonicalize()?;
+        let mut files: Vec<SliceSpec> = Vec::new();
+        for spec in specs {
+            let (_, rel) = resolve_safe_file(&canon, &spec.path)?;
+            if let Some(first) = files.iter_mut().find(|f| f.path == rel) {
+                first.ranges.extend_from_slice(&spec.ranges);
+            } else {
+                files.push(SliceSpec { path: rel, ranges: spec.ranges.clone() });
             }
         }
-        out.push(FileSlice {
-            path: rel,
-            total_lines,
-            chunks,
-        });
+        let mut budget = max_chars.max(200);
+        let mut page = Vec::new();
+        for spec in files {
+            let (path, text) = read_guarded_source(&canon, &spec.path)?;
+            let version = source_stamp(&text);
+            let all_lines: Vec<_> = text.lines().collect();
+            let total_lines = all_lines.len();
+            let requested = merge_ranges(spec.ranges, total_lines);
+            let mut seen = match history.get(&path) {
+                Some(st) if *st == version => vec![(1, total_lines)],
+                Some(st) => st.strip_prefix(&version)
+                    .and_then(|s| s.strip_prefix(':'))
+                    .and_then(parse_range_list)
+                    .map(|r| merge_ranges(r, total_lines))
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            };
+            let missing = if force { requested.clone() } else { subtract_ranges(&requested, &seen) };
+            let skipped = !requested.is_empty() && missing.is_empty();
+            let mut chunks = Vec::new();
+            let mut remaining = Vec::new();
+            for (start, end) in missing {
+                let mut lines = Vec::new();
+                // Reserve the largest possible heading, including the end line number.
+                let head = slice_header(&path, start, end, total_lines).len();
+                let mut available = budget.saturating_sub(head);
+                for n in start..=end {
+                    let content = all_lines[n - 1];
+                    let cost = slice_row(n, content).len();
+                    if cost > available {
+                        remaining.push((n, end));
+                        break;
+                    }
+                    available -= cost;
+                    lines.push((n, content.to_owned()));
+                }
+                if let Some(&(last, _)) = lines.last() {
+                    let spent = budget.saturating_sub(head) - available;
+                    budget -= spent + slice_header(&path, start, last, total_lines).len();
+                    seen.push((start, last));
+                    chunks.push(SliceChunk { start, end: last, lines });
+                }
+            }
+            let seen = merge_ranges(seen, total_lines);
+            let stamp = if seen == [(1, total_lines)] {
+                version
+            } else {
+                format!("{version}:{}", range_list(&seen))
+            };
+            let remaining = (!remaining.is_empty()).then(|| format!("{path}:{}", range_list(&remaining)));
+            page.push(FileSlice { path, total_lines, chunks, stamp, skipped, remaining });
+        }
+        Ok(page)
     }
-    Ok(out)
+}
+
+/// Read budgeted line slices from multiple project files while enforcing root and secret guards.
+pub fn read_slices(root: &Path, specs: &[SliceSpec], max_chars: usize) -> Result<Vec<FileSlice>> {
+    FileSlice::read_page(root, specs, max_chars, &HashMap::new(), false)
 }
 
 pub fn format_slices(slices: &[FileSlice], max_chars: usize) -> String {
     let mut out = String::new();
     let cap = max_chars.max(200);
     for fs in slices {
-        if fs.chunks.is_empty() {
-            let line = format!("## {} ({} lines, empty range)\n", fs.path, fs.total_lines);
-            if out.len() + line.len() <= cap {
-                out.push_str(&line);
-            }
-            continue;
-        }
         for chunk in &fs.chunks {
-            let head = format!(
-                "## {}:{}-{} (of {} lines)\n",
-                fs.path, chunk.start, chunk.end, fs.total_lines
-            );
-            if out.len() + head.len() > cap && !out.is_empty() {
+            let head = slice_header(&fs.path, chunk.start, chunk.end, fs.total_lines);
+            if out.len() + head.len() > cap {
                 out.push_str("[truncated]\n");
                 return out;
             }
             out.push_str(&head);
             for (n, text) in &chunk.lines {
-                let row = format!("{n:>4}: {text}\n");
+                let row = slice_row(*n, text);
                 if out.len() + row.len() > cap {
                     out.push_str("[truncated]\n");
                     return out;
@@ -868,6 +946,17 @@ pub fn format_slices(slices: &[FileSlice], max_chars: usize) -> String {
                 out.push_str(&row);
             }
         }
+    }
+    for file in slices {
+        if file.chunks.is_empty() && file.remaining.is_none() && !file.skipped {
+            out.push_str(&format!("## {} ({} lines, empty range)\n", file.path, file.total_lines));
+        }
+        if let Some(spec) = &file.remaining {
+            out.push_str(&format!("[continue: {spec}]\n"));
+        }
+    }
+    if slices.iter().all(|s| s.chunks.is_empty()) && slices.iter().any(|s| s.remaining.is_some()) {
+        out.push_str("[increase max_chars to fit the next line]\n");
     }
     out
 }

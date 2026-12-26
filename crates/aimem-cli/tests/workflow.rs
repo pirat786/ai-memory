@@ -1112,14 +1112,37 @@ fn stage8_mcp_server_handoff_session_reads_and_dedup() {
         "Wire unit tests",
         "--files",
         "src/app.py",
-        "--agent",
-        "cursor",
+        "--symbols", "src/app.py#run_job",
+        "--fact", "Queue drains serially",
+        "--decision", "Bound retries",
+        "--attempt", "Busy wait failed",
+        "--test", "test_queue",
+        "--agent", "cursor",
     ]);
     let hid = saved_h["id"].as_str().unwrap().to_string();
     let listed = repo.json(&["handoff", "list", "--json"]);
     assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
-    let _ = repo.ok(&["handoff", "claim", &hid, "--agent", "claude"]);
-    let _ = repo.ok(&["handoff", "done", &hid]);
+    let report = repo.json(&["handoff", "claim", &hid, "--agent", "claude"]);
+    assert_eq!(report["verified_targets"], 2);
+    assert_eq!(report["notes"]["facts"][0], "Queue drains serially");
+    assert_eq!(report["notes"]["decisions"][0], "Bound retries");
+    assert_eq!(report["notes"]["attempts"][0], "Busy wait failed");
+    assert_eq!(report["notes"]["tests"][0], "test_queue");
+    assert!(!repo.call(&["handoff", "claim", &hid, "--agent", "other"]).status.success());
+    assert!(!repo.call(&["handoff", "done", &hid, "--agent", "other"]).status.success());
+    let other = repo.json(&["handoff", "save", "Overlap", "--symbols", "src/app.py#run_job"]);
+    assert_eq!(other["conflicts"][0]["id"], hid);
+    assert_eq!(other["conflicts"][0]["symbols"][0], "src/app.py#run_job");
+    let other_id = other["id"].as_str().unwrap();
+    repo.write("src/app.py", "def run_job():\n    return 2\n");
+    let review = repo.json(&["handoff", "inspect", other_id]);
+    assert_eq!(review["changes"][0]["preview"][0], "    return 2");
+    assert_eq!(review["status"], "open");
+    let claimed = repo.json(&["handoff", "claim", other_id, "--agent", "reviewer"]);
+    assert_eq!(claimed["changes"], review["changes"]);
+    repo.ok(&["handoff", "done", other_id, "--agent", "reviewer"]);
+    repo.write("src/app.py", "def run_job():\n    return 1\n");
+    let _ = repo.ok(&["handoff", "done", &hid, "--agent", "claude"]);
     assert!(repo.json(&["handoff", "list", "--json"]).as_array().unwrap().is_empty());
 
     // CLI session read tracking

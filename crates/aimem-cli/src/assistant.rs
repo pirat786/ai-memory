@@ -1,3 +1,6 @@
+mod learning;
+pub(crate) use learning::{ranking_stamp, record_check_evidence};
+
 use crate::{checks::local_dir, open_read_store, short_id, tokens};
 use aimem_core::{
     context::inactive,
@@ -76,6 +79,8 @@ pub enum Action {
         #[arg(long)]
         unhelpful: bool,
     },
+    /// Show briefing exposure, test evidence and paired memory outcomes as JSON
+    Utility,
     /// Aggregate helpful and unhelpful votes per agent and memory
     Stats,
 }
@@ -108,17 +113,20 @@ fn focused_lookup(query: &str, definitions: &[String]) -> bool {
         || (common >= 2 && common * 2 >= name.len() && common * 3 >= words.len())
 }
 
-fn relevant_memories(query: &str, id: &str) -> (Vec<String>, Vec<String>) {
+fn relevant_memories(query: &str, id: &str) -> (Vec<String>, Vec<String>, Vec<learning::Candidate>) {
+    let mut candidates = Vec::new();
     let mut facts = Vec::new();
     let mut bugs = Vec::new();
     let search = open_read_store().and_then(|store| store.task_memories(query, id, 16));
     match search {
-        Ok(results) => {
+        Ok(mut results) => {
+            learning::rank(id, &mut results.memories);
             let mut seen = BTreeSet::new();
             for entry in results.memories {
                 if !seen.insert(entry.content.to_lowercase()) {
                     continue;
                 }
+                candidates.push(learning::Candidate::new(&entry));
                 if entry.kind == "bug" && bugs.len() < 2 {
                     let state = if inactive(&entry) { " [inactive]" } else { "" };
                     bugs.push(format!("{}{state}", display_fact(&entry)))
@@ -129,7 +137,7 @@ fn relevant_memories(query: &str, id: &str) -> (Vec<String>, Vec<String>) {
         }
         Err(error) => facts.push(format!("Unavailable: {error}")),
     }
-    (facts, bugs)
+    (facts, bugs, candidates)
 }
 
 pub(crate) fn render_task(
@@ -154,12 +162,12 @@ pub(crate) fn render_task(
     let project = detect_project(cwd);
     let id = &project.id;
     let root = &project.root_path;
-    let ((mut facts, mut bugs, memory_ms), mut code, (changes, git_ms), code_ms) =
+    let ((mut facts, mut bugs, candidates, memory_ms), mut code, (changes, git_ms), code_ms) =
         std::thread::scope(|scope| {
             let memory = (!req.code_only).then(|| scope.spawn(|| {
                 let start = std::time::Instant::now();
-                let (f, b) = relevant_memories(query, id);
-                (f, b, start.elapsed().as_millis() as u64)
+                let (f, b, candidates) = relevant_memories(query, id);
+                (f, b, candidates, start.elapsed().as_millis() as u64)
             }));
             let use_prefetched = base.is_none().then_some(prefetched_changes).flatten();
             let git = (!req.code_only && use_prefetched.is_none()).then(|| {
@@ -217,8 +225,7 @@ pub(crate) fn render_task(
     code.edges.retain(|edge| seen.insert(edge.clone()));
     let mut paths: Vec<String> = code.paths.into_iter().collect();
     paths.sort();
-    let result_count = code.definitions.len() + facts.len() + bugs.len();
-    let sections = [
+    let mut sections = [
         ("Code", code.definitions),
         ("Tests", code.tests),
         ("Dependencies", code.edges),
@@ -231,7 +238,9 @@ pub(crate) fn render_task(
         worker.join().map_err(|_| "Tokenizer failed")?;
         tokens::mark_loaded();
     }
-    let output = tokens::task(&sections, budget);
+    let original = tokens::task(&sections, budget);
+    let output = learning::prepare(req, id, root, &candidates, &mut sections, original)?;
+    let result_count = sections[0].1.len() + sections[3].1.len() + sections[4].1.len();
     let format_ms = format_start.elapsed().as_millis() as u64;
     let mut stderr = String::new();
     let stdout = if json {
@@ -901,6 +910,9 @@ pub fn memory(action: Action) -> Result<(), String> {
     let pid = &project.id;
     let dir = local_dir(pid);
     let path = dir.join("feedback.jsonl");
+    if matches!(action, Action::Utility) {
+        return learning::report(pid);
+    }
     if matches!(action, Action::Stats) {
         let mut totals = BTreeMap::<String, BTreeMap<String, [u64; 2]>>::new();
         for (id, agent, helpful) in load_feedback_records(&path) {
@@ -939,7 +951,7 @@ pub fn memory(action: Action) -> Result<(), String> {
         Action::History { id, json } => return memory_history(&db, pid, id, *json),
         Action::Suggest { base, json } => return suggest_memories(&db, &project.root_path, pid, base.as_deref(), *json),
         Action::Bind { id, .. } | Action::LinkTest { id, .. } | Action::Feedback { id, .. } => id,
-        Action::Stats => unreachable!(),
+        Action::Utility | Action::Stats => unreachable!(),
     };
     let entry = db
         .get_memory_by_prefix(prefix)

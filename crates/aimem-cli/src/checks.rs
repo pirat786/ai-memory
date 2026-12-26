@@ -4,6 +4,7 @@ use aimem_core::{
     project::{changed_since, detect_project, git_head_rev},
 };
 use clap::Subcommand;
+mod regressions;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -35,6 +36,14 @@ pub enum Action {
         base: Option<String>,
         #[arg(long, default_value_t = 2)]
         jobs: usize,
+        /// Separate regression evidence for different runtimes or CI configurations
+        #[arg(long)]
+        environment: Option<String>,
+    },
+    /// Watch an exact test case and detect a verified failure returning after a fix
+    Regressions {
+        #[command(flatten)]
+        options: regressions::Options,
     },
     /// Diagnose failures from the latest check run or a log file against project memory
     Diagnose {
@@ -79,6 +88,8 @@ struct Outcome {
     name: String,
     ok: bool,
     errors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    observations: Vec<regressions::Observation>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -109,7 +120,7 @@ pub(crate) fn append_event(path: &Path, value: &impl Serialize) -> Result<(), St
     writeln!(file, "{line}").map_err(|e| e.to_string())
 }
 
-fn fingerprint(root: &Path) -> Result<(String, Vec<String>), String> {
+pub(crate) fn fingerprint(root: &Path) -> Result<(String, Vec<String>), String> {
     let paths = changed_since(root, None, false).map_err(|e| e.to_string())?;
     let fp = fingerprint_paths(root, &paths)?;
     Ok((fp, paths))
@@ -322,7 +333,7 @@ fn suites(root: &Path, changed: Option<&[String]>) -> Result<Vec<Suite>, String>
     Ok(plans)
 }
 
-fn execute(root: &Path, suite: &Suite) -> Outcome {
+fn execute(root: &Path, suite: &Suite, watches: &[regressions::Watch]) -> Outcome {
     let program = Path::new(&suite.program)
         .file_name()
         .unwrap_or_default()
@@ -333,11 +344,18 @@ fn execute(root: &Path, suite: &Suite) -> Outcome {
     eprintln!("Running {name}");
     let mut cmd = Command::new(&suite.program);
     aimem_core::project::no_window(&mut cmd);
+    cmd.args(&suite.args);
+    if !watches.is_empty() && suite.args.starts_with(&["-m".into(), "pytest".into()]) {
+        cmd.args(["-vv", "--no-header", "--color=no"]);
+    }
     let result = cmd
-        .args(&suite.args)
         .current_dir(root.join(&suite.dir))
         .env("CI", "true")
         .output();
+    let observations = result.as_ref().map(|output| {
+        if watches.is_empty() { return Vec::new(); }
+        regressions::observe(watches, &name, &String::from_utf8_lossy(&output.stdout), output.status.success())
+    }).unwrap_or_default();
     let mut errors = Vec::new();
     let ok = match result {
         Err(e) => {
@@ -374,7 +392,7 @@ fn execute(root: &Path, suite: &Suite) -> Outcome {
             false
         }
     };
-    Outcome { name, ok, errors }
+    Outcome { name, ok, errors, observations }
 }
 
 fn history(id: &str) -> Result<Vec<Run>, String> {
@@ -588,6 +606,7 @@ pub fn run(action: Action) -> Result<(), String> {
         .canonicalize()
         .map_err(|e| e.to_string())?;
     match action {
+        Action::Regressions { options } => return regressions::command(&root, &project.id, options),
         Action::Detect { json } => {
             let plans = suites(&root, None)?;
             let items: Vec<serde_json::Value> = plans
@@ -626,6 +645,7 @@ pub fn run(action: Action) -> Result<(), String> {
             affected,
             base,
             jobs,
+            environment,
         } => {
             let head = git_head_rev(&root).ok_or("No HEAD")?;
             let (before, _) = fingerprint(&root)?;
@@ -649,6 +669,7 @@ pub fn run(action: Action) -> Result<(), String> {
                 None
             };
             let plans = suites(&root, changed.as_deref())?;
+            let watches = regressions::prepare(&root, &project.id, environment.as_deref())?;
             let worker_count = jobs.clamp(1, 8).min(plans.len());
             let queue = std::sync::Mutex::new(std::collections::VecDeque::from(plans));
             let outcomes = std::sync::Mutex::new(Vec::new());
@@ -658,7 +679,7 @@ pub fn run(action: Action) -> Result<(), String> {
                         scope.spawn(|| loop {
                             let next = queue.lock().ok().and_then(|mut q| q.pop_front());
                             let Some(plan) = next else { break };
-                            let outcome = execute(&root, &plan);
+                            let outcome = execute(&root, &plan, &watches);
                             if let Ok(mut out) = outcomes.lock() {
                                 out.push(outcome);
                             }
@@ -682,6 +703,17 @@ pub fn run(action: Action) -> Result<(), String> {
             let dir = local_dir(&project.id);
             fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             append_event(&dir.join("checks.jsonl"), &report)?;
+            crate::assistant::record_check_evidence(
+                &project.id,
+                &root,
+                &report.date,
+                &report.fingerprint,
+                report.stable,
+                &report.results.iter().map(|r| (r.name.clone(), r.ok)).collect::<Vec<_>>(),
+            );
+            if stable && !watches.is_empty() {
+                regressions::notify(&root, &project.id, &watches, &report)?;
+            }
             println!("{}", serde_json::json!(report));
             if !stable || report.results.iter().any(|r| !r.ok) {
                 return Err("Checks failed or worktree changed".into());

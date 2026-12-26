@@ -11,6 +11,14 @@ pub use arch::{
     ArchitectureReport, ConfigLink, DependenciesReport, FileExplain, ImpactReport, ModuleSummary,
     ResolvedRef, TraceEdge, TraceReport,
 };
+pub(crate) use inspect::read_guarded_source;
+
+pub(crate) fn source_symbols(path: &str, source: &str) -> Vec<inspect::OutlineSymbol> {
+    inspect::outline_from_source(
+        &mut Default::default(), path, source, &Default::default(), &Default::default(), 1,
+    )
+}
+
 pub use inspect::{
     batch_search, format_batch_search, format_outline, format_slices, outline, parse_slice_spec,
     read_slices, BatchSearchReport, CodeSearchMatch, CodeSearchQuery, CodeSearchResult,

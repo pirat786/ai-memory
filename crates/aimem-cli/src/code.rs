@@ -319,68 +319,79 @@ pub(crate) fn parse_search_mode(raw: &str) -> aimem_core::db::Result<graph::Sear
     }
 }
 
-fn format_slice_session_key(rel: &str, ranges: &[(usize, usize)]) -> String {
-    let mut sorted = ranges.to_vec();
-    sorted.sort_unstable();
-    let parts: Vec<String> = sorted.iter().map(|(s, e)| format!("{s}-{e}")).collect();
-    format!("{rel}:{}", parts.join(","))
+pub(crate) fn read_scope(project: &aimem_core::project::DetectedProject) -> String {
+    use sha2::{Digest, Sha256};
+    let root = project.root_path.canonicalize().unwrap_or_else(|_| project.root_path.clone());
+    format!("{}:{:x}", project.id, Sha256::digest(root.as_os_str().as_encoded_bytes()))
+}
+
+pub(crate) fn mark_files_read(
+    project: &aimem_core::project::DetectedProject,
+    session: &str,
+    files: &[String],
+) -> Result<(), String> {
+    let scope = read_scope(project);
+    for path in files {
+        let (rel, stamp) = graph::FileSlice::full_read_stamp(&project.root_path, path)
+            .map_err(|e| e.to_string())?;
+        aimem_core::telemetry::record_file_read(session, &scope, &rel, &stamp)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+pub(crate) struct SlicePage {
+    slices: Vec<graph::FileSlice>,
+    skipped: Vec<String>,
+}
+
+impl SlicePage {
+    pub(crate) fn render(&self, max_chars: usize) -> String {
+        let mut out = graph::format_slices(&self.slices, max_chars);
+        for path in &self.skipped {
+            out.push_str(&format!("## {path} [already read in session (unchanged)]\n"));
+        }
+        out
+    }
+
+    fn json(&self) -> serde_json::Value {
+        let remaining: Vec<_> = self.slices.iter().filter_map(|s| s.remaining.as_ref()).collect();
+        let delivered_lines: usize = self.slices.iter().flat_map(|s| &s.chunks)
+            .map(|c| c.lines.len()).sum();
+        serde_json::json!({
+            "slices": self.slices, "skipped": self.skipped,
+            "remaining": remaining, "delivered_lines": delivered_lines,
+        })
+    }
 }
 
 pub(crate) fn read_slices_with_session(
-    root: &std::path::Path,
-    id: &str,
+    project: &aimem_core::project::DetectedProject,
     raw_specs: &[String],
     max_chars: usize,
     session: Option<&str>,
     force: bool,
-) -> aimem_core::db::Result<(Vec<graph::FileSlice>, Vec<String>)> {
-    let parsed: Vec<graph::SliceSpec> = raw_specs
-        .iter()
-        .map(|s| graph::parse_slice_spec(s))
-        .collect::<aimem_core::db::Result<_>>()?;
-    let read_map = session
-        .filter(|s| !s.is_empty())
-        .map(|s| aimem_core::telemetry::session_read_files(s, id))
+) -> aimem_core::db::Result<SlicePage> {
+    let parsed = raw_specs.iter().map(|s| graph::parse_slice_spec(s))
+        .collect::<aimem_core::db::Result<Vec<_>>>()?;
+    let scope = read_scope(project);
+    let session = session.filter(|s| !s.trim().is_empty());
+    let history = session.map(|s| aimem_core::telemetry::session_read_files(s, &scope))
         .unwrap_or_default();
+    let mut slices = graph::FileSlice::read_page(&project.root_path, &parsed, max_chars, &history, force)?;
     let mut skipped = Vec::new();
-    let mut to_read = Vec::new();
-    for spec in parsed {
-        let norm_rel = spec.path.trim().replace('\\', "/");
-        let range_key = format_slice_session_key(&norm_rel, &spec.ranges);
-        if !force && !read_map.is_empty() {
-            let cur = crate::daemon::file_stamp(&root.join(&norm_rel));
-            if cur != "-" {
-                if read_map.get(&norm_rel).is_some_and(|prev| *prev == cur) {
-                    skipped.push(norm_rel);
-                    continue;
-                }
-                if read_map.get(&range_key).is_some_and(|prev| *prev == cur) {
-                    skipped.push(range_key);
-                    continue;
-                }
-            }
+    slices.retain(|file| {
+        if file.skipped {
+            skipped.push(file.path.clone());
         }
-        to_read.push(spec);
-    }
-    let slices = if to_read.is_empty() {
-        Vec::new()
-    } else {
-        graph::read_slices(root, &to_read, max_chars)?
-    };
-    if let Some(sess) = session.filter(|s| !s.is_empty()) {
-        for (idx, s) in slices.iter().enumerate() {
-            let st = crate::daemon::file_stamp(&root.join(&s.path));
-            if st != "-" {
-                let ranges: Vec<(usize, usize)> = to_read
-                    .get(idx)
-                    .map(|sp| sp.ranges.clone())
-                    .unwrap_or_else(|| s.chunks.iter().map(|c| (c.start, c.end)).collect());
-                let key = format_slice_session_key(&s.path, &ranges);
-                let _ = aimem_core::telemetry::record_file_read(sess, id, &key, &st);
-            }
+        !file.skipped
+    });
+    if let Some(sess) = session {
+        for file in slices.iter().filter(|s| !s.chunks.is_empty()) {
+            let _ = aimem_core::telemetry::record_file_read(sess, &scope, &file.path, &file.stamp);
         }
     }
-    Ok((slices, skipped))
+    Ok(SlicePage { slices, skipped })
 }
 
 fn print_json<T: serde::Serialize>(value: &T) {
@@ -669,26 +680,12 @@ fn run_inspect_action(
                         .ok()
                         .filter(|s| !s.trim().is_empty())
                 });
-            let (slices, skipped) = read_slices_with_session(
-                &project.root_path,
-                &project.id,
-                specs,
-                *max_chars,
-                sess.as_deref(),
-                *force,
-            )?;
-            crate::stats::record_results(slices.len());
+            let page = read_slices_with_session(project, specs, *max_chars, sess.as_deref(), *force)?;
+            crate::stats::record_results(page.slices.len());
             if *json {
-                print_json(&serde_json::json!({ "slices": slices, "skipped": skipped }));
+                print_json(&page.json());
             } else {
-                let mut out = String::new();
-                for p in &skipped {
-                    out.push_str(&format!("## {p} [already read in session (unchanged)]\n"));
-                }
-                if !slices.is_empty() {
-                    out.push_str(&graph::format_slices(&slices, *max_chars));
-                }
-                crate::stats::emit_stdout(&out);
+                crate::stats::emit_stdout(&page.render(*max_chars));
             }
         }
         _ => return Ok(false),

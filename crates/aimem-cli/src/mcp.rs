@@ -27,7 +27,11 @@ fn state_stamp(cwd: Option<&Path>) -> String {
 
 fn default_session_key(args: &Value) -> String {
     let explicit = args.get("session").and_then(Value::as_str).map(str::to_string);
-    crate::resolve_session_key(explicit, "mcp-default")
+    static SESSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let fallback = SESSION.get_or_init(|| {
+        format!("mcp-{}-{}", std::process::id(), chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default())
+    });
+    crate::resolve_session_key(explicit, fallback)
 }
 
 fn arg_cwd(args: &Value) -> Option<PathBuf> {
@@ -65,6 +69,7 @@ fn tool_definitions() -> Value {
                     "properties": {
                         "query": { "type": "string" },
                         "budget": { "type": "integer" },
+                        "session": { "type": "string" },
                         "code_only": { "type": "boolean" },
                         "full": { "type": "boolean" },
                         "base": { "type": "string" },
@@ -234,7 +239,7 @@ fn tool_definitions() -> Value {
             },
             {
                 "name": "aimem_code_slice",
-                "description": "Read budgeted line slices from multiple project files (\"path:start-end,s2-e2\") with session dedup.",
+                "description": "Read budgeted line slices from multiple project files (\"path:start-end,s2-e2\") with per-worktree session dedup. Repeat after [continue] to fetch missing lines.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["specs"],
@@ -290,10 +295,15 @@ fn tool_definitions() -> Value {
                     "type": "object",
                     "required": ["action"],
                     "properties": {
-                        "action": { "type": "string", "enum": ["save", "list", "claim", "done"] },
+                        "action": { "type": "string", "enum": ["save", "list", "inspect", "claim", "done"] },
                         "title": { "type": "string" },
                         "summary": { "type": "string" },
                         "next_steps": { "type": "string" },
+                        "symbols": { "type": "array", "items": { "type": "string" }, "description": "path#symbol targets" },
+                        "facts": { "type": "array", "items": { "type": "string" } },
+                        "decisions": { "type": "array", "items": { "type": "string" } },
+                        "attempts": { "type": "array", "items": { "type": "string" } },
+                        "tests": { "type": "array", "items": { "type": "string" } },
                         "files": { "type": "array", "items": { "type": "string" } },
                         "agent": { "type": "string" },
                         "id": { "type": "string" },
@@ -441,6 +451,10 @@ fn call_memory_tool(
             let budget = args.get("budget").and_then(Value::as_u64).unwrap_or(250) as usize;
             let base = args.get("base").and_then(Value::as_str).map(str::to_string);
             let req = TaskRequest {
+                session: args["session"].as_str().map(str::to_owned).or_else(|| std::env::var("AIMEM_SESSION_ID").ok()),
+                trial: None,
+                omit_memory: None,
+                track: !aimem_core::telemetry::is_disabled(),
                 code_only: args["code_only"].as_bool().unwrap_or(false),
                 full: args["full"].as_bool().unwrap_or(false),
                 query,
@@ -548,17 +562,6 @@ fn call_code_tool(
                 .ok_or("Missing required argument: target")?
                 .to_string();
             let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(8) as usize;
-            let sess = default_session_key(args);
-            let read_note = if let Some(prev) = telemetry::session_read_files(&sess, &proj.id).get(&target) {
-                let cur = file_stamp(&proj.root_path.join(&target));
-                if *prev == cur && cur != "-" {
-                    "[already read in session (unchanged)]\n"
-                } else {
-                    ""
-                }
-            } else {
-                ""
-            };
             let op = DaemonOp::CodeBrief(CodeBriefRequest {
                 cwd: cwd_buf.cloned(),
                 target: target.clone(),
@@ -571,7 +574,7 @@ fn call_code_tool(
                     .map_err(|e| e.to_string())?
                     .stdout,
             };
-            Ok(format!("{read_note}{body}"))
+            Ok(body)
         }
         "aimem_code_architecture" => {
             let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(15) as usize;
@@ -607,24 +610,11 @@ fn call_code_tool(
                 .get("file")
                 .and_then(Value::as_str)
                 .ok_or("Missing required argument: file")?;
-            let sess = default_session_key(args);
-            let cur_stamp = file_stamp(&proj.root_path.join(file));
-            let already = telemetry::session_read_files(&sess, &proj.id)
-                .get(file)
-                .is_some_and(|prev| *prev == cur_stamp && cur_stamp != "-");
             graph::ensure_indexed(&proj.root_path, &proj.id).map_err(|e| e.to_string())?;
             let db = aimem_core::db::Database::open_read_only_default().ok();
             let rep = graph::explain_file(&proj.root_path, &proj.id, file, db.as_ref())
                 .map_err(|e| e.to_string())?;
-            if cur_stamp != "-" {
-                let _ = telemetry::record_file_read(&sess, &proj.id, &rep.file, &cur_stamp);
-            }
-            let prefix = if already {
-                "[already read in session (unchanged)]\n"
-            } else {
-                ""
-            };
-            Ok(format!("{prefix}{}", graph::format_explain(&rep)))
+            Ok(graph::format_explain(&rep))
         }
         "aimem_code_outline" => {
             let files: Vec<String> = args
@@ -663,23 +653,9 @@ fn call_code_tool(
                 .ok_or("Missing required argument: specs")?;
             let max_chars = args.get("max_chars").and_then(Value::as_u64).unwrap_or(8500) as usize;
             let sess = default_session_key(args);
-            let (slices, skipped) = crate::code::read_slices_with_session(
-                &proj.root_path,
-                &proj.id,
-                &specs,
-                max_chars,
-                Some(&sess),
-                force,
-            )
-            .map_err(|e| e.to_string())?;
-            let mut out = String::new();
-            for path in &skipped {
-                out.push_str(&format!("## {path} [already read in session (unchanged)]\n"));
-            }
-            if !slices.is_empty() {
-                out.push_str(&graph::format_slices(&slices, max_chars));
-            }
-            Ok(out)
+            let page = crate::code::read_slices_with_session(&proj, &specs, max_chars, Some(&sess), force)
+                .map_err(|e| e.to_string())?;
+            Ok(page.render(max_chars))
         }
         "aimem_code_duplicates" => {
             let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
@@ -773,8 +749,11 @@ fn call_ops_tool(
                                 .collect()
                         })
                         .unwrap_or_default();
-                    let h = telemetry::save_handoff(&proj.id, title, summary, next_steps, &files, agent)
+                    let notes = serde_json::from_value::<telemetry::HandoffNotes>(args.clone())
                         .map_err(|e| e.to_string())?;
+                    let h = telemetry::save_verified_handoff(
+                        &proj, title, summary, next_steps, &files, agent, notes,
+                    )?;
                     dedup_cache.clear();
                     Ok(serde_json::to_string(&h).unwrap_or_default())
                 }
@@ -784,18 +763,20 @@ fn call_ops_tool(
                         .map_err(|e| e.to_string())?;
                     Ok(serde_json::to_string(&list).unwrap_or_default())
                 }
-                "claim" => {
+                "inspect" | "claim" | "done" => {
                     let id = args.get("id").and_then(Value::as_str).ok_or("Missing id")?;
                     let agent = args.get("agent").and_then(Value::as_str).unwrap_or("mcp");
-                    let ok = telemetry::claim_handoff(id, agent).map_err(|e| e.to_string())?;
+                    if action == "inspect" {
+                        return Ok(json!(telemetry::inspect_handoff(&proj, id)?).to_string());
+                    }
+                    let out = if action == "claim" {
+                        json!(telemetry::claim_handoff(&proj, id, agent)?)
+                    } else {
+                        let h = telemetry::complete_handoff(&proj, id, agent)?;
+                        json!({"ok": true, "id": h.id})
+                    };
                     dedup_cache.clear();
-                    Ok(json!({ "ok": ok, "id": id, "claimed_by": agent }).to_string())
-                }
-                "done" => {
-                    let id = args.get("id").and_then(Value::as_str).ok_or("Missing id")?;
-                    let ok = telemetry::complete_handoff(id).map_err(|e| e.to_string())?;
-                    dedup_cache.clear();
-                    Ok(json!({ "ok": ok, "id": id }).to_string())
+                    Ok(out.to_string())
                 }
                 _ => Err(format!("Unknown handoff action: {action}")),
             }
@@ -819,18 +800,16 @@ fn call_ops_tool(
                                 .collect()
                         })
                         .unwrap_or_default();
-                    for f in &files {
-                        let st = file_stamp(&proj.root_path.join(f));
-                        let _ = telemetry::record_file_read(&sess, &proj.id, f, &st);
-                    }
+                    crate::code::mark_files_read(&proj, &sess, &files)?;
                     Ok(json!({ "marked": files.len(), "session": sess }).to_string())
                 }
                 "list" => {
-                    let map = telemetry::session_read_files(&sess, &proj.id);
+                    let map = telemetry::session_read_files(&sess, &crate::code::read_scope(&proj));
                     Ok(json!({ "session": sess, "files": map }).to_string())
                 }
                 "reset" => {
-                    let n = telemetry::reset_session_reads(&sess, Some(&proj.id))
+                    dedup_cache.clear();
+                    let n = telemetry::reset_session_reads(&sess, Some(&crate::code::read_scope(&proj)))
                         .map_err(|e| e.to_string())?;
                     Ok(json!({ "reset": n, "session": sess }).to_string())
                 }

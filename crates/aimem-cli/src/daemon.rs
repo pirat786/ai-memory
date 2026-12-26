@@ -124,6 +124,14 @@ pub(crate) struct SearchRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct TaskRequest {
     #[serde(default)]
+    pub session: Option<String>,
+    #[serde(default)]
+    pub trial: Option<String>,
+    #[serde(default)]
+    pub omit_memory: Option<String>,
+    #[serde(default)]
+    pub track: bool,
+    #[serde(default)]
     pub code_only: bool,
     #[serde(default)]
     pub full: bool,
@@ -522,6 +530,7 @@ fn run_watcher_tick(state: &ServerState) {
 
 fn cache_key(op: &DaemonOp) -> Option<String> {
     match op {
+        DaemonOp::Task(req) if req.session.is_some() || req.trial.is_some() => None,
         DaemonOp::Context(req) if req.delta || req.reset_session => None,
         DaemonOp::Ping
         | DaemonOp::Status
@@ -540,7 +549,8 @@ fn request_stamp(op: &DaemonOp, state: &ServerState) -> (String, bool, Option<Ve
             let gs = file_stamp(&graph::graph_db_path(&proj.id));
             if req.code_only { return (format!("{gs}|{dirty}"), fresh_hint, None); }
             let prefetched = req.base.is_none().then_some(dirty_files);
-            (format!("{mem}|{gs}|{dirty}"), fresh_hint, prefetched)
+            let ranking = crate::assistant::ranking_stamp(&proj.id);
+            (format!("{mem}|{gs}|{dirty}|{ranking}"), fresh_hint, prefetched)
         }
         DaemonOp::CodeTree { cwd, .. } | DaemonOp::CodeCallers { cwd, .. } => {
             let proj = detect_project(cwd.as_deref());
@@ -921,7 +931,7 @@ fn send_raw(info: &DaemonInfo, op: &DaemonOp) -> Option<Result<DaemonResponse, S
 }
 
 fn try_call_response(op: &DaemonOp) -> Option<Result<DaemonResponse, String>> {
-    if is_disabled() {
+    if is_disabled() || matches!(op, DaemonOp::Task(req) if req.trial.is_some()) {
         return None;
     }
     let info = load_info()?;

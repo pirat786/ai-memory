@@ -50,6 +50,7 @@ dependencies = [
  "aimem-core",
  "chrono",
  "clap",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",

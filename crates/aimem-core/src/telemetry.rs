@@ -693,6 +693,18 @@ pub fn save_handoff_at(
     from_agent: &str,
 ) -> Result<Handoff, rusqlite::Error> {
     let conn = open_db(path)?;
+    insert_handoff(&conn, project_id, title, summary, next_steps, files, from_agent)
+}
+
+fn insert_handoff(
+    conn: &Connection,
+    project_id: &str,
+    title: &str,
+    summary: &str,
+    next_steps: &str,
+    files: &[String],
+    from_agent: &str,
+) -> Result<Handoff, rusqlite::Error> {
     let now = Utc::now().to_rfc3339();
     let id = uuid::Uuid::new_v4().to_string().chars().take(8).collect::<String>();
     let files_json = serde_json::to_string(files).unwrap_or_else(|_| "[]".into());
@@ -736,61 +748,30 @@ pub fn list_handoffs_at(
          FROM handoffs WHERE project_id = ?1 AND status != 'done' ORDER BY updated_at DESC LIMIT 50"
     };
     let mut stmt = conn.prepare(sql)?;
-    let rows = stmt.query_map([project_id], |r| {
-        let files_json: String = r.get(5)?;
-        let files: Vec<String> = serde_json::from_str(&files_json).unwrap_or_default();
-        Ok(Handoff {
-            id: r.get(0)?,
-            project_id: r.get(1)?,
-            title: r.get(2)?,
-            summary: r.get(3)?,
-            next_steps: r.get(4)?,
-            files,
-            status: r.get(6)?,
-            from_agent: r.get(7)?,
-            claimed_by: r.get(8)?,
-            created_at: r.get(9)?,
-            updated_at: r.get(10)?,
-        })
-    })?;
+    let rows = stmt.query_map([project_id], handoff_row)?;
     rows.collect()
 }
 
-pub fn claim_handoff(id_or_prefix: &str, agent: &str) -> Result<bool, rusqlite::Error> {
-    claim_handoff_at(&telemetry_db_path(), id_or_prefix, agent)
+fn handoff_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Handoff> {
+    let files_json: String = r.get(5)?;
+    let files: Vec<String> = serde_json::from_str(&files_json).unwrap_or_default();
+    Ok(Handoff {
+        id: r.get(0)?,
+        project_id: r.get(1)?,
+        title: r.get(2)?,
+        summary: r.get(3)?,
+        next_steps: r.get(4)?,
+        files,
+        status: r.get(6)?,
+        from_agent: r.get(7)?,
+        claimed_by: r.get(8)?,
+        created_at: r.get(9)?,
+        updated_at: r.get(10)?,
+    })
 }
 
-pub fn claim_handoff_at(path: &Path, id_or_prefix: &str, agent: &str) -> Result<bool, rusqlite::Error> {
-    if !path.exists() {
-        return Ok(false);
-    }
-    let conn = open_db(path)?;
-    let now = Utc::now().to_rfc3339();
-    let pattern = escape_like_prefix(id_or_prefix);
-    let updated = conn.execute(
-        "UPDATE handoffs SET status='claimed', claimed_by=?1, updated_at=?2 WHERE id LIKE ?3 ESCAPE '\\'",
-        params![agent, now, pattern],
-    )?;
-    Ok(updated > 0)
-}
-
-pub fn complete_handoff(id_or_prefix: &str) -> Result<bool, rusqlite::Error> {
-    complete_handoff_at(&telemetry_db_path(), id_or_prefix)
-}
-
-pub fn complete_handoff_at(path: &Path, id_or_prefix: &str) -> Result<bool, rusqlite::Error> {
-    if !path.exists() {
-        return Ok(false);
-    }
-    let conn = open_db(path)?;
-    let now = Utc::now().to_rfc3339();
-    let pattern = escape_like_prefix(id_or_prefix);
-    let updated = conn.execute(
-        "UPDATE handoffs SET status='done', updated_at=?1 WHERE id LIKE ?2 ESCAPE '\\'",
-        params![now, pattern],
-    )?;
-    Ok(updated > 0)
-}
+mod handoff;
+pub use handoff::{claim_handoff, complete_handoff, inspect_handoff, save_verified_handoff, HandoffNotes};
 
 pub fn record_file_read(
     session_key: &str,
@@ -1035,11 +1016,11 @@ mod tests {
         .unwrap();
         assert_eq!(h.status, "open");
         assert_eq!(list_handoffs_at(&path, "proj", false).unwrap().len(), 1);
-        assert!(claim_handoff_at(&path, &h.id, "claude").unwrap());
+        handoff::transition(&path, "proj", &h.id, "claude", false).unwrap();
         let claimed = list_handoffs_at(&path, "proj", false).unwrap();
         assert_eq!(claimed[0].status, "claimed");
         assert_eq!(claimed[0].claimed_by, "claude");
-        assert!(complete_handoff_at(&path, &h.id).unwrap());
+        handoff::transition(&path, "proj", &h.id, "claude", true).unwrap();
         assert!(list_handoffs_at(&path, "proj", false).unwrap().is_empty());
         assert_eq!(list_handoffs_at(&path, "proj", true).unwrap().len(), 1);
 

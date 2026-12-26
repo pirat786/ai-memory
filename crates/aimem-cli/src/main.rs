@@ -53,6 +53,15 @@ enum Commands {
     /// Build a compact task context with memory, code and tests
     Task {
         query: String,
+        /// Session for linking a briefing to checks (defaults to AIMEM_SESSION_ID)
+        #[arg(long)]
+        session: Option<String>,
+        /// Paired experiment ID. Use distinct sessions for the two arms
+        #[arg(long, conflicts_with = "code_only")]
+        trial: Option<String>,
+        /// Exclude one visible memory by unique ID prefix for the control arm
+        #[arg(long, requires = "trial")]
+        omit_memory: Option<String>,
         /// Return definitions only, skipping memory, tests, dependencies and git changes
         #[arg(long, conflicts_with_all = ["full", "base"])]
         code_only: bool,
@@ -377,7 +386,7 @@ enum InboxAction {
 
 #[derive(Subcommand)]
 enum HandoffAction {
-    /// Save an unfinished task handoff for the next agent or session
+    /// Save a task with optional source evidence, decisions, attempts and test IDs
     Save {
         title: String,
         #[arg(long, default_value = "")]
@@ -386,6 +395,17 @@ enum HandoffAction {
         next_steps: String,
         #[arg(long)]
         files: Vec<String>,
+        /// Track a function independently of unrelated edits to its file (path#symbol)
+        #[arg(long)]
+        symbols: Vec<String>,
+        #[arg(long = "fact")]
+        facts: Vec<String>,
+        #[arg(long = "decision")]
+        decisions: Vec<String>,
+        #[arg(long = "attempt")]
+        attempts: Vec<String>,
+        #[arg(long = "test")]
+        tests: Vec<String>,
         #[arg(long, default_value = "cli")]
         agent: String,
     },
@@ -396,14 +416,20 @@ enum HandoffAction {
         #[arg(long)]
         json: bool,
     },
-    /// Claim an open handoff for the given agent
+    /// Compare saved evidence to this working copy without claiming the task
+    Inspect { id: String },
+    /// Claim one open handoff and show source changes and conflicts
     Claim {
         id: String,
         #[arg(long, default_value = "cli")]
         agent: String,
     },
-    /// Mark a handoff completed
-    Done { id: String },
+    /// Complete a claimed handoff with the same agent identity used to claim it
+    Done {
+        id: String,
+        #[arg(long, default_value = "cli")]
+        agent: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -706,6 +732,7 @@ fn command_telemetry_meta(cmd: &Commands) -> (&'static str, String, Option<Strin
             checks::Action::Diagnose { .. } => ("checks.diagnose", String::new(), None, true),
             checks::Action::Diff { .. } => ("checks.diff", String::new(), None, true),
             checks::Action::History { .. } => ("checks.history", String::new(), None, true),
+            checks::Action::Regressions { .. } => ("checks.regressions", String::new(), None, true),
             checks::Action::Failures => ("checks.failures", String::new(), None, true),
         },
         Commands::Release { .. } => ("release.readiness", String::new(), None, true),
@@ -719,6 +746,7 @@ fn command_telemetry_meta(cmd: &Commands) -> (&'static str, String, Option<Strin
             assistant::Action::Suggest { .. } => ("memory.suggest", String::new(), None, true),
             assistant::Action::LinkTest { .. } => ("memory.link-test", String::new(), None, true),
             assistant::Action::Feedback { .. } => ("memory.feedback", String::new(), None, true),
+            assistant::Action::Utility => ("memory.utility", String::new(), None, true),
             assistant::Action::Stats => ("memory.stats", String::new(), None, true),
         },
         Commands::Code { action, .. } => {
@@ -1210,21 +1238,14 @@ fn run_handoff_cmd(action: HandoffAction) -> Result<(), String> {
     let proj = detect_project(None);
     match action {
         HandoffAction::Save {
-            title,
-            summary,
-            next_steps,
-            files,
-            agent,
+            title, summary, next_steps, files, agent, symbols, facts, decisions, attempts, tests,
         } => {
-            let h = aimem_core::telemetry::save_handoff(
-                &proj.id,
-                &title,
-                &summary,
-                &next_steps,
-                &files,
-                &agent,
-            )
-            .map_err(|e| e.to_string())?;
+            let notes = aimem_core::telemetry::HandoffNotes {
+                symbols, facts, decisions, attempts, tests,
+            };
+            let h = aimem_core::telemetry::save_verified_handoff(
+                &proj, &title, &summary, &next_steps, &files, &agent, notes,
+            )?;
             println!("{}", serde_json::to_string(&h).unwrap());
         }
         HandoffAction::List { all, json } => {
@@ -1243,21 +1264,17 @@ fn run_handoff_cmd(action: HandoffAction) -> Result<(), String> {
                 }
             }
         }
-        HandoffAction::Claim { id, agent } => {
-            let ok = aimem_core::telemetry::claim_handoff(&id, &agent)
-                .map_err(|e| e.to_string())?;
-            if !ok {
-                return Err(format!("Handoff not found: {id}"));
-            }
-            println!("Claimed {id} by {agent}");
+        HandoffAction::Inspect { id } => {
+            let report = aimem_core::telemetry::inspect_handoff(&proj, &id)?;
+            println!("{}", serde_json::to_string(&report).unwrap());
         }
-        HandoffAction::Done { id } => {
-            let ok = aimem_core::telemetry::complete_handoff(&id)
-                .map_err(|e| e.to_string())?;
-            if !ok {
-                return Err(format!("Handoff not found: {id}"));
-            }
-            println!("Completed {id}");
+        HandoffAction::Claim { id, agent } => {
+            let report = aimem_core::telemetry::claim_handoff(&proj, &id, &agent)?;
+            println!("{}", serde_json::to_string(&report).unwrap());
+        }
+        HandoffAction::Done { id, agent } => {
+            let h = aimem_core::telemetry::complete_handoff(&proj, &id, &agent)?;
+            println!("Completed {}", h.id);
         }
     }
     Ok(())
@@ -1265,10 +1282,11 @@ fn run_handoff_cmd(action: HandoffAction) -> Result<(), String> {
 
 fn run_session_cmd(action: SessionAction) -> Result<(), String> {
     let proj = detect_project(None);
+    let scope = code::read_scope(&proj);
     match action {
         SessionAction::Reads { session, json } => {
             let key = resolve_session_key(session, "default");
-            let map = aimem_core::telemetry::session_read_files(&key, &proj.id);
+            let map = aimem_core::telemetry::session_read_files(&key, &scope);
             if json {
                 println!("{}", serde_json::json!({ "session": key, "files": map }));
             } else if map.is_empty() {
@@ -1281,16 +1299,12 @@ fn run_session_cmd(action: SessionAction) -> Result<(), String> {
         }
         SessionAction::MarkRead { files, session } => {
             let key = resolve_session_key(session, "default");
-            for f in &files {
-                let st = daemon::file_stamp(&proj.root_path.join(f));
-                aimem_core::telemetry::record_file_read(&key, &proj.id, f, &st)
-                    .map_err(|e| e.to_string())?;
-            }
+            code::mark_files_read(&proj, &key, &files)?;
             println!("Marked {} file(s) as read for session '{key}'.", files.len());
         }
         SessionAction::Reset { session } => {
             let key = resolve_session_key(session, "default");
-            let n = aimem_core::telemetry::reset_session_reads(&key, Some(&proj.id))
+            let n = aimem_core::telemetry::reset_session_reads(&key, Some(&scope))
                 .map_err(|e| e.to_string())?;
             println!("Cleared {n} read file record(s) for session '{key}'.");
         }
@@ -1544,6 +1558,7 @@ fn run(cmd: Commands) -> Result<(), String> {
             println!("{}", tokens::count(&input));
         }
         Commands::Task {
+            session, trial, omit_memory,
             code_only,
             full,
             query,
@@ -1555,6 +1570,9 @@ fn run(cmd: Commands) -> Result<(), String> {
         } => {
             let abs_cwd = cwd.or_else(|| std::env::current_dir().ok());
             let req = daemon::TaskRequest {
+                session: session.or_else(|| std::env::var("AIMEM_SESSION_ID").ok()),
+                trial, omit_memory,
+                track: !aimem_core::telemetry::is_disabled(),
                 code_only,
                 full,
                 query,
