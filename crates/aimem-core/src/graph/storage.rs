@@ -92,6 +92,7 @@ pub fn clear(id: &str) -> Result<()> {
     let p = path(id);
     if p.exists() && stats(&p)?.project == id {
         fs::remove_file(p)?;
+        super::memcache::invalidate(id);
     }
     Ok(())
 }

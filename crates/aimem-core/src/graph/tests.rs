@@ -495,3 +495,67 @@ fn ambiguity_depends_on_project_definitions() {
         );
     }
 }
+
+#[test]
+fn index_files_updates_single_file_incrementally() {
+    let _guard = GRAPH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("aimem-inc-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("alpha.py"), "def initial_fn():\n    return 1\n").unwrap();
+    let project = crate::project::detect_project(Some(&dir));
+    index(&dir, &project.id, false).unwrap();
+
+    fs::write(
+        dir.join("alpha.py"),
+        "def initial_fn():\n    return 1\n\ndef added_incremental_fn():\n    return 2\n",
+    )
+    .unwrap();
+    let updated = index_files(&dir, &project.id, &["alpha.py".into()]).unwrap();
+    assert_eq!(updated, 1);
+    let view = query::view(&project.id, "added_incremental_fn", 5, 0).unwrap();
+    assert!(!view.definitions.is_empty(), "expected new symbol after index_files");
+    let _ = storage::clear(&project.id);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn files_fts_bm25_weights_match_columns_and_rank_body_terms() {
+    let _guard = GRAPH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("aimem-fts-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("worker.py"),
+        "def process_items():\n    marker = \"cobalt_reconcile_token\"\n    return marker\n",
+    )
+    .unwrap();
+    fs::write(dir.join("other.py"), "def noop():\n    return 0\n").unwrap();
+    let project = crate::project::detect_project(Some(&dir));
+    index(&dir, &project.id, false).unwrap();
+
+    let conn = read(&storage::path(&project.id)).unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT file_id, bm25(files_fts, 0.0, 3.5, 2.5, 1.5, 0.9)
+             FROM files_fts
+             WHERE files_fts MATCH '\"cobalt_reconcile_token\"*'
+             ORDER BY bm25(files_fts, 0.0, 3.5, 2.5, 1.5, 0.9)
+             LIMIT 10",
+        )
+        .expect("bm25 arity must match files_fts column count");
+    let rows: Vec<i64> = stmt
+        .query_map([], |r| r.get::<_, i64>(0))
+        .unwrap()
+        .flatten()
+        .collect();
+    assert_eq!(rows.len(), 1, "expected exactly one FTS5 body hit");
+
+    let rel = related_code(&dir, &project.id, "cobalt_reconcile_token").unwrap();
+    assert!(
+        rel.paths.iter().any(|p| p == "worker.py"),
+        "expected worker.py in related paths: {:?}",
+        rel.paths
+    );
+
+    let _ = storage::clear(&project.id);
+    let _ = fs::remove_dir_all(&dir);
+}

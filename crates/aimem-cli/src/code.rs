@@ -107,6 +107,85 @@ pub struct Query {
     json: bool,
 }
 
+pub(crate) fn render_tree(
+    cwd: Option<&std::path::Path>,
+    json: bool,
+    skip_verify: bool,
+) -> aimem_core::db::Result<crate::daemon::CapturedOutput> {
+    let project = detect_project(cwd);
+    let id = &project.id;
+    let mut stderr = String::new();
+    if !(skip_verify && graph::status(id)?.is_some()) {
+        if graph::ensure_indexed(&project.root_path, id)? {
+            stderr = format!("Auto-indexed local code graph for {id}.\n");
+        }
+    }
+    let t = graph::tree(id)?;
+    let stdout = if json {
+        format!("{}\n", serde_json::to_string(&t).unwrap())
+    } else {
+        let mut out = format!(
+            "Project tree: {} files, {} symbols, {} call sites\n",
+            t.total_files, t.total_symbols, t.total_calls
+        );
+        if !t.module_edges.is_empty() {
+            out.push_str("\nCross-module calls:\n");
+            for e in t.module_edges.iter().take(12) {
+                out.push_str(&format!("  {} -> {} ({})\n", e.from, e.to, e.count));
+            }
+        }
+        if !t.hubs.is_empty() {
+            out.push_str("\nKey symbols:\n");
+            for h in &t.hubs {
+                out.push_str(&format!(
+                    "  {} {}  {}:{}  (in {}, out {})\n",
+                    h.kind, h.label, h.file, h.line, h.incoming, h.outgoing
+                ));
+            }
+        }
+        out
+    };
+    Ok(crate::daemon::CapturedOutput {
+        stdout,
+        stderr,
+        result_count: Some(t.total_symbols),
+        project_id: Some(id.clone()),
+        tokens_exact: false,
+    })
+}
+
+pub(crate) fn render_brief(
+    cwd: Option<&std::path::Path>,
+    target: &str,
+    limit: usize,
+    json: bool,
+    skip_verify: bool,
+) -> aimem_core::db::Result<crate::daemon::CapturedOutput> {
+    let project = detect_project(cwd);
+    let id = &project.id;
+    let mut stderr = String::new();
+    if !(skip_verify && graph::status(id)?.is_some()) {
+        if graph::ensure_indexed(&project.root_path, id)? {
+            stderr = format!("Auto-indexed local code graph for {id}.\n");
+        }
+    }
+    let db = aimem_core::db::Database::open_read_only_default().ok();
+    let b = graph::brief(id, target, db.as_ref(), limit)?;
+    let count = b.definitions.len() + b.file_symbols.len();
+    let stdout = if json {
+        format!("{}\n", serde_json::to_string(&b).unwrap())
+    } else {
+        format!("{}\n", graph::format_brief(&b))
+    };
+    Ok(crate::daemon::CapturedOutput {
+        stdout,
+        stderr,
+        result_count: Some(count),
+        project_id: Some(id.clone()),
+        tokens_exact: false,
+    })
+}
+
 fn print_json<T: serde::Serialize>(value: &T) {
     let text = format!("{}\n", serde_json::to_string(value).unwrap());
     crate::stats::emit_stdout(&text);
@@ -161,53 +240,30 @@ pub fn run(action: Action, cwd: Option<&std::path::Path>) -> aimem_core::db::Res
             print_json(&status)
         }
         Action::Tree { json } => {
-            if graph::ensure_indexed(&project.root_path, id)? {
-                eprintln!("Auto-indexed local code graph for {id}.");
+            let cap = render_tree(cwd, *json, false)?;
+            crate::stats::set_project(cap.project_id.as_deref().unwrap_or(id));
+            if let Some(count) = cap.result_count {
+                crate::stats::record_results(count);
             }
-            let t = graph::tree(id)?;
-            crate::stats::record_results(t.total_symbols);
-            if *json {
-                print_json(&t);
-            } else {
-                let mut out = format!(
-                    "Project tree: {} files, {} symbols, {} call sites\n",
-                    t.total_files, t.total_symbols, t.total_calls
-                );
-                if !t.module_edges.is_empty() {
-                    out.push_str("\nCross-module calls:\n");
-                    for e in t.module_edges.iter().take(12) {
-                        out.push_str(&format!("  {} -> {} ({})\n", e.from, e.to, e.count));
-                    }
-                }
-                if !t.hubs.is_empty() {
-                    out.push_str("\nKey symbols:\n");
-                    for h in &t.hubs {
-                        out.push_str(&format!(
-                            "  {} {}  {}:{}  (in {}, out {})\n",
-                            h.kind, h.label, h.file, h.line, h.incoming, h.outgoing
-                        ));
-                    }
-                }
-                crate::stats::emit_stdout(&out);
+            if !cap.stderr.is_empty() {
+                eprint!("{}", cap.stderr);
             }
+            crate::stats::emit_stdout(&cap.stdout);
         }
         Action::Brief {
             target,
             limit,
             json,
         } => {
-            if graph::ensure_indexed(&project.root_path, id)? {
-                eprintln!("Auto-indexed local code graph for {id}.");
+            let cap = render_brief(cwd, target, *limit, *json, false)?;
+            crate::stats::set_project(cap.project_id.as_deref().unwrap_or(id));
+            if let Some(count) = cap.result_count {
+                crate::stats::record_results(count);
             }
-            let db = aimem_core::db::Database::open_read_only_default().ok();
-            let b = graph::brief(id, target, db.as_ref(), *limit)?;
-            crate::stats::record_results(b.definitions.len() + b.file_symbols.len());
-            if *json {
-                print_json(&b);
-            } else {
-                let text = format!("{}\n", graph::format_brief(&b));
-                crate::stats::emit_stdout(&text);
+            if !cap.stderr.is_empty() {
+                eprint!("{}", cap.stderr);
             }
+            crate::stats::emit_stdout(&cap.stdout);
         }
         Action::Verify => {
             let state = graph::verify(&project.root_path, id)?;

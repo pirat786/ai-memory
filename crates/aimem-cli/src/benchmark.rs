@@ -58,6 +58,9 @@ pub struct BenchmarkArgs {
     /// Exit non-zero if comparison detects regressions
     #[arg(long)]
     pub fail_on_regression: bool,
+    /// Start an isolated local aimem daemon for each benchmarked repo
+    #[arg(long)]
+    pub use_daemon: bool,
     /// Emit JSON output to stdout
     #[arg(long)]
     pub json: bool,
@@ -723,7 +726,9 @@ fn git_history_cases(repo_root: &Path, repo_id: &str, max_count: usize) -> Vec<B
     if max_count == 0 {
         return Vec::new();
     }
-    let Ok(out) = Command::new("git")
+    let mut cmd = Command::new("git");
+    aimem_core::project::no_window(&mut cmd);
+    let Ok(out) = cmd
         .current_dir(repo_root)
         .args([
             "log",
@@ -1029,7 +1034,9 @@ fn prepare_repo_dir(spec: &RepoSpec, workspace: &Path) -> Result<PathBuf, String
         }
         fs::write(&dest, &file.content).map_err(|e| e.to_string())?;
     }
-    let init = Command::new("git")
+    let mut init_cmd = Command::new("git");
+    aimem_core::project::no_window(&mut init_cmd);
+    let init = init_cmd
         .current_dir(&dir)
         .args(["init", "-q", "-b", "main"])
         .output()
@@ -1037,7 +1044,9 @@ fn prepare_repo_dir(spec: &RepoSpec, workspace: &Path) -> Result<PathBuf, String
     if !init.status.success() {
         return Err(format!("git init failed for synthetic repo {}", spec.id));
     }
-    let _ = Command::new("git")
+    let mut add_cmd = Command::new("git");
+    aimem_core::project::no_window(&mut add_cmd);
+    let _ = add_cmd
         .current_dir(&dir)
         .args([
             "-c",
@@ -1050,7 +1059,9 @@ fn prepare_repo_dir(spec: &RepoSpec, workspace: &Path) -> Result<PathBuf, String
             ".",
         ])
         .output();
-    let _ = Command::new("git")
+    let mut commit_cmd = Command::new("git");
+    aimem_core::project::no_window(&mut commit_cmd);
+    let _ = commit_cmd
         .current_dir(&dir)
         .args([
             "-c",
@@ -1075,6 +1086,7 @@ fn run_bin(
     args: &[String],
 ) -> Result<(String, u64), String> {
     let mut cmd = Command::new(bin);
+    aimem_core::project::no_window(&mut cmd);
     cmd.current_dir(cwd)
         .env("AIMEM_DATA_DIR", data_dir)
         .env("AIMEM_NO_TELEMETRY", "1")
@@ -1113,15 +1125,44 @@ fn latency_stats(values: &mut [u64]) -> LatencyStats {
     }
 }
 
+struct DaemonGuard {
+    bin: PathBuf,
+    data_dirs: Vec<PathBuf>,
+    model_override: Option<String>,
+}
+
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        for data in &self.data_dirs {
+            let mut cmd = Command::new(&self.bin);
+            aimem_core::project::no_window(&mut cmd);
+            cmd.env("AIMEM_DATA_DIR", data)
+                .env("AIMEM_NO_TELEMETRY", "1")
+                .env_remove("AIMEM_INBOX_DIR")
+                .args(["daemon", "stop"]);
+            if let Some(ref m) = self.model_override {
+                cmd.env("AIMEM_MODEL_DIR", m);
+            }
+            let _ = cmd.output();
+        }
+    }
+}
+
 fn execute_suite(
     suite: &BenchmarkSuite,
     bin: &Path,
     runs: usize,
     warmup: usize,
     model_override: Option<&str>,
+    use_daemon: bool,
 ) -> Result<BenchmarkReport, String> {
     let runs = runs.max(1);
     let sandbox = TempDirGuard::new("aimem-bench-run")?;
+    let mut daemon_guard = DaemonGuard {
+        bin: bin.to_path_buf(),
+        data_dirs: Vec::new(),
+        model_override: model_override.map(str::to_string),
+    };
     let mut repo_roots: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut repo_data_dirs: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut repo_reports: BTreeMap<String, RepoReport> = BTreeMap::new();
@@ -1168,6 +1209,37 @@ fn execute_suite(
             files = val["stats"]["files"].as_u64().unwrap_or(0) as usize;
             symbols = val["stats"]["symbols"].as_u64().unwrap_or(0) as usize;
             calls = val["stats"]["calls"].as_u64().unwrap_or(0) as usize;
+        }
+        if use_daemon {
+            let _ = run_bin(
+                bin,
+                &data,
+                model_override,
+                &root,
+                &["daemon".into(), "start".into()],
+            )?;
+            daemon_guard.data_dirs.push(data.clone());
+            // Wait briefly for tokenizer/model warmup before measuring queries.
+            let deadline = Instant::now() + std::time::Duration::from_secs(10);
+            while Instant::now() < deadline {
+                if let Ok((st, _)) = run_bin(
+                    bin,
+                    &data,
+                    model_override,
+                    &root,
+                    &["daemon".into(), "status".into(), "--json".into()],
+                ) {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&st) {
+                        let tok_ok = val["tokenizer_ready"].as_bool().unwrap_or(false);
+                        let model_ok = val["model_ready"].as_bool().unwrap_or(false)
+                            || model_override == Some("off");
+                        if tok_ok && model_ok {
+                            break;
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
         }
         repo_roots.insert(spec.id.clone(), root);
         repo_data_dirs.insert(spec.id.clone(), data);
@@ -1758,6 +1830,7 @@ pub fn run(args: BenchmarkArgs) -> Result<(), String> {
         args.runs,
         args.warmup,
         args.model.as_deref(),
+        args.use_daemon,
     )?;
 
     if let Some(ref out_path) = args.out {
@@ -1771,6 +1844,7 @@ pub fn run(args: BenchmarkArgs) -> Result<(), String> {
             args.runs,
             args.warmup,
             args.model.as_deref(),
+            args.use_daemon,
         )?;
         Some(compare_reports(&baseline, &report))
     } else if let Some(ref base_path) = args.compare {

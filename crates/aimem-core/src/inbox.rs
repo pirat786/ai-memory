@@ -289,7 +289,7 @@ fn invalid(message: &str) -> DbError {
     DbError::InvalidInput(message.to_owned())
 }
 
-pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let temp = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
     let result = (|| {
         let mut file: File = OpenOptions::new()

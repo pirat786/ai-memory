@@ -241,7 +241,9 @@ fn execute(root: &Path, suite: &Suite) -> Outcome {
         .trim()
         .to_owned();
     eprintln!("Running {name}");
-    let result = Command::new(&suite.program)
+    let mut cmd = Command::new(&suite.program);
+    aimem_core::project::no_window(&mut cmd);
+    let result = cmd
         .args(&suite.args)
         .current_dir(root.join(&suite.dir))
         .env("CI", "true")

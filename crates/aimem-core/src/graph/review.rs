@@ -62,7 +62,9 @@ pub fn verify(root: &Path, id: &str) -> Result<Verification> {
 }
 
 fn git(root: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git").current_dir(root).args(args).output()?;
+    let mut cmd = Command::new("git");
+    crate::project::no_window(&mut cmd);
+    let out = cmd.current_dir(root).args(args).output()?;
     if !out.status.success() {
         return Err(fail(String::from_utf8_lossy(&out.stderr).trim()));
     }
@@ -156,7 +158,9 @@ pub(super) fn removed(root: &Path, base: Option<&str>, files: &[String]) -> Resu
     for chunk in blobs.chunks(256) {
         use std::io::{BufRead, BufReader, Read, Write};
         use std::process::Stdio;
-        let mut child = Command::new("git")
+        let mut cmd = Command::new("git");
+        crate::project::no_window(&mut cmd);
+        let mut child = cmd
             .args(["cat-file", "--batch"])
             .current_dir(root)
             .stdin(Stdio::piped())

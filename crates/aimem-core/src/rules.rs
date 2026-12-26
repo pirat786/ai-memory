@@ -366,7 +366,9 @@ pub fn ensure_dir_in_path(dir: &Path) -> bool {
             return true;
         }
         // Read User PATH via reg.exe (much faster than spawning powershell.exe)
-        let existing_user_path = std::process::Command::new("reg")
+        let mut reg_query = std::process::Command::new("reg");
+        crate::project::no_window(&mut reg_query);
+        let existing_user_path = reg_query
             .args(["query", r"HKCU\Environment", "/v", "Path"])
             .output()
             .ok()
@@ -395,7 +397,9 @@ pub fn ensure_dir_in_path(dir: &Path) -> bool {
         } else {
             format!("{};{}", existing_user_path.trim_end_matches(';'), dir_str)
         };
-        let status = std::process::Command::new("reg")
+        let mut reg_add = std::process::Command::new("reg");
+        crate::project::no_window(&mut reg_add);
+        let status = reg_add
             .args([
                 "add",
                 r"HKCU\Environment",

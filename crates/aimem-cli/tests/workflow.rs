@@ -859,3 +859,88 @@ fn smart_context_delta_and_tight_task_budget() {
     assert!(task_text.contains("## Code"), "{task_text}");
     assert!(task_text.contains("## Memory"), "{task_text}");
 }
+
+#[test]
+fn daemon_lifecycle_cache_invalidation_and_fallback() {
+    struct StopGuard(PathBuf);
+    impl Drop for StopGuard {
+        fn drop(&mut self) {
+            let _ = Command::new(env!("CARGO_BIN_EXE_aimem"))
+                .env("AIMEM_DATA_DIR", &self.0)
+                .env_remove("AIMEM_INBOX_DIR")
+                .args(["daemon", "stop"])
+                .output();
+        }
+    }
+
+    let repo = Repo::new();
+    repo.write(
+        "src/payments.py",
+        "def charge_invoice(amount):\n    return amount\n",
+    );
+    repo.commit();
+    repo.ok(&[
+        "add",
+        "Payments must verify idempotency keys before charging invoices.",
+        "--kind",
+        "arch",
+    ]);
+    repo.ok(&["code", "index"]);
+
+    let _stop = StopGuard(repo.0.join("data"));
+    let started = repo.ok(&["daemon", "start"]);
+    assert!(started.contains("Daemon started") || started.contains("already running"), "{started}");
+
+    let status = repo.json(&["daemon", "status", "--json"]);
+    assert_eq!(status["running"], true, "{status}");
+
+    // Warm up and hit query cache on repeated queries.
+    let t1 = repo.json(&[
+        "task",
+        "charge invoice",
+        "--cwd",
+        &repo.root().to_string_lossy(),
+        "--json",
+    ]);
+    assert!(t1["code"].as_array().unwrap().iter().any(|v| v.as_str().unwrap_or("").contains("charge_invoice")));
+
+    let t2 = repo.json(&[
+        "task",
+        "charge invoice",
+        "--cwd",
+        &repo.root().to_string_lossy(),
+        "--json",
+    ]);
+    assert_eq!(t1["rendered"], t2["rendered"]);
+
+    let status_after = repo.json(&["daemon", "status", "--json"]);
+    assert!(status_after["query_cache_hits"].as_u64().unwrap() >= 1, "{status_after}");
+
+    // Smart context, search, tree, and brief work through daemon.
+    let ctx = repo.ok(&["context", "--smart"]);
+    assert!(ctx.contains("idempotency keys"), "{ctx}");
+    let srch = repo.ok(&["search", "idempotency keys", "--project-only"]);
+    assert!(srch.contains("idempotency keys"), "{srch}");
+    let tree = repo.ok(&["code", "tree"]);
+    assert!(tree.contains("Project tree:"), "{tree}");
+    let brief = repo.ok(&["code", "brief", "charge_invoice"]);
+    assert!(brief.contains("charge_invoice"), "{brief}");
+
+    // Adding a memory invalidates query cache immediately (memory.db / wal stamp).
+    repo.ok(&[
+        "add",
+        "New refund policy note for partial invoice refunds.",
+        "--kind",
+        "decision",
+    ]);
+    let srch_new = repo.ok(&["search", "partial invoice refunds", "--project-only"]);
+    assert!(srch_new.contains("partial invoice refunds"), "{srch_new}");
+
+    // Stop daemon and verify transparent fallback works identically.
+    let stopped = repo.ok(&["daemon", "stop"]);
+    assert!(stopped.contains("stopped") || stopped.contains("not running"), "{stopped}");
+    let fallback = repo.json(&["daemon", "status", "--json"]);
+    assert_eq!(fallback["running"], false, "{fallback}");
+    let direct = repo.ok(&["search", "partial invoice refunds", "--project-only"]);
+    assert!(direct.contains("partial invoice refunds"), "{direct}");
+}

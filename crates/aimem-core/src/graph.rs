@@ -1,7 +1,9 @@
 mod brief;
 mod docs;
+mod memcache;
 mod relevance;
 mod review;
+pub use memcache::{enable_memory_cache, memory_cache_stats};
 pub use relevance::{related_code, RelatedCode};
 pub use review::{review, verify, Verification};
 mod engine;
@@ -292,11 +294,26 @@ pub fn validate(root: &Path, id: &str) -> Result<PathBuf> {
 }
 
 fn stamp(root: &Path, rel: &str) -> Option<(String, u64)> {
-    let path = root.join(rel).canonicalize().ok()?;
-    if !path.starts_with(root) {
+    if rel.is_empty()
+        || rel.contains('\\')
+        || rel.starts_with('/')
+        || Path::new(rel)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_)))
+    {
         return None;
     }
-    let m = path.metadata().ok()?;
+    let joined = root.join(rel);
+    let sym_meta = fs::symlink_metadata(&joined).ok()?;
+    let m = if sym_meta.file_type().is_symlink() {
+        let canon = joined.canonicalize().ok()?;
+        if !canon.starts_with(root) {
+            return None;
+        }
+        canon.metadata().ok()?
+    } else {
+        sym_meta
+    };
     if !m.is_file() || m.len() > 1024 * 1024 {
         return None;
     }
@@ -561,6 +578,7 @@ fn backfill_search_index(root: &Path, id: &str) -> Result<()> {
         )?;
     }
     tx.commit()?;
+    memcache::invalidate(id);
     Ok(())
 }
 
@@ -659,6 +677,7 @@ pub fn index(root: &Path, id: &str, force: bool) -> Result<Report> {
         let _ = fs::remove_file(&path);
     }
     let (parsed, removed) = build?;
+    memcache::invalidate(id);
     let stats = stats(&path)?;
     let evicted = storage::trim(limit, Some(&path))?;
     Ok(Report {
@@ -667,6 +686,82 @@ pub fn index(root: &Path, id: &str, force: bool) -> Result<Report> {
         removed,
         evicted,
     })
+}
+
+/// Fast incremental update for a small batch of changed/deleted files (used by daemon watcher).
+pub fn index_files(root: &Path, id: &str, rel_paths: &[String]) -> Result<usize> {
+    if rel_paths.is_empty() {
+        return Ok(0);
+    }
+    let root = validate(root, id)?;
+    let path = storage::path(id);
+    if !path.is_file() || needs_search_backfill(id) {
+        return Ok(index(&root, id, false)?.parsed);
+    }
+    let _lock = storage::lock()?;
+    let mut c = Connection::open(&path)?;
+    c.busy_timeout(std::time::Duration::from_secs(5))?;
+    let mut to_parse = Vec::new();
+    let mut tags = HashMap::new();
+    let mut to_delete = Vec::new();
+    for raw in rel_paths {
+        let rel = raw.replace('\\', "/");
+        if !engine::eligible(&rel) {
+            continue;
+        }
+        match stamp(&root, &rel) {
+            Some((tag, _)) => {
+                tags.insert(rel.clone(), tag);
+                to_parse.push(rel);
+            }
+            None => to_delete.push(rel),
+        }
+    }
+    if to_parse.is_empty() && to_delete.is_empty() {
+        return Ok(0);
+    }
+    let mut encoder = crate::semantic::Encoder::new();
+    let tx = c.transaction()?;
+    for rel in &to_delete {
+        delete_file_by_path(&tx, rel)?;
+    }
+    let mut updated_count = to_delete.len();
+    if !to_parse.is_empty() {
+        let rows = engine::parse(&root, &to_parse)?;
+        let mut new_terms = Vec::new();
+        for p in rows {
+            if let Some(tag) = tags.remove(&p.file) {
+                let (doc, body) = fs::read_to_string(root.join(&p.file))
+                    .map(|src| (docs::extract_docs(&p.file, &src), docs::extract_body_terms(&src)))
+                    .unwrap_or_default();
+                let syms: Vec<String> = p.nodes.iter().map(|n| n.0.clone()).collect();
+                if rel_paths.len() <= 10 {
+                    new_terms.extend(docs::extract_terms(&p.file, &syms, &doc));
+                }
+                insert_full(&tx, p, &tag, &doc, &body, encoder.as_mut())?;
+                updated_count += 1;
+            }
+        }
+        if rel_paths.len() > 10 {
+            rebuild_vocab(&tx)?;
+        } else if !new_terms.is_empty() {
+            let mut ins = tx.prepare_cached(
+                "INSERT INTO vocab(term, df) VALUES(?1, 1) ON CONFLICT(term) DO NOTHING",
+            )?;
+            for term in new_terms {
+                ins.execute([term])?;
+            }
+        }
+    }
+    let updated = chrono::Utc::now().to_rfc3339();
+    tx.execute("UPDATE meta SET updated=?1", [&updated])?;
+    if let Some(head) = crate::project::git_head_rev(&root) {
+        tx.execute("INSERT OR REPLACE INTO meta_kv VALUES('head',?1)", [head])?;
+    }
+    update_tree_cache(&tx, &updated)?;
+    tx.commit()?;
+    memcache::invalidate(id);
+    Ok(updated_count)
 }
 
 #[cfg(test)]

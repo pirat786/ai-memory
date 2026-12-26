@@ -490,7 +490,7 @@ pub struct ModuleEdge {
     pub count: usize,
 }
 
-#[derive(Serialize, serde::Deserialize, Debug)]
+#[derive(Serialize, serde::Deserialize, Debug, Clone)]
 pub struct ProjectTree {
     pub total_files: usize,
     pub total_symbols: usize,
@@ -570,18 +570,34 @@ fn kind_priority(kind: &str) -> u8 {
 pub fn tree(id: &str) -> Result<ProjectTree> {
     let c = read(&storage::path(id))?;
     let tx = c.unchecked_transaction()?;
+    let updated: Option<String> = tx
+        .query_row("SELECT updated FROM meta LIMIT 1", [], |r| r.get(0))
+        .ok();
+    if let Some(ref u) = updated {
+        if let Some(mem_tree) = super::memcache::get_tree(id, u) {
+            crate::telemetry::record_cache(crate::telemetry::CacheKind::TreeCache, true);
+            return Ok(mem_tree);
+        }
+    }
     if let Ok(raw) = tx.query_row(
         "SELECT tc.json FROM tree_cache tc JOIN meta m ON tc.updated = m.updated LIMIT 1",
         [],
         |r| r.get::<_, String>(0),
     ) {
         if let Ok(cached) = serde_json::from_str::<ProjectTree>(&raw) {
+            if let Some(ref u) = updated {
+                super::memcache::put_tree(id, u, cached.clone());
+            }
             crate::telemetry::record_cache(crate::telemetry::CacheKind::TreeCache, true);
             return Ok(cached);
         }
     }
     crate::telemetry::record_cache(crate::telemetry::CacheKind::TreeCache, false);
-    build_tree(&tx)
+    let built = build_tree(&tx)?;
+    if let Some(ref u) = updated {
+        super::memcache::put_tree(id, u, built.clone());
+    }
+    Ok(built)
 }
 
 pub(super) fn build_tree(c: &Connection) -> Result<ProjectTree> {

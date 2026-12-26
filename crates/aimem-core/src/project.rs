@@ -132,13 +132,18 @@ pub fn detect_project(start_dir: Option<&Path>) -> DetectedProject {
     }
 }
 
-fn run_git(cwd: &Path, args: &[&str]) -> Option<String> {
-    let mut git = Command::new("git");
+pub fn no_window(cmd: &mut Command) -> &mut Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        git.creation_flags(0x08000000);
+        cmd.creation_flags(0x0800_0000);
     }
+    cmd
+}
+
+fn run_git(cwd: &Path, args: &[&str]) -> Option<String> {
+    let mut git = Command::new("git");
+    no_window(&mut git);
     let output = git.args(args).current_dir(cwd).output().ok()?;
     if !output.status.success() {
         return None;
@@ -208,7 +213,9 @@ pub fn changed_since(
 ) -> std::io::Result<Vec<String>> {
     use std::collections::BTreeSet;
     let git = |args: &[&str]| -> std::io::Result<Vec<String>> {
-        let out = Command::new("git").current_dir(root).args(args).output()?;
+        let mut cmd = Command::new("git");
+        no_window(&mut cmd);
+        let out = cmd.current_dir(root).args(args).output()?;
         if !out.status.success() {
             return Err(std::io::Error::other(
                 String::from_utf8_lossy(&out.stderr).trim().to_owned(),
@@ -238,15 +245,29 @@ pub fn changed_since(
         ])?);
     }
     files.extend(git(&[
-        "diff",
-        "--cached",
-        "--no-renames",
-        "--name-only",
+        "status",
+        "--porcelain=v1",
         "-z",
-        "--",
-    ])?);
-    files.extend(git(&["diff", "--no-renames", "--name-only", "-z", "--"])?);
-    files.extend(git(&["ls-files", "--others", "--exclude-standard", "-z"])?);
+        "-uall",
+    ])?
+    .into_iter()
+    .collect::<Vec<_>>()
+    .into_iter()
+    .scan(false, |expect_orig, rec| {
+        if *expect_orig {
+            *expect_orig = false;
+            return Some(Some(rec));
+        }
+        if rec.len() < 4 {
+            return Some(None);
+        }
+        let xy = rec.as_bytes();
+        if matches!(xy[0], b'R' | b'C') || matches!(xy[1], b'R' | b'C') {
+            *expect_orig = true;
+        }
+        Some(Some(rec[3..].to_string()))
+    })
+    .flatten());
     if files.is_empty() && fallback && base.is_none() && git_head_rev(root).is_some() {
         files.extend(git(&[
             "diff-tree",
@@ -325,6 +346,41 @@ mod tests {
         assert_eq!(detected.id, "github.com/pirat786/demo");
         assert_eq!(read_head_branch(&git_dir).as_deref(), Some("feat/fast-context"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn changed_since_reports_untracked_modified_and_renamed() {
+        let dir = std::env::temp_dir().join(format!("aimem_status_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| {
+            let mut cmd = Command::new("git");
+            no_window(&mut cmd);
+            let out = cmd
+                .current_dir(&dir)
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        run(&["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("old.txt"), "hello world\n").unwrap();
+        run(&["add", "old.txt"]);
+        run(&["commit", "-qm", "init"]);
+        run(&["mv", "old.txt", "new.txt"]);
+        std::fs::write(dir.join("untracked.txt"), "x\n").unwrap();
+        let changed = changed_since(&dir, None, false).unwrap();
+        assert!(changed.contains(&"old.txt".to_string()), "{changed:?}");
+        assert!(changed.contains(&"new.txt".to_string()), "{changed:?}");
+        assert!(changed.contains(&"untracked.txt".to_string()), "{changed:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

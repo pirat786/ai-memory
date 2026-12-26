@@ -23,14 +23,16 @@ pub enum CacheKind {
     GraphIndex = 1,
     LexiconCache = 2,
     MirrorFallback = 3,
+    DaemonQuery = 4,
 }
 
 impl CacheKind {
-    pub const ALL: [CacheKind; 4] = [
+    pub const ALL: [CacheKind; 5] = [
         CacheKind::TreeCache,
         CacheKind::GraphIndex,
         CacheKind::LexiconCache,
         CacheKind::MirrorFallback,
+        CacheKind::DaemonQuery,
     ];
 
     pub fn as_str(&self) -> &'static str {
@@ -39,17 +41,20 @@ impl CacheKind {
             CacheKind::GraphIndex => "graph_index",
             CacheKind::LexiconCache => "lexicon_cache",
             CacheKind::MirrorFallback => "mirror_fallback",
+            CacheKind::DaemonQuery => "daemon_query",
         }
     }
 }
 
-static CACHE_HITS: [AtomicU64; 4] = [
+static CACHE_HITS: [AtomicU64; 5] = [
+    AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
 ];
-static CACHE_MISSES: [AtomicU64; 4] = [
+static CACHE_MISSES: [AtomicU64; 5] = [
+    AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),

@@ -83,23 +83,24 @@ fn relevant_memories(query: &str, id: &str) -> (Vec<String>, Vec<String>) {
     (facts, bugs)
 }
 
-pub fn task(
+pub(crate) fn render_task(
     query: &str,
     budget: usize,
     base: Option<&str>,
     stats: bool,
     json: bool,
     cwd: Option<&Path>,
-) -> Result<(), String> {
+    skip_verify: bool,
+    prefetched_changes: Option<Vec<String>>,
+) -> Result<crate::daemon::CapturedOutput, String> {
     if budget == 0 || query.trim().is_empty() {
         return Err("Expected a query and a positive budget".into());
     }
     let total_start = std::time::Instant::now();
-    let tokenizer = std::thread::spawn(tiktoken_rs::o200k_base_singleton);
+    let tokenizer = (!tokens::is_loaded()).then(|| std::thread::spawn(tiktoken_rs::o200k_base_singleton));
     let project = detect_project(cwd);
     let id = &project.id;
     let root = &project.root_path;
-    crate::stats::set_project(id);
     let ((facts, bugs, memory_ms), mut code, (changes, git_ms), code_ms) =
         std::thread::scope(|scope| {
             let memory = scope.spawn(|| {
@@ -107,19 +108,29 @@ pub fn task(
                 let (f, b) = relevant_memories(query, id);
                 (f, b, start.elapsed().as_millis() as u64)
             });
-            let git = scope.spawn(|| {
-                let start = std::time::Instant::now();
-                let res = aimem_core::project::changed_since(root, base, false);
-                res.map(|c| (c, start.elapsed().as_millis() as u64))
+            let use_prefetched = base.is_none().then_some(prefetched_changes).flatten();
+            let git = use_prefetched.is_none().then(|| {
+                scope.spawn(|| {
+                    let start = std::time::Instant::now();
+                    let res = aimem_core::project::changed_since(root, base, false);
+                    res.map(|c| (c, start.elapsed().as_millis() as u64))
+                })
             });
             let code_start = std::time::Instant::now();
-            let code =
-                graph::ensure_indexed(root, id).and_then(|_| graph::related_code(root, id, query));
+            let code = if skip_verify && graph::status(id).ok().flatten().is_some() {
+                graph::related_code(root, id, query)
+            } else {
+                graph::ensure_indexed(root, id).and_then(|_| graph::related_code(root, id, query))
+            };
             let code_ms = code_start.elapsed().as_millis() as u64;
-            let changes = git
-                .join()
-                .map_err(|_| "Git worker failed")?
-                .map_err(|e| e.to_string())?;
+            let changes = match (git, use_prefetched) {
+                (Some(worker), _) => worker
+                    .join()
+                    .map_err(|_| "Git worker failed")?
+                    .map_err(|e| e.to_string())?,
+                (None, Some(files)) => (files, 0),
+                (None, None) => (Vec::new(), 0),
+            };
             let memories = memory.join().map_err(|_| "Memory worker failed")?;
             Ok::<_, String>((
                 memories,
@@ -143,7 +154,6 @@ pub fn task(
     let mut paths: Vec<String> = code.paths.into_iter().collect();
     paths.sort();
     let result_count = code.definitions.len() + facts.len() + bugs.len();
-    crate::stats::record_results(result_count);
     let sections = [
         ("Code", code.definitions),
         ("Tests", code.tests),
@@ -153,14 +163,17 @@ pub fn task(
         ("Git", changes),
     ];
     let format_start = std::time::Instant::now();
-    tokenizer.join().map_err(|_| "Tokenizer failed")?;
-    tokens::mark_loaded();
+    if let Some(worker) = tokenizer {
+        worker.join().map_err(|_| "Tokenizer failed")?;
+        tokens::mark_loaded();
+    }
     let output = tokens::task(&sections, budget);
     let format_ms = format_start.elapsed().as_millis() as u64;
-    if json {
+    let mut stderr = String::new();
+    let stdout = if json {
         let tok = tokens::count(&output);
         if stats {
-            eprintln!("o200k_base: {tok} tokens");
+            stderr = format!("o200k_base: {tok} tokens\n");
         }
         let payload = serde_json::json!({
             "query": query,
@@ -183,11 +196,41 @@ pub fn task(
             "git": sections[5].1,
             "rendered": output,
         });
-        let text = format!("{}\n", serde_json::to_string(&payload).unwrap());
-        crate::stats::emit_stdout(&text);
+        format!("{}\n", serde_json::to_string(&payload).unwrap())
     } else {
-        tokens::emit(&output, stats);
+        if stats {
+            stderr = format!("o200k_base: {} tokens\n", tokens::count(&output));
+        }
+        output
+    };
+    Ok(crate::daemon::CapturedOutput {
+        stdout,
+        stderr,
+        result_count: Some(result_count),
+        project_id: Some(id.to_string()),
+        tokens_exact: true,
+    })
+}
+
+pub fn task(
+    query: &str,
+    budget: usize,
+    base: Option<&str>,
+    stats: bool,
+    json: bool,
+    cwd: Option<&Path>,
+) -> Result<(), String> {
+    let cap = render_task(query, budget, base, stats, json, cwd, false, None)?;
+    if let Some(ref pid) = cap.project_id {
+        crate::stats::set_project(pid);
     }
+    if let Some(count) = cap.result_count {
+        crate::stats::record_results(count);
+    }
+    if !cap.stderr.is_empty() {
+        eprint!("{}", cap.stderr);
+    }
+    crate::stats::emit_stdout(&cap.stdout);
     Ok(())
 }
 
@@ -252,7 +295,9 @@ fn renames(root: &Path) -> BTreeMap<String, String> {
             "-z",
         ],
     ] {
-        let Ok(out) = Command::new("git").current_dir(root).args(args).output() else {
+        let mut cmd = Command::new("git");
+        aimem_core::project::no_window(&mut cmd);
+        let Ok(out) = cmd.current_dir(root).args(args).output() else {
             continue;
         };
         let text = String::from_utf8_lossy(&out.stdout);

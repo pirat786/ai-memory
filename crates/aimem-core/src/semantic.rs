@@ -202,6 +202,11 @@ fn model_instance() -> Option<&'static Model> {
         .as_ref()
 }
 
+/// Preload the local semantic model and lexicon into memory once (used by daemon warmup).
+pub fn warmup() -> bool {
+    model_instance().is_some()
+}
+
 fn normalize(mut v: Vector) -> Option<Vector> {
     let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
     if !norm.is_finite() || norm < 1e-8 {

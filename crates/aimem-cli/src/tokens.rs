@@ -43,6 +43,7 @@ pub fn count(text: &str) -> usize {
     o200k_base_singleton().count_ordinary(text)
 }
 
+#[allow(dead_code)]
 pub fn emit(text: &str, stats: bool) {
     if stats {
         eprintln!("o200k_base: {} tokens", count(text))

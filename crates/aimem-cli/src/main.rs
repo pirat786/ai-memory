@@ -3,6 +3,7 @@ mod assistant;
 mod benchmark;
 mod checks;
 mod code;
+mod daemon;
 mod hook;
 mod stats;
 mod tokens;
@@ -65,6 +66,11 @@ enum Commands {
     Stats(stats::StatsArgs),
     /// Run reproducible multi-project retrieval and latency benchmarks
     Benchmark(Box<benchmark::BenchmarkArgs>),
+    /// Manage the local resident aimem daemon (keeps model, vectors & cache in RAM)
+    Daemon {
+        #[command(subcommand)]
+        action: daemon::Action,
+    },
     /// Run local checks and inspect recorded outcomes
     Checks {
         #[command(subcommand)]
@@ -554,6 +560,7 @@ fn command_telemetry_meta(cmd: &Commands) -> (&'static str, String, Option<Strin
         Commands::Task { query, .. } => ("task", query.clone(), None, true),
         Commands::Stats(_) => ("stats", String::new(), None, false),
         Commands::Benchmark(_) => ("benchmark", String::new(), None, false),
+        Commands::Daemon { .. } => ("daemon", String::new(), None, false),
         Commands::Checks { action } => match action {
             checks::Action::Run { .. } => ("checks.run", String::new(), None, true),
             checks::Action::History { .. } => ("checks.history", String::new(), None, true),
@@ -657,8 +664,437 @@ fn run_cli() {
     }
 }
 
+fn emit_captured(cap: daemon::CapturedOutput) {
+    if let Some(ref pid) = cap.project_id {
+        stats::set_project(pid);
+    }
+    if let Some(count) = cap.result_count {
+        stats::record_results(count);
+    }
+    if !cap.stderr.is_empty() {
+        eprint!("{}", cap.stderr);
+    }
+    stats::emit_stdout(&cap.stdout);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_context(
+    mode_name: &str,
+    full: bool,
+    smart: bool,
+    delta: bool,
+    session: Option<String>,
+    reset_session: bool,
+    query: String,
+    strict: bool,
+    no_git_hints: bool,
+    kind: Option<String>,
+    tag: Option<String>,
+    code: bool,
+    repo: Option<String>,
+    project: Option<String>,
+    cwd: Option<PathBuf>,
+    limit: Option<usize>,
+    max_chars: Option<usize>,
+    token_budget: Option<usize>,
+    show_tokens: bool,
+    json: bool,
+) -> Result<daemon::CapturedOutput, String> {
+    if token_budget == Some(0) {
+        return Err("Expected a positive token budget".into());
+    }
+    let is_smart = smart || mode_name == "smart";
+    let compact = mode_name == "compact" && !full && !is_smart;
+    let ceiling = token_budget.or_else(|| {
+        if is_smart && max_chars.is_none() {
+            Some(tokens::SMART_CONTEXT)
+        } else if compact && max_chars.is_none() {
+            Some(tokens::DEFAULT_CONTEXT)
+        } else {
+            None
+        }
+    });
+    let need_tok = ceiling.is_some() || show_tokens;
+    let tokenizer = (need_tok && !tokens::is_loaded())
+        .then(|| std::thread::spawn(tiktoken_rs::o200k_base_singleton));
+    let limit = limit.unwrap_or(if code { 5 } else { 30 });
+    let store = open_read_store()?;
+    let detected = detect_project(cwd.as_deref());
+    let pid = project.unwrap_or_else(|| detected.id.clone());
+    let session_key = session
+        .or_else(|| std::env::var("AIMEM_SESSION_ID").ok())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "default".to_string());
+    if reset_session {
+        let _ = aimem_core::telemetry::reset_session(&session_key, Some(&pid));
+    }
+    let exclude_seen = if delta {
+        aimem_core::telemetry::session_seen_map(&session_key, &pid)
+    } else {
+        std::collections::HashMap::new()
+    };
+    let proj = store.get_project(&pid)?.unwrap_or_else(|| Project {
+        id: pid.clone(),
+        name: detected.name.clone(),
+        git_remote: detected.git_remote.clone(),
+        summary: String::new(),
+        created_at: String::new(),
+        updated_at: String::new(),
+    });
+    let global = if limit == 0 {
+        Vec::new()
+    } else {
+        store.list_memories(Some("global"), i64::MAX as usize)?
+    };
+    let mut local = if limit == 0 || pid == "global" {
+        Vec::new()
+    } else {
+        store.list_memories(Some(&pid), i64::MAX as usize)?
+    };
+    let cfg = load_config();
+    for source in cfg.sources_for(&pid).into_iter().filter(|_| limit > 0) {
+        local.extend(store.list_memories(Some(&source), i64::MAX as usize)?);
+    }
+    local.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    let mut budget = max_chars.unwrap_or(cfg.context_max_chars);
+    if code && max_chars.is_none() {
+        budget = budget.min(3600);
+    }
+    if budget == 0 {
+        budget = usize::MAX;
+    }
+    let mut locations = String::new();
+    if code {
+        if query.trim().is_empty() {
+            return Err("--code requires a non-empty --query".into());
+        }
+        if pid != detected.id && repo.is_none() {
+            return Err("Specify --repo when using --code outside the selected project".into());
+        }
+        locations = graph::lookup(&detected.root_path, &detected.id, repo.as_deref(), &query)?;
+        let cap = if limit == 0 {
+            budget.saturating_sub(128)
+        } else {
+            budget / 2
+        }
+        .min(2400);
+        if locations.chars().count() > cap {
+            locations = locations.chars().take(cap).collect();
+            if let Some(end) = locations.rfind('\n') {
+                locations.truncate(end + 1);
+            }
+        }
+    }
+    let (current_branch, git_hints) = if no_git_hints || local.is_empty() {
+        (None, Vec::new())
+    } else {
+        git_context_hints(&detected.root_path)
+    };
+    let render_mode = if full {
+        RenderMode::Full
+    } else if is_smart {
+        RenderMode::Smart
+    } else {
+        match mode_name {
+            "index" => RenderMode::Index,
+            "full" => RenderMode::Full,
+            "smart" => RenderMode::Smart,
+            _ => RenderMode::Compact,
+        }
+    };
+    let render_opts = RenderOptions {
+        mode: render_mode,
+        strict_query: strict,
+        git_hints,
+        current_branch,
+        kind_filter: kind,
+        tag_filter: tag,
+        exclude_seen,
+        deduplicate_semantic: !full,
+    };
+    if let Some(worker) = tokenizer {
+        worker.join().map_err(|_| "Tokenizer failed")?;
+        tokens::mark_loaded();
+    }
+    let mut stderr = String::new();
+    if json {
+        let preview = render_with_options(
+            &proj,
+            global.clone(),
+            local.clone(),
+            &query,
+            limit,
+            budget.saturating_sub(locations.chars().count()),
+            &render_opts,
+        );
+        let included_ids: std::collections::HashSet<&str> = preview
+            .entries
+            .iter()
+            .filter(|e| !e.omitted)
+            .map(|e| e.id.as_str())
+            .collect();
+        let global_out: Vec<_> = global
+            .iter()
+            .filter(|m| included_ids.contains(m.id.as_str()))
+            .map(compact_memory_json)
+            .collect();
+        let local_out: Vec<_> = local
+            .iter()
+            .filter(|m| included_ids.contains(m.id.as_str()))
+            .map(compact_memory_json)
+            .collect();
+        let rendered_count = preview.entries.iter().filter(|e| !e.omitted).count();
+        let mut out = serde_json::json!({
+            "project": { "id": proj.id, "name": proj.name, "summary": proj.summary },
+            "global": global_out,
+            "memories": local_out,
+            "used_chars": preview.used_chars,
+            "omitted_count": preview.omitted_count,
+            "query_hits": preview.query_hits
+        });
+        if code {
+            out["code"] = locations.into();
+        }
+        if delta && !preview.delivered_ids.is_empty() {
+            let _ = aimem_core::telemetry::record_session_delivered(
+                &session_key,
+                &pid,
+                &preview.delivered_ids,
+            );
+        }
+        let stdout = format!("{out}\n");
+        if show_tokens {
+            stderr = format!("o200k_base: {} tokens\n", tokens::count(&stdout));
+        }
+        return Ok(daemon::CapturedOutput {
+            stdout,
+            stderr,
+            result_count: Some(if query.trim().is_empty() {
+                rendered_count
+            } else {
+                preview.query_hits
+            }),
+            project_id: Some(pid),
+            tokens_exact: tokens::is_loaded(),
+        });
+    }
+    let preview = render_with_options(
+        &proj,
+        global,
+        local,
+        &query,
+        limit,
+        budget.saturating_sub(locations.chars().count()),
+        &render_opts,
+    );
+    let rendered_count = preview.entries.iter().filter(|e| !e.omitted).count();
+    let result_count = if query.trim().is_empty() {
+        rendered_count
+    } else {
+        preview.query_hits
+    };
+    if delta && preview.delivered_ids.is_empty() && locations.is_empty() {
+        let stdout = "[No context changes since last check in this session.]\n".to_string();
+        if show_tokens {
+            stderr = format!("o200k_base: {} tokens\n", tokens::count(&stdout));
+        }
+        return Ok(daemon::CapturedOutput {
+            stdout,
+            stderr,
+            result_count: Some(0),
+            project_id: Some(pid),
+            tokens_exact: tokens::is_loaded(),
+        });
+    }
+    let mut notice = String::new();
+    if preview.omitted_count > 0 || preview.truncated_count > 0 {
+        notice = format!(
+            "\n[{} omitted, {} truncated. Refine with --query.]\n",
+            preview.omitted_count, preview.truncated_count
+        );
+    }
+    if !query.trim().is_empty() && preview.query_hits == 0 {
+        notice.push_str("[No direct matches. Try aimem search.]\n");
+    }
+    let stdout = match ceiling {
+        Some(limit) if is_smart => tokens::context_smart(&preview, &locations, &notice, limit),
+        Some(limit) => tokens::context(&preview, &locations, &notice, limit),
+        None => format!("{}{locations}{notice}", preview.rendered),
+    };
+    if delta && !preview.delivered_ids.is_empty() {
+        let actually_sent: Vec<(String, String)> = preview
+            .delivered_ids
+            .iter()
+            .filter(|(id, _)| {
+                let sid = short_id(id);
+                stdout.contains(&format!("#{sid}]")) || stdout.contains(&format!("id: {sid}"))
+            })
+            .cloned()
+            .collect();
+        let _ = aimem_core::telemetry::record_session_delivered(&session_key, &pid, &actually_sent);
+    }
+    if show_tokens {
+        stderr = format!("o200k_base: {} tokens\n", tokens::count(&stdout));
+    }
+    Ok(daemon::CapturedOutput {
+        stdout,
+        stderr,
+        result_count: Some(result_count),
+        project_id: Some(pid),
+        tokens_exact: tokens::is_loaded(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_search(
+    query: String,
+    mode_name: Option<&str>,
+    project_only: bool,
+    project: Option<String>,
+    cwd: Option<PathBuf>,
+    kind: Option<String>,
+    tag: Option<String>,
+    include_inactive: bool,
+    brief: bool,
+    full: bool,
+    limit: usize,
+    json: bool,
+) -> Result<daemon::CapturedOutput, String> {
+    let store = open_read_store()?;
+    let brief = brief || mode_name == Some("index");
+    let full = full || mode_name == Some("full");
+    let pid = if let Some(p) = project {
+        Some(p)
+    } else if project_only {
+        Some(detect_project(cwd.as_deref()).id)
+    } else {
+        None
+    };
+    let opts = SearchOptions {
+        include_inactive,
+        kind: kind.clone(),
+        tag: tag.clone(),
+    };
+    let res = store.search_memories_with_options(&query, pid.as_deref(), limit, &opts)?;
+    let count = res.memories.len();
+    let stdout = if json {
+        let items: Vec<_> = res.memories.iter().map(compact_memory_json).collect();
+        let payload = serde_json::json!({
+            "relaxed": res.relaxed,
+            "matched_terms": res.matched_terms,
+            "total_terms": res.total_terms,
+            "items": items
+        });
+        format!("{}\n", serde_json::to_string(&payload).unwrap())
+    } else if res.memories.is_empty() {
+        let mut out = format!("No matches for \"{query}\".\n");
+        if pid.is_some() {
+            if let Ok(global_res) = store.search_memories_with_options(&query, None, 5, &opts) {
+                if !global_res.memories.is_empty() {
+                    out.push_str(&format!(
+                        "Hint: {} matches exist across other projects — retry without --project-only.\n",
+                        global_res.memories.len()
+                    ));
+                }
+            }
+        }
+        if !include_inactive {
+            let inc_opts = SearchOptions {
+                include_inactive: true,
+                kind,
+                tag,
+            };
+            if let Ok(inc_res) =
+                store.search_memories_with_options(&query, pid.as_deref(), 5, &inc_opts)
+            {
+                if !inc_res.memories.is_empty() {
+                    out.push_str(&format!(
+                        "Hint: {} inactive/resolved matches found — retry with --include-inactive.\n",
+                        inc_res.memories.len()
+                    ));
+                }
+            }
+        }
+        out
+    } else {
+        let mut out = String::new();
+        if res.relaxed {
+            out.push_str(&format!(
+                "[relaxed: matched {}/{} terms]\n",
+                res.matched_terms, res.total_terms
+            ));
+        }
+        for m in res.memories {
+            let tags_part = if m.tags.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", m.tags.trim())
+            };
+            if brief {
+                let first_line: String = m
+                    .content
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or(&m.content)
+                    .trim()
+                    .chars()
+                    .take(100)
+                    .collect();
+                out.push_str(&format!(
+                    "[{}#{}] ({}){} — {}\n",
+                    m.kind,
+                    short_id(&m.id),
+                    m.project_id,
+                    tags_part,
+                    first_line
+                ));
+            } else if full {
+                out.push_str(&format!(
+                    "[{}#{}] ({}){} — {}\n",
+                    m.kind,
+                    short_id(&m.id),
+                    m.project_id,
+                    tags_part,
+                    m.content
+                ));
+            } else {
+                let mut snip: String = m.content.chars().take(260).collect();
+                if snip.chars().count() < m.content.chars().count() {
+                    snip.push('…');
+                }
+                out.push_str(&format!(
+                    "[{}#{}] ({}){} — {}\n",
+                    m.kind,
+                    short_id(&m.id),
+                    m.project_id,
+                    tags_part,
+                    snip
+                ));
+            }
+        }
+        out
+    };
+    Ok(daemon::CapturedOutput {
+        stdout,
+        stderr: String::new(),
+        result_count: Some(count),
+        project_id: pid,
+        tokens_exact: false,
+    })
+}
+
+fn context_mode_str(mode: ContextMode) -> &'static str {
+    match mode {
+        ContextMode::Compact => "compact",
+        ContextMode::Index => "index",
+        ContextMode::Full => "full",
+        ContextMode::Smart => "smart",
+    }
+}
+
 fn run(cmd: Commands) -> Result<(), String> {
     match cmd {
+        Commands::Daemon { action } => daemon::run(action)?,
         Commands::Stats(args) => stats::run(args)?,
         Commands::Benchmark(args) => benchmark::run(*args)?,
         Commands::Checks { action } => checks::run(action)?,
@@ -684,9 +1120,48 @@ fn run(cmd: Commands) -> Result<(), String> {
             tokens,
             json,
             cwd,
-        } => assistant::task(&query, budget, base.as_deref(), tokens, json, cwd.as_deref())?,
+        } => {
+            let abs_cwd = cwd.or_else(|| std::env::current_dir().ok());
+            if let Some(res) = daemon::try_call(daemon::DaemonOp::Task {
+                query: query.clone(),
+                budget,
+                base: base.clone(),
+                tokens,
+                json,
+                cwd: abs_cwd.clone(),
+            }) {
+                return res;
+            }
+            assistant::task(&query, budget, base.as_deref(), tokens, json, abs_cwd.as_deref())?
+        }
         Commands::Code { cwd, action } => {
-            code::run(action, cwd.as_deref()).map_err(|e| e.to_string())?
+            let abs_cwd = cwd.or_else(|| std::env::current_dir().ok());
+            match &action {
+                code::Action::Tree { json } => {
+                    if let Some(res) = daemon::try_call(daemon::DaemonOp::CodeTree {
+                        cwd: abs_cwd.clone(),
+                        json: *json,
+                    }) {
+                        return res;
+                    }
+                }
+                code::Action::Brief {
+                    target,
+                    limit,
+                    json,
+                } => {
+                    if let Some(res) = daemon::try_call(daemon::DaemonOp::CodeBrief {
+                        cwd: abs_cwd.clone(),
+                        target: target.clone(),
+                        limit: *limit,
+                        json: *json,
+                    }) {
+                        return res;
+                    }
+                }
+                _ => {}
+            }
+            code::run(action, abs_cwd.as_deref()).map_err(|e| e.to_string())?
         }
         Commands::Context {
             mode,
@@ -710,234 +1185,55 @@ fn run(cmd: Commands) -> Result<(), String> {
             reset_session,
             json,
         } => {
-            if token_budget == Some(0) {
-                return Err("Expected a positive token budget".into());
+            let abs_cwd = cwd.or_else(|| std::env::current_dir().ok());
+            let mode_str = context_mode_str(mode);
+            if let Some(res) = daemon::try_call(daemon::DaemonOp::Context {
+                mode: mode_str.to_string(),
+                full,
+                smart,
+                delta,
+                session: session.clone(),
+                reset_session,
+                query: query.clone(),
+                strict,
+                no_git_hints,
+                kind: kind.clone(),
+                tag: tag.clone(),
+                code,
+                repo: repo.clone(),
+                project: project.clone(),
+                cwd: abs_cwd.clone(),
+                limit,
+                max_chars,
+                token_budget,
+                tokens,
+                json,
+            }) {
+                return res;
             }
-            let is_smart = smart || matches!(mode, ContextMode::Smart);
-            let compact = matches!(mode, ContextMode::Compact) && !full && !is_smart;
-            let ceiling = token_budget.or_else(|| {
-                if is_smart && max_chars.is_none() {
-                    Some(tokens::SMART_CONTEXT)
-                } else if compact && max_chars.is_none() {
-                    Some(tokens::DEFAULT_CONTEXT)
-                } else {
-                    None
-                }
-            });
-            let tokenizer = (ceiling.is_some() || tokens)
-                .then(|| std::thread::spawn(tiktoken_rs::o200k_base_singleton));
-            let limit = limit.unwrap_or(if code { 5 } else { 30 });
-            let store = open_read_store()?;
-            let detected = detect_project(cwd.as_deref());
-            let pid = project.unwrap_or_else(|| detected.id.clone());
-            stats::set_project(&pid);
-            let session_key = session
-                .or_else(|| std::env::var("AIMEM_SESSION_ID").ok())
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "default".to_string());
-            if reset_session {
-                let _ = aimem_core::telemetry::reset_session(&session_key, Some(&pid));
-            }
-            let exclude_seen = if delta {
-                aimem_core::telemetry::session_seen_map(&session_key, &pid)
-            } else {
-                std::collections::HashMap::new()
-            };
-            let proj = store.get_project(&pid)?.unwrap_or_else(|| Project {
-                id: pid.clone(),
-                name: detected.name.clone(),
-                git_remote: detected.git_remote.clone(),
-                summary: String::new(),
-                created_at: String::new(),
-                updated_at: String::new(),
-            });
-
-            let global = if limit == 0 {
-                Vec::new()
-            } else {
-                store.list_memories(Some("global"), i64::MAX as usize)?
-            };
-            let mut local = if limit == 0 || pid == "global" {
-                Vec::new()
-            } else {
-                store.list_memories(Some(&pid), i64::MAX as usize)?
-            };
-            let cfg = load_config();
-            for source in cfg.sources_for(&pid).into_iter().filter(|_| limit > 0) {
-                local.extend(store.list_memories(Some(&source), i64::MAX as usize)?);
-            }
-            local.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-            let mut budget = max_chars.unwrap_or(cfg.context_max_chars);
-            if code && max_chars.is_none() {
-                budget = budget.min(3600);
-            }
-            if budget == 0 {
-                budget = usize::MAX;
-            }
-            let mut locations = String::new();
-            if code {
-                if query.trim().is_empty() {
-                    return Err("--code requires a non-empty --query".into());
-                }
-                if pid != detected.id && repo.is_none() {
-                    return Err(
-                        "Specify --repo when using --code outside the selected project".into(),
-                    );
-                }
-                locations =
-                    graph::lookup(&detected.root_path, &detected.id, repo.as_deref(), &query)?;
-                let cap = if limit == 0 {
-                    budget.saturating_sub(128)
-                } else {
-                    budget / 2
-                }
-                .min(2400);
-                if locations.chars().count() > cap {
-                    locations = locations.chars().take(cap).collect();
-                    if let Some(end) = locations.rfind('\n') {
-                        locations.truncate(end + 1);
-                    }
-                }
-            }
-            let (current_branch, git_hints) = if no_git_hints || local.is_empty() {
-                (None, Vec::new())
-            } else {
-                git_context_hints(&detected.root_path)
-            };
-            let render_mode = if full {
-                RenderMode::Full
-            } else if is_smart {
-                RenderMode::Smart
-            } else {
-                match mode {
-                    ContextMode::Compact => RenderMode::Compact,
-                    ContextMode::Index => RenderMode::Index,
-                    ContextMode::Full => RenderMode::Full,
-                    ContextMode::Smart => RenderMode::Smart,
-                }
-            };
-            let render_opts = RenderOptions {
-                mode: render_mode,
-                strict_query: strict,
-                git_hints: git_hints.clone(),
-                current_branch: current_branch.clone(),
-                kind_filter: kind,
-                tag_filter: tag,
-                exclude_seen,
-                deduplicate_semantic: !full,
-            };
-            if let Some(worker) = tokenizer {
-                worker.join().map_err(|_| "Tokenizer failed")?;
-                tokens::mark_loaded();
-            }
-            if json {
-                let preview = render_with_options(
-                    &proj,
-                    global.clone(),
-                    local.clone(),
-                    &query,
-                    limit,
-                    budget.saturating_sub(locations.chars().count()),
-                    &render_opts,
-                );
-                let included_ids: std::collections::HashSet<&str> = preview
-                    .entries
-                    .iter()
-                    .filter(|e| !e.omitted)
-                    .map(|e| e.id.as_str())
-                    .collect();
-                let global_out: Vec<_> = global
-                    .iter()
-                    .filter(|m| included_ids.contains(m.id.as_str()))
-                    .map(compact_memory_json)
-                    .collect();
-                let local_out: Vec<_> = local
-                    .iter()
-                    .filter(|m| included_ids.contains(m.id.as_str()))
-                    .map(compact_memory_json)
-                    .collect();
-                let rendered_count = preview.entries.iter().filter(|e| !e.omitted).count();
-                stats::record_results(if query.trim().is_empty() {
-                    rendered_count
-                } else {
-                    preview.query_hits
-                });
-                let mut out = serde_json::json!({
-                    "project": { "id": proj.id, "name": proj.name, "summary": proj.summary },
-                    "global": global_out,
-                    "memories": local_out,
-                    "used_chars": preview.used_chars,
-                    "omitted_count": preview.omitted_count,
-                    "query_hits": preview.query_hits
-                });
-                if code {
-                    out["code"] = locations.into();
-                }
-                if delta && !preview.delivered_ids.is_empty() {
-                    let _ = aimem_core::telemetry::record_session_delivered(
-                        &session_key,
-                        &pid,
-                        &preview.delivered_ids,
-                    );
-                }
-                tokens::emit(&format!("{out}\n"), tokens);
-            } else {
-                let preview = render_with_options(
-                    &proj,
-                    global,
-                    local,
-                    &query,
-                    limit,
-                    budget.saturating_sub(locations.chars().count()),
-                    &render_opts,
-                );
-                let rendered_count = preview.entries.iter().filter(|e| !e.omitted).count();
-                stats::record_results(if query.trim().is_empty() {
-                    rendered_count
-                } else {
-                    preview.query_hits
-                });
-                if delta && preview.delivered_ids.is_empty() && locations.is_empty() {
-                    let text = "[No context changes since last check in this session.]\n";
-                    tokens::emit(text, tokens);
-                    return Ok(());
-                }
-                let mut notice = String::new();
-                if preview.omitted_count > 0 || preview.truncated_count > 0 {
-                    notice = format!(
-                        "\n[{} omitted, {} truncated. Refine with --query.]\n",
-                        preview.omitted_count, preview.truncated_count
-                    );
-                }
-                if !query.trim().is_empty() && preview.query_hits == 0 {
-                    notice.push_str("[No direct matches. Try aimem search.]\n");
-                }
-                let text = match ceiling {
-                    Some(limit) if is_smart => {
-                        tokens::context_smart(&preview, &locations, &notice, limit)
-                    }
-                    Some(limit) => tokens::context(&preview, &locations, &notice, limit),
-                    None => format!("{}{locations}{notice}", preview.rendered),
-                };
-                if delta && !preview.delivered_ids.is_empty() {
-                    // Only mark entries that survived token-budget trimming as delivered.
-                    let actually_sent: Vec<(String, String)> = preview
-                        .delivered_ids
-                        .iter()
-                        .filter(|(id, _)| {
-                            let sid = short_id(id);
-                            text.contains(&format!("#{sid}]")) || text.contains(&format!("id: {sid}"))
-                        })
-                        .cloned()
-                        .collect();
-                    let _ = aimem_core::telemetry::record_session_delivered(
-                        &session_key,
-                        &pid,
-                        &actually_sent,
-                    );
-                }
-                tokens::emit(&text, tokens);
-            }
+            let cap = render_context(
+                mode_str,
+                full,
+                smart,
+                delta,
+                session,
+                reset_session,
+                query,
+                strict,
+                no_git_hints,
+                kind,
+                tag,
+                code,
+                repo,
+                project,
+                abs_cwd,
+                limit,
+                max_chars,
+                token_budget,
+                tokens,
+                json,
+            )?;
+            emit_captured(cap);
         }
         Commands::Add(args) => add::run(args).map_err(|err| err.to_string())?,
         Commands::Search {
@@ -954,128 +1250,39 @@ fn run(cmd: Commands) -> Result<(), String> {
             limit,
             json,
         } => {
-            let store = open_read_store()?;
-            let brief = brief || matches!(mode, Some(ContextMode::Index));
-            let full = full || matches!(mode, Some(ContextMode::Full));
-            let pid = if let Some(p) = project {
-                Some(p)
-            } else if project_only {
-                Some(detect_project(cwd.as_deref()).id)
-            } else {
-                None
-            };
-            let opts = SearchOptions {
-                include_inactive,
+            let abs_cwd = cwd.or_else(|| std::env::current_dir().ok());
+            let mode_str = mode.map(context_mode_str);
+            if let Some(res) = daemon::try_call(daemon::DaemonOp::Search {
+                query: query.clone(),
+                mode: mode_str.map(str::to_string),
+                project_only,
+                project: project.clone(),
+                cwd: abs_cwd.clone(),
                 kind: kind.clone(),
                 tag: tag.clone(),
-            };
-            let res = store.search_memories_with_options(&query, pid.as_deref(), limit, &opts)?;
-            if let Some(ref p) = pid {
-                stats::set_project(p);
+                include_inactive,
+                brief,
+                full,
+                limit,
+                json,
+            }) {
+                return res;
             }
-            stats::record_results(res.memories.len());
-            if json {
-                let items: Vec<_> = res.memories.iter().map(compact_memory_json).collect();
-                let payload = serde_json::json!({
-                    "relaxed": res.relaxed,
-                    "matched_terms": res.matched_terms,
-                    "total_terms": res.total_terms,
-                    "items": items
-                });
-                let text = format!("{}\n", serde_json::to_string(&payload).unwrap());
-                stats::emit_stdout(&text);
-                return Ok(());
-            }
-            if res.memories.is_empty() {
-                let mut out = format!("No matches for \"{query}\".\n");
-                if pid.is_some() {
-                    if let Ok(global_res) =
-                        store.search_memories_with_options(&query, None, 5, &opts)
-                    {
-                        if !global_res.memories.is_empty() {
-                            out.push_str(&format!(
-                                "Hint: {} matches exist across other projects — retry without --project-only.\n",
-                                global_res.memories.len()
-                            ));
-                        }
-                    }
-                }
-                if !include_inactive {
-                    let inc_opts = SearchOptions {
-                        include_inactive: true,
-                        kind,
-                        tag,
-                    };
-                    if let Ok(inc_res) =
-                        store.search_memories_with_options(&query, pid.as_deref(), 5, &inc_opts)
-                    {
-                        if !inc_res.memories.is_empty() {
-                            out.push_str(&format!(
-                                "Hint: {} inactive/resolved matches found — retry with --include-inactive.\n",
-                                inc_res.memories.len()
-                            ));
-                        }
-                    }
-                }
-                stats::emit_stdout(&out);
-                return Ok(());
-            }
-            let mut out = String::new();
-            if res.relaxed {
-                out.push_str(&format!(
-                    "[relaxed: matched {}/{} terms]\n",
-                    res.matched_terms, res.total_terms
-                ));
-            }
-            for m in res.memories {
-                let tags_part = if m.tags.trim().is_empty() {
-                    String::new()
-                } else {
-                    format!(" [{}]", m.tags.trim())
-                };
-                if brief {
-                    let first_line: String = m
-                        .content
-                        .lines()
-                        .find(|l| !l.trim().is_empty())
-                        .unwrap_or(&m.content)
-                        .trim()
-                        .chars()
-                        .take(100)
-                        .collect();
-                    out.push_str(&format!(
-                        "[{}#{}] ({}){} — {}\n",
-                        m.kind,
-                        short_id(&m.id),
-                        m.project_id,
-                        tags_part,
-                        first_line
-                    ));
-                } else if full {
-                    out.push_str(&format!(
-                        "[{}#{}] ({}){} — {}\n",
-                        m.kind,
-                        short_id(&m.id),
-                        m.project_id,
-                        tags_part,
-                        m.content
-                    ));
-                } else {
-                    let mut snip: String = m.content.chars().take(260).collect();
-                    if snip.chars().count() < m.content.chars().count() {
-                        snip.push('…');
-                    }
-                    out.push_str(&format!(
-                        "[{}#{}] ({}){} — {}\n",
-                        m.kind,
-                        short_id(&m.id),
-                        m.project_id,
-                        tags_part,
-                        snip
-                    ));
-                }
-            }
-            stats::emit_stdout(&out);
+            let cap = render_search(
+                query,
+                mode_str,
+                project_only,
+                project,
+                abs_cwd,
+                kind,
+                tag,
+                include_inactive,
+                brief,
+                full,
+                limit,
+                json,
+            )?;
+            emit_captured(cap);
         }
         Commands::Show { id, json } => {
             let db = Database::open_read_only_default().map_err(|e| e.to_string())?;
