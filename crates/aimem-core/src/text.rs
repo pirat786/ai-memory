@@ -78,7 +78,7 @@ pub(crate) fn damerau_levenshtein(a: &str, b: &str, max_dist: usize) -> Option<u
 }
 
 /// Pure digits, empty strings, and 1-char tokens add noise in multi-term relaxed matching.
-pub(crate) fn is_noise_token(tok: &str) -> bool {
+pub fn is_noise_token(tok: &str) -> bool {
     let trimmed = tok.trim();
     if trimmed.is_empty() || trimmed.chars().count() < 2 {
         return true;

@@ -569,6 +569,12 @@ fn command_telemetry_meta(cmd: &Commands) -> (&'static str, String, Option<Strin
         Commands::Release { .. } => ("release.readiness", String::new(), None, true),
         Commands::Memory { action } => match action {
             assistant::Action::Audit { .. } => ("memory.audit", String::new(), None, true),
+            assistant::Action::Verify { .. } => ("memory.verify", String::new(), None, true),
+            assistant::Action::Conflicts { .. } => ("memory.conflicts", String::new(), None, true),
+            assistant::Action::Consolidate { .. } => ("memory.consolidate", String::new(), None, true),
+            assistant::Action::History { id, .. } => ("memory.history", id.clone(), None, true),
+            assistant::Action::Bind { id, .. } => ("memory.bind", id.clone(), None, true),
+            assistant::Action::Suggest { .. } => ("memory.suggest", String::new(), None, true),
             assistant::Action::LinkTest { .. } => ("memory.link-test", String::new(), None, true),
             assistant::Action::Feedback { .. } => ("memory.feedback", String::new(), None, true),
             assistant::Action::Stats => ("memory.stats", String::new(), None, true),

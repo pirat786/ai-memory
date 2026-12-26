@@ -1000,3 +1000,37 @@ fn stage5_architecture_trace_impact_explain_and_dependencies_cli() {
     let deps = repo.json(&["code", "dependencies", "frontend/orders.ts", "--json"]);
     assert!(!deps["api_links"].as_array().unwrap().is_empty(), "{deps}");
 }
+
+#[test]
+fn stage6_memory_verify_conflicts_consolidate_history_bind_and_suggest() {
+    let repo = Repo::new();
+    repo.write("app.py", "def calculate_tax():\n    return 1\n");
+    repo.commit();
+
+    // Conflicts (near-overlap opposite polarity)
+    let _ = repo.ok(&["add", "Always enable automatic cache invalidation on writes", "--kind", "decision"]);
+    let _ = repo.ok(&["add", "Never enable automatic cache invalidation on writes", "--kind", "decision"]);
+    let conf = repo.json(&["memory", "conflicts", "--json"]);
+    assert!(!conf["conflicts"].as_array().unwrap().is_empty(), "{conf}");
+
+    // Consolidate dry-run and apply
+    let _ = repo.ok(&["add", "Database migrations must run idempotently during server startup", "--kind", "arch"]);
+    let _ = repo.ok(&["add", "Database migrations must always run idempotently during server startup", "--kind", "arch"]);
+    let dry = repo.json(&["memory", "consolidate", "--json"]);
+    assert!(!dry["clusters"].as_array().unwrap().is_empty(), "{dry}");
+    let applied = repo.json(&["memory", "consolidate", "--apply", "--json"]);
+    assert_eq!(applied["applied"], true, "{applied}");
+    let keep_id = applied["clusters"][0]["keep"].as_str().unwrap().to_string();
+    let hist = repo.json(&["memory", "history", &keep_id, "--json"]);
+    assert!(!hist["supersedes"].as_array().unwrap().is_empty(), "{hist}");
+
+    // Bind & verify
+    let _ = repo.ok(&["memory", "bind", &keep_id, "--symbol", "app.py::calculate_tax"]);
+    let ver = repo.json(&["memory", "verify", "--json"]);
+    assert!(ver["checked"].as_u64().unwrap() >= 1, "{ver}");
+
+    // Suggest after change
+    repo.write("app.py", "def calculate_tax():\n    return 2\n");
+    let sug = repo.json(&["memory", "suggest", "--json"]);
+    assert!(sug["suggestions"].as_array().unwrap().len() >= 1, "{sug}");
+}

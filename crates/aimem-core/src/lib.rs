@@ -8,4 +8,4 @@ pub mod rules;
 pub mod semantic;
 pub mod sync;
 pub mod telemetry;
-pub(crate) mod text;
+pub mod text;
