@@ -908,6 +908,23 @@ fn send_raw(info: &DaemonInfo, op: &DaemonOp) -> Option<Result<DaemonResponse, S
     Some(Ok(resp))
 }
 
+/// Attempt to satisfy an operation via the running daemon and return its stdout directly.
+pub(crate) fn try_call_raw(op: &DaemonOp) -> Option<Result<String, String>> {
+    if is_disabled() {
+        return None;
+    }
+    let info = load_info()?;
+    let resp = match send_raw(&info, op)? {
+        Ok(r) => r,
+        Err(_) => return None,
+    };
+    if !resp.ok {
+        return Some(Err(resp.error.unwrap_or_else(|| "Daemon error".into())));
+    }
+    telemetry::record_cache(CacheKind::DaemonQuery, resp.cache_hit);
+    Some(Ok(resp.stdout))
+}
+
 /// Attempt to satisfy a CLI operation via the running daemon.
 /// Returns `None` when disabled or unavailable so the caller falls back cleanly.
 pub(crate) fn try_call(op: DaemonOp) -> Option<Result<(), String>> {

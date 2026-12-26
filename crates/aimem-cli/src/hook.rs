@@ -190,6 +190,25 @@ fn run_inner(platform: HookPlatform, cwd_override: Option<&std::path::Path>) -> 
                     out = candidate;
                 }
             }
+        }
+        if let Ok(handoffs) = aimem_core::telemetry::list_handoffs(pid, false) {
+            if !handoffs.is_empty() {
+                let mut h_lines = vec!["## Pending Handoffs".to_string()];
+                for h in handoffs.iter().take(2) {
+                    h_lines.push(format!("- [{}#{}] {}", h.status, h.id, h.title));
+                }
+                let block = h_lines.join("\n");
+                if crate::tokens::count(&out) + crate::tokens::count(&block) + 2
+                    <= crate::tokens::DEFAULT_CONTEXT + 60
+                {
+                    if !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    out.push('\n');
+                    out.push_str(&block);
+                    out.push('\n');
+                }
+            }
         } else if pid != "global"
             && detected.root_path.is_dir()
             && (detected.root_path.join(".git").exists()

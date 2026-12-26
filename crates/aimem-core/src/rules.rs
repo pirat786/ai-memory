@@ -275,6 +275,79 @@ pub fn install_codex_rules() -> std::io::Result<PathBuf> {
     Ok(path)
 }
 
+pub fn upsert_mcp_json(path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut root: serde_json::Value = match std::fs::read_to_string(path) {
+        Ok(raw) if !raw.trim().is_empty() => serde_json::from_str(&raw)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?,
+        _ => serde_json::json!({}),
+    };
+    let obj = root.as_object_mut().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "MCP config root must be a JSON object",
+        )
+    })?;
+    let servers = obj
+        .entry("mcpServers")
+        .or_insert_with(|| serde_json::json!({}));
+    let servers_obj = servers.as_object_mut().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "mcpServers must be a JSON object",
+        )
+    })?;
+    servers_obj
+        .entry("aimem")
+        .or_insert_with(|| serde_json::json!({ "command": "aimem", "args": ["mcp"] }));
+    write_json_atomic(path, &root)
+}
+
+pub fn upsert_codex_mcp_toml(path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let existing = std::fs::read_to_string(path).unwrap_or_default();
+    if existing.contains("[mcp_servers.aimem]") {
+        return Ok(());
+    }
+    let block = "[mcp_servers.aimem]\ncommand = \"aimem\"\nargs = [\"mcp\"]\n";
+    let trimmed = existing.trim_end();
+    let next = if trimmed.is_empty() {
+        block.to_string()
+    } else {
+        format!("{trimmed}\n\n{block}")
+    };
+    std::fs::write(path, next)
+}
+
+pub fn install_mcp_configs_selective(include_all: bool) -> std::io::Result<Vec<PathBuf>> {
+    let home = home_dir();
+    let mut updated = Vec::new();
+    let json_targets = [
+        (home.join(".cursor"), home.join(".cursor").join("mcp.json")),
+        (home.join(".claude"), home.join(".claude.json")),
+        (
+            home.join(".gemini").join("antigravity"),
+            home.join(".gemini").join("antigravity").join("mcp_config.json"),
+        ),
+    ];
+    for (dir, cfg) in json_targets {
+        if include_all || dir.exists() {
+            upsert_mcp_json(&cfg)?;
+            updated.push(cfg);
+        }
+    }
+    if include_all || home.join(".codex").exists() {
+        let cfg = home.join(".codex").join("config.toml");
+        upsert_codex_mcp_toml(&cfg)?;
+        updated.push(cfg);
+    }
+    Ok(updated)
+}
+
 fn write_json_atomic(path: &Path, root: &serde_json::Value) -> std::io::Result<()> {
     let formatted = serde_json::to_string_pretty(root)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -523,6 +596,38 @@ mod tests {
         upsert_claude_settings(&file).unwrap();
         let second = std::fs::read_to_string(&file).unwrap();
         assert_eq!(first, second);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upsert_mcp_configs_are_idempotent_and_preserve_siblings() {
+        let dir = std::env::temp_dir().join(format!("aimem_mcp_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let json_path = dir.join("mcp.json");
+        std::fs::write(
+            &json_path,
+            r#"{"mcpServers":{"other":{"command":"node","args":["s.js"]}},"custom":true}"#,
+        )
+        .unwrap();
+        upsert_mcp_json(&json_path).unwrap();
+        let first = std::fs::read_to_string(&json_path).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&first).unwrap();
+        assert_eq!(parsed["custom"], true);
+        assert_eq!(parsed["mcpServers"]["other"]["command"], "node");
+        assert_eq!(parsed["mcpServers"]["aimem"]["command"], "aimem");
+        upsert_mcp_json(&json_path).unwrap();
+        assert_eq!(first, std::fs::read_to_string(&json_path).unwrap());
+
+        let toml_path = dir.join("config.toml");
+        std::fs::write(&toml_path, "model = \"o3\"\n").unwrap();
+        upsert_codex_mcp_toml(&toml_path).unwrap();
+        let first_toml = std::fs::read_to_string(&toml_path).unwrap();
+        assert!(first_toml.contains("model = \"o3\""));
+        assert!(first_toml.contains("[mcp_servers.aimem]"));
+        upsert_codex_mcp_toml(&toml_path).unwrap();
+        assert_eq!(first_toml, std::fs::read_to_string(&toml_path).unwrap());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

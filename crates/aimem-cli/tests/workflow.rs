@@ -1085,3 +1085,86 @@ fn stage7_checks_detect_diagnose_diff_and_enriched_readiness() {
     assert!(ready.get("manual_review_files").is_some(), "{ready}");
     assert_eq!(ready["local_ready"], false, "{ready}");
 }
+
+#[test]
+fn stage8_mcp_server_handoff_session_reads_and_dedup() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let repo = Repo::new();
+    repo.write("src/app.py", "def run_job():\n    return 1\n");
+    repo.commit();
+
+    // CLI handoff lifecycle
+    let saved_h = repo.json(&[
+        "handoff",
+        "save",
+        "Finish retry logic",
+        "--summary",
+        "Added backoff stub",
+        "--next-steps",
+        "Wire unit tests",
+        "--files",
+        "src/app.py",
+        "--agent",
+        "cursor",
+    ]);
+    let hid = saved_h["id"].as_str().unwrap().to_string();
+    let listed = repo.json(&["handoff", "list", "--json"]);
+    assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
+    let _ = repo.ok(&["handoff", "claim", &hid, "--agent", "claude"]);
+    let _ = repo.ok(&["handoff", "done", &hid]);
+    assert!(repo.json(&["handoff", "list", "--json"]).as_array().unwrap().is_empty());
+
+    // CLI session read tracking
+    let _ = repo.ok(&["session", "mark-read", "src/app.py", "--session", "s8"]);
+    let reads = repo.json(&["session", "reads", "--session", "s8", "--json"]);
+    assert!(reads["files"].get("src/app.py").is_some(), "{reads}");
+    let _ = repo.ok(&["session", "reset", "--session", "s8"]);
+    let reads_after = repo.json(&["session", "reads", "--session", "s8", "--json"]);
+    assert!(reads_after["files"].as_object().unwrap().is_empty(), "{reads_after}");
+
+    // Stdio MCP server round-trip + repeat-query dedup
+    let mut child = Command::new(env!("CARGO_BIN_EXE_aimem"))
+        .current_dir(repo.root())
+        .env("AIMEM_DATA_DIR", repo.0.join("data"))
+        .env_remove("AIMEM_INBOX_DIR")
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let cwd = repo.root().to_string_lossy().to_string();
+    let msgs = [
+        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}),
+        serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+        serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"aimem_add","arguments":{"content":"MCP smoke fact alpha","kind":"decision","cwd":cwd}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"aimem_search","arguments":{"query":"MCP smoke fact alpha","project_only":true,"cwd":cwd}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"aimem_search","arguments":{"query":"MCP smoke fact alpha","project_only":true,"cwd":cwd}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"aimem_handoff","arguments":{"action":"save","title":"MCP handoff","agent":"codex","cwd":cwd}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"aimem_code_architecture","arguments":{"cwd":cwd}}}),
+    ];
+    for m in msgs {
+        writeln!(stdin, "{m}").unwrap();
+    }
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{:?}", String::from_utf8_lossy(&out.stderr));
+    let lines: Vec<serde_json::Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).expect(l))
+        .collect();
+    assert_eq!(lines.len(), 7, "expected 7 responses (notification skipped): {lines:?}");
+    let tool_names: Vec<&str> = lines[1]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(tool_names.contains(&"aimem_task") && tool_names.contains(&"aimem_handoff") && tool_names.contains(&"aimem_code_architecture"));
+    assert!(lines[3]["result"]["content"][0]["text"].as_str().unwrap().contains("MCP smoke fact alpha"));
+    assert!(lines[4]["result"]["content"][0]["text"].as_str().unwrap().contains("[dedup:"));
+    assert!(lines[6]["result"]["content"][0]["text"].as_str().unwrap().contains("Architecture:"));
+}

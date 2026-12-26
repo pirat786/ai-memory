@@ -233,7 +233,30 @@ fn open_db(path: &Path) -> Result<Connection, rusqlite::Error> {
              delivered_at TEXT NOT NULL,
              PRIMARY KEY (session_key, project_id, memory_id)
          );
-         CREATE INDEX IF NOT EXISTS idx_session_seen_delivered ON session_seen(delivered_at);",
+         CREATE INDEX IF NOT EXISTS idx_session_seen_delivered ON session_seen(delivered_at);
+         CREATE TABLE IF NOT EXISTS handoffs (
+             id TEXT PRIMARY KEY,
+             project_id TEXT NOT NULL,
+             title TEXT NOT NULL,
+             summary TEXT NOT NULL,
+             next_steps TEXT NOT NULL DEFAULT '',
+             files_json TEXT NOT NULL DEFAULT '[]',
+             status TEXT NOT NULL DEFAULT 'open',
+             from_agent TEXT NOT NULL DEFAULT '',
+             claimed_by TEXT NOT NULL DEFAULT '',
+             created_at TEXT NOT NULL,
+             updated_at TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_handoffs_project_status ON handoffs(project_id, status, updated_at);
+         CREATE TABLE IF NOT EXISTS session_reads (
+             session_key TEXT NOT NULL,
+             project_id TEXT NOT NULL,
+             file_path TEXT NOT NULL,
+             file_stamp TEXT NOT NULL,
+             read_at TEXT NOT NULL,
+             PRIMARY KEY (session_key, project_id, file_path)
+         );
+         CREATE INDEX IF NOT EXISTS idx_session_reads_at ON session_reads(read_at);",
     )?;
     Ok(conn)
 }
@@ -597,6 +620,239 @@ pub fn reset_session_at(
     Ok(deleted)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Handoff {
+    pub id: String,
+    pub project_id: String,
+    pub title: String,
+    pub summary: String,
+    pub next_steps: String,
+    pub files: Vec<String>,
+    pub status: String,
+    pub from_agent: String,
+    pub claimed_by: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn save_handoff(
+    project_id: &str,
+    title: &str,
+    summary: &str,
+    next_steps: &str,
+    files: &[String],
+    from_agent: &str,
+) -> Result<Handoff, rusqlite::Error> {
+    save_handoff_at(
+        &telemetry_db_path(),
+        project_id,
+        title,
+        summary,
+        next_steps,
+        files,
+        from_agent,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn save_handoff_at(
+    path: &Path,
+    project_id: &str,
+    title: &str,
+    summary: &str,
+    next_steps: &str,
+    files: &[String],
+    from_agent: &str,
+) -> Result<Handoff, rusqlite::Error> {
+    let conn = open_db(path)?;
+    let now = Utc::now().to_rfc3339();
+    let id = uuid::Uuid::new_v4().to_string().chars().take(8).collect::<String>();
+    let files_json = serde_json::to_string(files).unwrap_or_else(|_| "[]".into());
+    conn.execute(
+        "INSERT INTO handoffs(id, project_id, title, summary, next_steps, files_json, status, from_agent, claimed_by, created_at, updated_at)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, 'open', ?7, '', ?8, ?8)",
+        params![id, project_id, title, summary, next_steps, files_json, from_agent, now],
+    )?;
+    Ok(Handoff {
+        id,
+        project_id: project_id.into(),
+        title: title.into(),
+        summary: summary.into(),
+        next_steps: next_steps.into(),
+        files: files.to_vec(),
+        status: "open".into(),
+        from_agent: from_agent.into(),
+        claimed_by: String::new(),
+        created_at: now.clone(),
+        updated_at: now,
+    })
+}
+
+pub fn list_handoffs(project_id: &str, include_done: bool) -> Result<Vec<Handoff>, rusqlite::Error> {
+    list_handoffs_at(&telemetry_db_path(), project_id, include_done)
+}
+
+pub fn list_handoffs_at(
+    path: &Path,
+    project_id: &str,
+    include_done: bool,
+) -> Result<Vec<Handoff>, rusqlite::Error> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let conn = open_db(path)?;
+    let sql = if include_done {
+        "SELECT id, project_id, title, summary, next_steps, files_json, status, from_agent, claimed_by, created_at, updated_at
+         FROM handoffs WHERE project_id = ?1 ORDER BY updated_at DESC LIMIT 50"
+    } else {
+        "SELECT id, project_id, title, summary, next_steps, files_json, status, from_agent, claimed_by, created_at, updated_at
+         FROM handoffs WHERE project_id = ?1 AND status != 'done' ORDER BY updated_at DESC LIMIT 50"
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map([project_id], |r| {
+        let files_json: String = r.get(5)?;
+        let files: Vec<String> = serde_json::from_str(&files_json).unwrap_or_default();
+        Ok(Handoff {
+            id: r.get(0)?,
+            project_id: r.get(1)?,
+            title: r.get(2)?,
+            summary: r.get(3)?,
+            next_steps: r.get(4)?,
+            files,
+            status: r.get(6)?,
+            from_agent: r.get(7)?,
+            claimed_by: r.get(8)?,
+            created_at: r.get(9)?,
+            updated_at: r.get(10)?,
+        })
+    })?;
+    rows.collect()
+}
+
+pub fn claim_handoff(id_or_prefix: &str, agent: &str) -> Result<bool, rusqlite::Error> {
+    claim_handoff_at(&telemetry_db_path(), id_or_prefix, agent)
+}
+
+pub fn claim_handoff_at(path: &Path, id_or_prefix: &str, agent: &str) -> Result<bool, rusqlite::Error> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    let conn = open_db(path)?;
+    let now = Utc::now().to_rfc3339();
+    let updated = conn.execute(
+        "UPDATE handoffs SET status='claimed', claimed_by=?1, updated_at=?2 WHERE id LIKE (?3 || '%')",
+        params![agent, now, id_or_prefix],
+    )?;
+    Ok(updated > 0)
+}
+
+pub fn complete_handoff(id_or_prefix: &str) -> Result<bool, rusqlite::Error> {
+    complete_handoff_at(&telemetry_db_path(), id_or_prefix)
+}
+
+pub fn complete_handoff_at(path: &Path, id_or_prefix: &str) -> Result<bool, rusqlite::Error> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    let conn = open_db(path)?;
+    let now = Utc::now().to_rfc3339();
+    let updated = conn.execute(
+        "UPDATE handoffs SET status='done', updated_at=?1 WHERE id LIKE (?2 || '%')",
+        params![now, id_or_prefix],
+    )?;
+    Ok(updated > 0)
+}
+
+pub fn record_file_read(
+    session_key: &str,
+    project_id: &str,
+    file_path: &str,
+    file_stamp: &str,
+) -> Result<(), rusqlite::Error> {
+    record_file_read_at(&telemetry_db_path(), session_key, project_id, file_path, file_stamp)
+}
+
+pub fn record_file_read_at(
+    path: &Path,
+    session_key: &str,
+    project_id: &str,
+    file_path: &str,
+    file_stamp: &str,
+) -> Result<(), rusqlite::Error> {
+    let conn = open_db(path)?;
+    let now = Utc::now();
+    let now_s = now.to_rfc3339();
+    let cutoff = (now - Duration::hours(12)).to_rfc3339();
+    conn.execute(
+        "INSERT INTO session_reads(session_key, project_id, file_path, file_stamp, read_at)
+         VALUES(?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(session_key, project_id, file_path)
+         DO UPDATE SET file_stamp=excluded.file_stamp, read_at=excluded.read_at",
+        params![session_key, project_id, file_path, file_stamp, now_s],
+    )?;
+    let _ = conn.execute("DELETE FROM session_reads WHERE read_at < ?1", params![cutoff]);
+    Ok(())
+}
+
+pub fn session_read_files(session_key: &str, project_id: &str) -> std::collections::HashMap<String, String> {
+    session_read_files_at(&telemetry_db_path(), session_key, project_id)
+}
+
+pub fn session_read_files_at(
+    path: &Path,
+    session_key: &str,
+    project_id: &str,
+) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    if !path.exists() {
+        return map;
+    }
+    let Ok(conn) = open_db(path) else {
+        return map;
+    };
+    let cutoff = (Utc::now() - Duration::hours(12)).to_rfc3339();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT file_path, file_stamp FROM session_reads
+         WHERE session_key = ?1 AND project_id = ?2 AND read_at >= ?3",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![session_key, project_id, cutoff], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        }) {
+            for row in rows.flatten() {
+                map.insert(row.0, row.1);
+            }
+        }
+    }
+    map
+}
+
+pub fn reset_session_reads(session_key: &str, project_id: Option<&str>) -> Result<usize, rusqlite::Error> {
+    reset_session_reads_at(&telemetry_db_path(), session_key, project_id)
+}
+
+pub fn reset_session_reads_at(
+    path: &Path,
+    session_key: &str,
+    project_id: Option<&str>,
+) -> Result<usize, rusqlite::Error> {
+    if !path.exists() {
+        return Ok(0);
+    }
+    let conn = open_db(path)?;
+    let deleted = match project_id {
+        Some(pid) => conn.execute(
+            "DELETE FROM session_reads WHERE session_key = ?1 AND project_id = ?2",
+            params![session_key, pid],
+        )?,
+        None => conn.execute(
+            "DELETE FROM session_reads WHERE session_key = ?1",
+            params![session_key],
+        )?,
+    };
+    Ok(deleted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -748,6 +1004,38 @@ mod tests {
         );
         assert_eq!(reset_session_at(&path, "s1", Some("p1")).unwrap(), 2);
         assert!(session_seen_map_at(&path, "s1", "p1").is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn handoffs_and_session_reads_roundtrip() {
+        let dir = temp_dir();
+        let path = dir.join("telemetry.db");
+        let h = save_handoff_at(
+            &path,
+            "proj",
+            "Finish auth refresh",
+            "Updated token parser",
+            "Run integration tests",
+            &["src/auth.rs".into()],
+            "cursor",
+        )
+        .unwrap();
+        assert_eq!(h.status, "open");
+        assert_eq!(list_handoffs_at(&path, "proj", false).unwrap().len(), 1);
+        assert!(claim_handoff_at(&path, &h.id, "claude").unwrap());
+        let claimed = list_handoffs_at(&path, "proj", false).unwrap();
+        assert_eq!(claimed[0].status, "claimed");
+        assert_eq!(claimed[0].claimed_by, "claude");
+        assert!(complete_handoff_at(&path, &h.id).unwrap());
+        assert!(list_handoffs_at(&path, "proj", false).unwrap().is_empty());
+        assert_eq!(list_handoffs_at(&path, "proj", true).unwrap().len(), 1);
+
+        record_file_read_at(&path, "sess", "proj", "src/auth.rs", "100:1").unwrap();
+        let reads = session_read_files_at(&path, "sess", "proj");
+        assert_eq!(reads.get("src/auth.rs").map(String::as_str), Some("100:1"));
+        assert_eq!(reset_session_reads_at(&path, "sess", Some("proj")).unwrap(), 1);
+        assert!(session_read_files_at(&path, "sess", "proj").is_empty());
         let _ = fs::remove_dir_all(dir);
     }
 }

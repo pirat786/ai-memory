@@ -5,6 +5,7 @@ mod checks;
 mod code;
 mod daemon;
 mod hook;
+mod mcp;
 mod stats;
 mod tokens;
 use aimem_core::context::{render_with_options, RenderMode, RenderOptions};
@@ -16,7 +17,10 @@ use aimem_core::inbox::{
     export_mirror, import_configured, load_mirror, InboxSettings, MemoryMirror, MIRROR_FILENAME,
 };
 use aimem_core::project::{detect_project, git_context_hints};
-use aimem_core::rules::{ensure_dir_in_path, home_dir, install_global_rules_selective, install_local_rules};
+use aimem_core::rules::{
+    ensure_dir_in_path, home_dir, install_global_rules_selective, install_local_rules,
+    install_mcp_configs_selective,
+};
 use aimem_core::sync::{authenticate_google, sync_with_drive};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::io::Read;
@@ -277,10 +281,25 @@ enum Commands {
         #[arg(long)]
         rm: Option<String>,
     },
-    /// Headless CLI-only setup: install binary to PATH, init DB, and configure agent rules/hooks
+    /// Run local stdio MCP server (shares core/daemon logic with CLI)
+    Mcp,
+    /// Save, list, claim, or complete unfinished task handoffs shared across agents
+    Handoff {
+        #[command(subcommand)]
+        action: HandoffAction,
+    },
+    /// Track files already read in the current agent session
+    Session {
+        #[command(subcommand)]
+        action: SessionAction,
+    },
+    /// Headless CLI-only setup: install binary to PATH, init DB, and configure agent rules/hooks/MCP
     Setup {
         #[arg(long)]
         all_rules: bool,
+        /// Skip registering the aimem MCP server in detected IDE/agent configs
+        #[arg(long)]
+        no_mcp: bool,
     },
     /// Install instructions and hooks into agent global/local configs
     InstallRules {
@@ -351,6 +370,59 @@ enum InboxAction {
 
 fn short_id(id: &str) -> &str {
     id.get(..8).unwrap_or(id)
+}
+
+#[derive(Subcommand)]
+enum HandoffAction {
+    /// Save an unfinished task handoff for the next agent or session
+    Save {
+        title: String,
+        #[arg(long, default_value = "")]
+        summary: String,
+        #[arg(long, default_value = "")]
+        next_steps: String,
+        #[arg(long)]
+        files: Vec<String>,
+        #[arg(long, default_value = "cli")]
+        agent: String,
+    },
+    /// List open/claimed (or all) handoffs for the current project
+    List {
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Claim an open handoff for the given agent
+    Claim {
+        id: String,
+        #[arg(long, default_value = "cli")]
+        agent: String,
+    },
+    /// Mark a handoff completed
+    Done { id: String },
+}
+
+#[derive(Subcommand)]
+enum SessionAction {
+    /// List files marked read in this session
+    Reads {
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Mark files as already read in this session
+    MarkRead {
+        files: Vec<String>,
+        #[arg(long)]
+        session: Option<String>,
+    },
+    /// Clear recorded read files for this session
+    Reset {
+        #[arg(long)]
+        session: Option<String>,
+    },
 }
 
 fn default_cli_bin_dir() -> PathBuf {
@@ -560,6 +632,9 @@ fn command_telemetry_meta(cmd: &Commands) -> (&'static str, String, Option<Strin
         Commands::Task { query, .. } => ("task", query.clone(), None, true),
         Commands::Stats(_) => ("stats", String::new(), None, false),
         Commands::Benchmark(_) => ("benchmark", String::new(), None, false),
+        Commands::Mcp => ("mcp", String::new(), None, false),
+        Commands::Handoff { .. } => ("handoff", String::new(), None, false),
+        Commands::Session { .. } => ("session", String::new(), None, false),
         Commands::Daemon { .. } => ("daemon", String::new(), None, false),
         Commands::Checks { action } => match action {
             checks::Action::Detect { .. } => ("checks.detect", String::new(), None, true),
@@ -1107,6 +1182,111 @@ fn context_mode_str(mode: ContextMode) -> &'static str {
 
 fn run(cmd: Commands) -> Result<(), String> {
     match cmd {
+        Commands::Mcp => mcp::serve()?,
+        Commands::Handoff { action } => {
+            let proj = detect_project(None);
+            match action {
+                HandoffAction::Save {
+                    title,
+                    summary,
+                    next_steps,
+                    files,
+                    agent,
+                } => {
+                    let h = aimem_core::telemetry::save_handoff(
+                        &proj.id,
+                        &title,
+                        &summary,
+                        &next_steps,
+                        &files,
+                        &agent,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    println!("{}", serde_json::to_string(&h).unwrap());
+                }
+                HandoffAction::List { all, json } => {
+                    let list = aimem_core::telemetry::list_handoffs(&proj.id, all)
+                        .map_err(|e| e.to_string())?;
+                    if json {
+                        println!("{}", serde_json::to_string(&list).unwrap());
+                    } else if list.is_empty() {
+                        println!("No pending handoffs.");
+                    } else {
+                        for h in list {
+                            println!(
+                                "[{}#{}] {} (from={} claimed={})",
+                                h.status, h.id, h.title, h.from_agent, h.claimed_by
+                            );
+                        }
+                    }
+                }
+                HandoffAction::Claim { id, agent } => {
+                    let ok = aimem_core::telemetry::claim_handoff(&id, &agent)
+                        .map_err(|e| e.to_string())?;
+                    if !ok {
+                        return Err(format!("Handoff not found: {id}"));
+                    }
+                    println!("Claimed {id} by {agent}");
+                }
+                HandoffAction::Done { id } => {
+                    let ok = aimem_core::telemetry::complete_handoff(&id)
+                        .map_err(|e| e.to_string())?;
+                    if !ok {
+                        return Err(format!("Handoff not found: {id}"));
+                    }
+                    println!("Completed {id}");
+                }
+            }
+        }
+        Commands::Session { action } => {
+            let proj = detect_project(None);
+            let sess_key = |opt: Option<String>| {
+                opt.filter(|s| !s.trim().is_empty())
+                    .or_else(|| std::env::var("AIMEM_SESSION_ID").ok().filter(|s| !s.is_empty()))
+                    .unwrap_or_else(|| "default".into())
+            };
+            match action {
+                SessionAction::Reads { session, json } => {
+                    let key = sess_key(session);
+                    let map = aimem_core::telemetry::session_read_files(&key, &proj.id);
+                    if json {
+                        println!("{}", serde_json::json!({ "session": key, "files": map }));
+                    } else if map.is_empty() {
+                        println!("No files recorded as read for session '{key}'.");
+                    } else {
+                        for f in map.keys() {
+                            println!("{f}");
+                        }
+                    }
+                }
+                SessionAction::MarkRead { files, session } => {
+                    let key = sess_key(session);
+                    for f in &files {
+                        let st = match std::fs::metadata(proj.root_path.join(f)) {
+                            Ok(m) => {
+                                let ns = m
+                                    .modified()
+                                    .ok()
+                                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                    .map(|d| d.as_nanos())
+                                    .unwrap_or(0);
+                                format!("{}:{ns}", m.len())
+                            }
+                            Err(_) => "-".into(),
+                        };
+                        aimem_core::telemetry::record_file_read(&key, &proj.id, f, &st)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    println!("Marked {} file(s) as read for session '{key}'.", files.len());
+                }
+                SessionAction::Reset { session } => {
+                    let key = sess_key(session);
+                    let n = aimem_core::telemetry::reset_session_reads(&key, Some(&proj.id))
+                        .map_err(|e| e.to_string())?;
+                    println!("Cleared {n} read file record(s) for session '{key}'.");
+                }
+            }
+        }
         Commands::Daemon { action } => daemon::run(action)?,
         Commands::Stats(args) => stats::run(args)?,
         Commands::Benchmark(args) => benchmark::run(*args)?,
@@ -1579,7 +1759,7 @@ fn run(cmd: Commands) -> Result<(), String> {
                 }
             }
         }
-        Commands::Setup { all_rules } => {
+        Commands::Setup { all_rules, no_mcp } => {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             let bin_dir = default_cli_bin_dir();
             std::fs::create_dir_all(&bin_dir).map_err(|e| e.to_string())?;
@@ -1609,6 +1789,10 @@ fn run(cmd: Commands) -> Result<(), String> {
             let _ = Database::open_default().map_err(|e| e.to_string())?;
             let rules = install_global_rules_selective(all_rules).map_err(|e| e.to_string())?;
             println!("Configured {} agent rule/hook files.", rules.len());
+            if !no_mcp {
+                let mcps = install_mcp_configs_selective(all_rules).map_err(|e| e.to_string())?;
+                println!("Configured {} MCP server config files.", mcps.len());
+            }
             println!("Done. Open a new shell and run `aimem doctor` or `aimem status`.");
         }
         Commands::InstallRules { local, all } => {
