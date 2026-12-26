@@ -38,163 +38,18 @@ pub fn inactive(m: &Memory) -> bool {
     })
 }
 
-/// Built-in generic dev stems + minimal legacy compatibility aliases (kept for existing tests).
-/// Add domain-specific terms in `config.json` via `aimem alias --set <word>=<target>`.
-pub fn alias(word: &str) -> Option<&'static str> {
-    let w = word.trim().to_lowercase();
-    // Legacy compatibility aliases (prefer `aimem alias --set` for new domain terms)
-    let exact = match w.as_str() {
-        "остатки" | "остаток" | "остатков" | "запасы" | "запас" => Some("stock"),
-        "склад" | "склада" | "складе" | "инвентарь" | "инвентаризация" => Some("inventory"),
-        "компонент" | "компоненты" | "компонентов" | "компонента" => Some("component"),
-        "заказ" | "заказы" | "заказов" => Some("order"),
-        "товар" | "товары" => Some("product"),
-        "списание" | "списания" => Some("writeoff"),
-        "часовой пояс" | "часовые пояса" => Some("timezone"),
-        "переходы" => Some("navigation"),
-        "логи" => Some("log"),
-        "синк" => Some("sync"),
-        "вход" | "логин" => Some("auth"),
-        "бд" => Some("database"),
-        "билд" => Some("build"),
-        _ => None,
-    };
-    if exact.is_some() {
-        return exact;
-    }
-
-    const STEMS: &[(&str, &str)] = &[
-        ("ошибк", "error"),
-        ("синхрониз", "sync"),
-        ("авториз", "auth"),
-        ("аутентиф", "auth"),
-        ("настро", "settings"),
-        ("памят", "memory"),
-        ("поиск", "search"),
-        ("удал", "delete"),
-        ("сохран", "save"),
-        ("миграц", "migration"),
-        ("бэкап", "backup"),
-        ("резерв", "backup"),
-        ("пользоват", "user"),
-        ("разреш", "permission"),
-        ("прав", "permission"),
-        ("навигац", "navigation"),
-        ("логир", "log"),
-        ("тест", "test"),
-        ("сборк", "build"),
-        ("депло", "deploy"),
-        ("кеш", "cache"),
-        ("кэш", "cache"),
-        ("баз", "database"),
-        ("граф", "graph"),
-        ("хук", "hook"),
-        ("песочн", "sandbox"),
-        ("дубл", "duplicate"),
-        ("контекст", "context"),
-        ("конфиг", "config"),
-        ("ветк", "branch"),
-        ("файл", "file"),
-        ("индекс", "index"),
-        ("токен", "token"),
-        ("секрет", "secret"),
-        ("ключ", "key"),
-    ];
-    for (stem, target) in STEMS {
-        if w.starts_with(stem) {
-            return Some(target);
-        }
-    }
-    None
-}
-
+/// Only explicitly configured translations are shared between queries.
 pub fn expand_aliases(word: &str, custom: &HashMap<String, String>) -> Vec<String> {
     let lower = word.trim().to_lowercase();
-    let mut out = Vec::new();
-    if let Some(a) = alias(&lower) {
-        out.push(a.to_string());
-    }
-    if let Some(c) = custom.get(&lower) {
-        let c_low = c.trim().to_lowercase();
-        if !c_low.is_empty() && !out.contains(&c_low) {
-            out.push(c_low);
-        }
-    }
-    out
+    custom
+        .get(&lower)
+        .map(|value| value.trim().to_lowercase())
+        .filter(|value| !value.is_empty() && *value != lower)
+        .into_iter()
+        .collect()
 }
 
-fn is_stopword(w: &str) -> bool {
-    matches!(
-        w,
-        "a" | "an"
-            | "the"
-            | "and"
-            | "or"
-            | "for"
-            | "to"
-            | "of"
-            | "in"
-            | "on"
-            | "at"
-            | "by"
-            | "is"
-            | "are"
-            | "was"
-            | "were"
-            | "be"
-            | "how"
-            | "does"
-            | "do"
-            | "did"
-            | "what"
-            | "which"
-            | "where"
-            | "when"
-            | "why"
-            | "with"
-            | "from"
-            | "this"
-            | "that"
-            | "into"
-            | "about"
-            | "it"
-            | "as"
-            | "и"
-            | "в"
-            | "во"
-            | "на"
-            | "с"
-            | "со"
-            | "к"
-            | "по"
-            | "из"
-            | "у"
-            | "о"
-            | "об"
-            | "от"
-            | "до"
-            | "за"
-            | "не"
-            | "но"
-            | "а"
-            | "как"
-            | "для"
-            | "что"
-            | "это"
-            | "при"
-            | "или"
-            | "под"
-            | "над"
-            | "без"
-            | "про"
-            | "все"
-            | "тут"
-            | "ли"
-            | "же"
-    )
-}
-
-fn split_camel_and_snake(tok: &str) -> Vec<String> {
+pub(crate) fn split_camel_and_snake(tok: &str) -> Vec<String> {
     let mut parts = Vec::new();
     for seg in tok.split('_').filter(|s| !s.is_empty()) {
         let mut cur = String::new();
@@ -216,45 +71,30 @@ fn split_camel_and_snake(tok: &str) -> Vec<String> {
 }
 
 pub fn tokenize_query(raw: &str) -> Vec<String> {
-    let mut pre = raw.trim().to_lowercase();
-    if pre.is_empty() {
-        return Vec::new();
-    }
-    let mut multi_tokens = Vec::new();
-    for (phrase, mapped) in [
-        ("часовой пояс", "timezone"),
-        ("часовые пояса", "timezone"),
-    ] {
-        if pre.contains(phrase) {
-            pre = pre.replace(phrase, " ");
-            multi_tokens.push(mapped.to_string());
-        }
-    }
+    tokenize_with_aliases(raw, &HashMap::new())
+}
 
-    let mut raw_tokens = Vec::new();
-    for chunk in pre.split(|c: char| !c.is_alphanumeric() && c != '_') {
-        if chunk.is_empty() {
-            continue;
+pub(crate) fn tokenize_with_aliases(raw: &str, custom: &HashMap<String, String>) -> Vec<String> {
+    let mut all_tokens = Vec::new();
+    if custom.keys().any(|key| key.contains(' ')) {
+        let words: Vec<_> = raw
+            .split(|ch: char| !ch.is_alphanumeric() && ch != '_')
+            .filter(|word| !word.is_empty())
+            .map(str::to_lowercase)
+            .collect();
+        for phrase in custom.keys().filter(|key| key.contains(' ')) {
+            let parts: Vec<_> = phrase.split_whitespace().collect();
+            if parts.len() > 1 && words.windows(parts.len()).any(|window| window == parts) {
+                all_tokens.push(phrase.clone());
+            }
         }
-        let lower = chunk.to_lowercase();
-        raw_tokens.push(lower.clone());
-        // Preserve original casing from `raw` by scanning raw? Already lowercased in `pre`,
-        // so camelCase splitting must inspect the original `raw` chunks as well.
-        let _ = lower;
+        all_tokens.sort();
     }
-
-    // Re-scan original `raw` for camelCase identifiers before lowercasing.
-    let mut all_tokens = multi_tokens;
     for chunk in raw.split(|c: char| !c.is_alphanumeric() && c != '_') {
         if chunk.is_empty() {
             continue;
         }
         let lower = chunk.to_lowercase();
-        if lower == "часовой" || lower == "пояс" || lower == "часовые" || lower == "пояса" {
-            if all_tokens.iter().any(|t| t == "timezone") {
-                continue;
-            }
-        }
         if lower.chars().count() <= 40 && !all_tokens.contains(&lower) {
             all_tokens.push(lower.clone());
         }
@@ -267,7 +107,7 @@ pub fn tokenize_query(raw: &str) -> Vec<String> {
 
     let filtered: Vec<String> = all_tokens
         .iter()
-        .filter(|t| !is_stopword(t) && t.chars().count() >= 2)
+        .filter(|t| t.chars().count() >= 2)
         .cloned()
         .collect();
     let mut out = if filtered.is_empty() {
@@ -449,12 +289,14 @@ pub fn rank_with_hints(
     git_hints: &[String],
     current_branch: Option<&str>,
 ) {
-    let tokens = tokenize_query(query);
     let custom = crate::db::load_config().aliases;
+    let tokens = tokenize_with_aliases(query, &custom);
+    let mut semantic = crate::semantic::Query::new(query);
     items.sort_by_cached_key(|m| {
         let (score, hits) =
             score_memory_with_aliases(m, query, &tokens, git_hints, current_branch, &custom);
-        Reverse((score, hits))
+        let bonus = semantic.as_mut().map_or(0, |model| model.memory_score(m));
+        Reverse((score + bonus, hits))
     });
 }
 
@@ -529,11 +371,25 @@ pub fn render_with_options(
     out.rendered = out.rendered.chars().take(cap).collect();
     out.used_chars = out.rendered.chars().count();
 
-    let tokens = tokenize_query(query);
     let custom_aliases = crate::db::load_config().aliases;
+    let tokens = tokenize_with_aliases(query, &custom_aliases);
     let q_non_empty = !query.trim().is_empty();
-    rank_with_hints(&mut local, query, &opts.git_hints, opts.current_branch.as_deref());
-    rank_with_hints(&mut global, query, &opts.git_hints, opts.current_branch.as_deref());
+    let mut semantic = opts
+        .strict_query
+        .then(|| crate::semantic::Query::new(query))
+        .flatten();
+    rank_with_hints(
+        &mut local,
+        query,
+        &opts.git_hints,
+        opts.current_branch.as_deref(),
+    );
+    rank_with_hints(
+        &mut global,
+        query,
+        &opts.git_hints,
+        opts.current_branch.as_deref(),
+    );
 
     let project_need = local
         .iter()
@@ -643,7 +499,14 @@ pub fn render_with_options(
             let identity = (&m.project_id, &m.kind, &m.tags, &m.content);
             let reason = if inactive(m) {
                 "inactive"
-            } else if opts.strict_query && q_non_empty && q_hits == 0 && !is_pinned {
+            } else if opts.strict_query
+                && q_non_empty
+                && q_hits == 0
+                && !is_pinned
+                && !semantic
+                    .as_mut()
+                    .is_some_and(|model| model.memory_score(m) > 0)
+            {
                 "irrelevant"
             } else if opts.mode != RenderMode::Full && seen.contains(&identity) {
                 "duplicate"
@@ -664,7 +527,9 @@ pub fn render_with_options(
                 if included == 0 {
                     out.rendered.push_str(header);
                 }
+                let start = out.rendered.len();
                 out.rendered.push_str(&line);
+                out.records.push((is_global, start..out.rendered.len()));
                 seen.insert(identity);
                 reserved += if opts.mode == RenderMode::Full {
                     full_chars + header_len

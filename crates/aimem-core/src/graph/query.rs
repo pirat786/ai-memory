@@ -28,7 +28,12 @@ fn parse_query(query: &str) -> Result<(String, Option<String>, bool)> {
         return Err(fail("Invalid query"));
     }
     let trimmed = query.trim();
-    let trimmed = crate::context::alias(trimmed).unwrap_or(trimmed);
+    let config = crate::db::load_config();
+    let trimmed = config
+        .aliases
+        .get(&trimmed.to_lowercase())
+        .map(String::as_str)
+        .unwrap_or(trimmed);
     let is_path = trimmed.contains('/')
         || trimmed.contains('\\')
         || [
@@ -399,7 +404,9 @@ pub fn lookup(
         current_id.to_owned()
     };
     if let Ok(Some(stats)) = status(&id) {
-        if target.canonicalize().ok().as_deref() == Some(Path::new(&stats.root)) {
+        if target.canonicalize().ok().as_deref() == Some(Path::new(&stats.root))
+            && ensure_indexed(&target, &id).is_ok()
+        {
             if let Ok(v) = view(&id, &key, 6, 0) {
                 let text = if locations_current(&target, &id, &v).unwrap_or(false) {
                     render(&v, true)
@@ -493,9 +500,12 @@ pub struct ProjectTree {
     pub files: Vec<TreeFile>,
 }
 
-fn is_test_path(path: &str) -> bool {
+pub(super) fn is_test_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
-    lower.contains("/test")
+    lower.starts_with("tests.")
+        || lower.starts_with("spec/")
+        || lower.contains("/spec/")
+        || lower.contains("/test")
         || lower.contains("/tests/")
         || lower.contains("__tests__")
         || lower.contains("_test.")
@@ -528,156 +538,12 @@ pub(super) fn lang_family(path: &str) -> &'static str {
     }
 }
 
-pub(super) fn is_generic_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "get"
-            | "set"
-            | "str"
-            | "int"
-            | "bool"
-            | "len"
-            | "new"
-            | "run"
-            | "main"
-            | "init"
-            | "default"
-            | "clone"
-            | "from"
-            | "into"
-            | "as_ref"
-            | "unwrap"
-            | "expect"
-            | "ok"
-            | "err"
-            | "some"
-            | "none"
-            | "map"
-            | "filter"
-            | "reduce"
-            | "find"
-            | "push"
-            | "pop"
-            | "join"
-            | "split"
-            | "trim"
-            | "strip"
-            | "replace"
-            | "format"
-            | "parse"
-            | "read"
-            | "write"
-            | "open"
-            | "close"
-            | "send"
-            | "recv"
-            | "start"
-            | "stop"
-            | "reset"
-            | "clear"
-            | "delete"
-            | "remove"
-            | "insert"
-            | "update"
-            | "create"
-            | "add"
-            | "append"
-            | "extend"
-            | "keys"
-            | "values"
-            | "items"
-            | "count"
-            | "size"
-            | "empty"
-            | "next"
-            | "prev"
-            | "first"
-            | "last"
-            | "sort"
-            | "copy"
-            | "move"
-            | "check"
-            | "test"
-            | "call"
-            | "apply"
-            | "bind"
-            | "exec"
-            | "execute"
-            | "query"
-            | "fetch"
-            | "load"
-            | "save"
-            | "dump"
-            | "dumps"
-            | "loads"
-            | "json"
-            | "text"
-            | "data"
-            | "value"
-            | "name"
-            | "type"
-            | "kind"
-            | "id"
-            | "key"
-            | "index"
-            | "list"
-            | "dict"
-            | "array"
-            | "object"
-            | "string"
-            | "number"
-            | "error"
-            | "warn"
-            | "info"
-            | "debug"
-            | "log"
-            | "print"
-            | "println"
-            | "printf"
-            | "render"
-            | "setup"
-            | "upgrade"
-            | "downgrade"
-            | "to_string"
-            | "tostring"
-            | "valueof"
-            | "equals"
-            | "hashcode"
-            | "has"
-            | "includes"
-            | "contains"
-            | "startswith"
-            | "endswith"
-            | "match"
-            | "search"
-            | "sub"
-            | "slice"
-            | "concat"
-            | "flat"
-            | "foreach"
-            | "then"
-            | "catch"
-            | "finally"
-            | "resolve"
-            | "reject"
-            | "emit"
-            | "on"
-            | "off"
-            | "once"
-            | "select"
-            | "where"
-            | "order"
-            | "limit"
-            | "offset"
-            | "group"
-            | "commit"
-            | "rollback"
-            | "flush"
-            | "sync"
-            | "wait"
-            | "sleep"
-    )
+/// Bare calls cannot disambiguate symbols defined in multiple files.
+pub(super) fn ambiguous_names(c: &Connection) -> Result<HashSet<String>> {
+    let mut statement =
+        c.prepare("SELECT lower(name) FROM nodes GROUP BY name HAVING count(DISTINCT file)>1")?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 fn module_key(path: &str) -> String {
@@ -717,6 +583,15 @@ pub fn tree(id: &str) -> Result<ProjectTree> {
 }
 
 pub(super) fn build_tree(c: &Connection) -> Result<ProjectTree> {
+    let ambiguous = ambiguous_names(c)?;
+    let mut external = HashSet::new();
+    let mut statement=c.prepare("SELECT DISTINCT lower(dst),path FROM calls JOIN files ON calls.file=files.id WHERE NOT EXISTS (SELECT 1 FROM nodes WHERE nodes.file=calls.file AND nodes.name=calls.dst)")?;
+    for row in statement.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })? {
+        let (name, path) = row?;
+        external.insert((name, lang_family(&path)));
+    }
     let mut incoming_map: HashMap<(String, &'static str), usize> = HashMap::new();
     {
         let mut stmt = c.prepare(
@@ -833,12 +708,12 @@ pub(super) fn build_tree(c: &Connection) -> Result<ProjectTree> {
                     .or_insert((true, mod_name));
             }
 
-            if name.len() < 3 || test || migration || is_generic_name(&name) {
+            if test || migration || ambiguous.contains(&key.0) {
                 continue;
             }
             let incoming = incoming_map.get(&key).copied().unwrap_or(0);
             let outgoing = outgoing_map.get(&key).copied().unwrap_or(0);
-            if incoming + outgoing == 0 {
+            if outgoing == 0 && !external.contains(&key) {
                 continue;
             }
             let prio = kind_priority(&kind);
@@ -887,7 +762,7 @@ pub(super) fn build_tree(c: &Connection) -> Result<ProjectTree> {
         })?;
         for r in rows {
             let (src_path, dst_name, cnt) = r?;
-            if is_generic_name(&dst_name) {
+            if ambiguous.contains(&dst_name) {
                 continue;
             }
             let dst_key = (dst_name, lang_family(&src_path));
@@ -999,11 +874,12 @@ pub fn prompt_hints(
     let mut matched_files = Vec::new();
     let mut seen = HashSet::new();
 
+    let ambiguous = ambiguous_names(&tx).ok()?;
     for (kind, key) in refs {
         if lines.len() >= 3 {
             break;
         }
-        if kind != "file" && (key.len() < 3 || is_generic_name(key)) {
+        if kind != "file" && ambiguous.contains(&key.to_ascii_lowercase()) {
             continue;
         }
         if !seen.insert(format!("{kind}:{}", key.to_lowercase())) {
@@ -1156,6 +1032,16 @@ pub fn impact(id: &str, q: &str, tests: bool, limit: usize) -> Result<Vec<String
 }
 
 pub(super) fn impact_db(c: &Connection, q: &str, tests: bool, limit: usize) -> Result<Vec<String>> {
+    unique_impact(c, q, tests, limit, &mut HashSet::new())
+}
+
+pub(super) fn unique_impact(
+    c: &Connection,
+    q: &str,
+    tests: bool,
+    limit: usize,
+    reported: &mut HashSet<(String, String)>,
+) -> Result<Vec<String>> {
     let mut seen = HashSet::new();
     let mut queue = VecDeque::from([(parse_query(q)?.0, 0)]);
     let mut lines = Vec::new();
@@ -1175,8 +1061,10 @@ pub(super) fn impact_db(c: &Connection, q: &str, tests: bool, limit: usize) -> R
             0,
         )?;
         for row in callers {
-            let file = row.file.to_lowercase();
-            if !tests || ["test", "spec"].iter().any(|s| file.contains(s)) {
+            if !tests
+                || (is_test_path(&row.file)
+                    && reported.insert((row.file.clone(), row.label.clone())))
+            {
                 lines.push(format!("{} <- {} (depth {})", name, line(&row), depth + 1));
                 if lines.len() >= limit {
                     return Ok(lines);

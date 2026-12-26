@@ -1105,7 +1105,47 @@ fn parse_with_cache(
     })
 }
 
-#[cfg(test)]
+pub(super) fn function_bodies(file: &str, source: &str) -> Vec<(usize, [u8; 32])> {
+    use sha2::{Digest, Sha256};
+    let mut result = Vec::new();
+    let Some(lang) = detect(file).and_then(ts_language) else {
+        return result;
+    };
+    let mut parser = Parser::new();
+    if parser.set_language(&lang).is_err() {
+        return result;
+    }
+    let Some(tree) = parser.parse(source, None) else {
+        return result;
+    };
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        if matches!(
+            node.kind(),
+            "function_item"
+                | "function_definition"
+                | "function_declaration"
+                | "method_definition"
+                | "method_declaration"
+                | "arrow_function"
+                | "function_expression"
+        ) {
+            if let Some(body) = node.child_by_field_name("body") {
+                let code = text(body, source);
+                if code.len() >= 40 && !body.has_error() {
+                    result.push((
+                        node.start_position().row + 1,
+                        Sha256::digest(code.as_bytes()).into(),
+                    ));
+                }
+            }
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.named_children(&mut cursor));
+    }
+    result
+}
+
 pub(super) fn parse_source(file: &str, source: &str) -> Option<Parsed> {
     let mut parsers = HashMap::new();
     parse_with_cache(&mut parsers, file, source)

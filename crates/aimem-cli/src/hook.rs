@@ -162,7 +162,7 @@ fn run_inner(platform: HookPlatform, cwd_override: Option<&std::path::Path>) -> 
         }
         parts.join("\n\n")
     } else {
-        let mut out = preview.rendered;
+        let mut out = crate::tokens::context(&preview, "", "", crate::tokens::DEFAULT_CONTEXT);
         if graph_ready {
             if let Some(map) = aimem_core::graph::compact_map(pid, 600) {
                 if !out.ends_with('\n') {

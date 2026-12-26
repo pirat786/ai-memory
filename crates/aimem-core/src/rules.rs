@@ -7,7 +7,8 @@ const CURSOR_FRONTMATTER: &str =
 
 pub fn rule_block_for(agent: &str, has_hook: bool) -> String {
     let startup = if has_hook {
-        "- **At the start of a task** in any project, if memory context was not already injected by a hook, run `aimem context`."
+        "- Keep reusable software project-independent. Derive domain terms, paths and identifiers from data or configuration. Never encode expected benchmark answers in production logic. Verify on unrelated examples.
+- **At the start of a task** in any project, if memory context was not already injected by a hook, run `aimem context`."
     } else {
         "- **At the start of a task** in any project, run `aimem context` to load global user preferences and project-specific memory."
     };
@@ -17,8 +18,9 @@ pub fn rule_block_for(agent: &str, has_hook: bool) -> String {
 
 You have access to a shared cross-agent memory CLI (`aimem`) synced across the user's machines.
 {startup}
+- For a task overview, use `aimem task "<query>" --budget 3000`. For branch review use `aimem code diff-impact --base <ref>`, `aimem code tests --changed --base <ref>` and `aimem code verify`.
 - After loading context, use `aimem code tree` for module overview, `aimem code brief <file|symbol>` for a compact dossier (defs, callers, callees, tests, linked memories), `aimem code diff-impact` for git change risk, or `aimem code find|callers|callees <symbol>`. Missing indexes auto-build on first use and changed files auto-refresh automatically; run `aimem code index --rebuild` only after timestamp restores. Without an index use `aimem context --query <symbol> --code --limit 0`.
-- **When searching past decisions or bugs**, run `aimem search "<query>"`. Use `--mode index` for a compact map or `aimem show <id>` for full entry details.
+- **When searching past decisions or bugs**, run `aimem search "<query>"`. Use `--brief` for a compact map or `aimem show <id>` for full entry details.
 - **Before your final reply**, check whether the conversation produced a durable fact worth reusing in a future session: an agreed project decision, a confirmed architectural constraint, a verified bug cause or fix, or an explicitly stated lasting preference. Save or update facts without waiting for the user to ask:
   - New project fact: `aimem add "<fact>" --kind <decision|arch|bug|note> --agent {agent}` (use `--stdin` for multi-line or symbol-heavy text)
   - Update existing fact: `aimem edit <id> --content "<updated>"`

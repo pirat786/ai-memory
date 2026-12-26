@@ -230,7 +230,7 @@ fn status_and_expiry_change_selection_without_erasing_history() {
 }
 
 #[test]
-fn russian_search_includes_both_literal_and_english_terms() {
+fn russian_search_does_not_infer_domain_translations() {
     let f = Fixture::new();
     let db = f.open();
     for text in ["Stock control", "Остатки за год", "Welcome"] {
@@ -240,9 +240,10 @@ fn russian_search_includes_both_literal_and_english_terms() {
     let found = db
         .search_memories("остатки", Some("local/demo"), 10)
         .unwrap();
-    assert_eq!(found.len(), 2);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].content, "Остатки за год");
     let ctx = db.context_for_query("local/demo", 2000, "остатки").unwrap();
-    assert_eq!(ctx.entries.last().unwrap().snippet, "Welcome");
+    assert_eq!(ctx.entries.first().unwrap().snippet, "Остатки за год");
 }
 
 #[test]

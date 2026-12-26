@@ -25,6 +25,8 @@ pub enum Action {
     },
     /// Analyze external callers, tests, and memories affected by git changes
     DiffImpact {
+        #[arg(long)]
+        base: Option<String>,
         #[arg(long, default_value_t = 12)]
         limit: usize,
         #[arg(long)]
@@ -51,7 +53,30 @@ pub enum Action {
     /// Follow callers up to three levels (bounded)
     Impact(Query),
     /// Find possible affected tests via callers
-    Tests(Query),
+    Tests {
+        #[arg(required_unless_present = "changed", conflicts_with = "changed")]
+        symbol: Option<String>,
+        #[arg(long)]
+        changed: bool,
+        #[arg(long, requires = "changed")]
+        base: Option<String>,
+        #[arg(long, default_value_t = 12)]
+        limit: usize,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Compare indexed paths and revision without modifying the index
+    Verify,
+    /// Calls to definitions removed since the base revision
+    BrokenRefs(Review),
+    /// Identical function bodies of at least 40 bytes
+    Duplicates(Review),
+    /// File churn in the last 100 commits weighted by caller files
+    Hotspots(Review),
+    /// Functions without a known caller (heuristic)
+    Unused(Review),
     /// Show memory, backups and local graph disk usage
     Storage,
     /// Remove only the current project's local index
@@ -59,6 +84,16 @@ pub enum Action {
         #[arg(long, required = true)]
         yes: bool,
     },
+}
+
+#[derive(Args)]
+pub struct Review {
+    #[arg(long)]
+    base: Option<String>,
+    #[arg(long, default_value_t = 20)]
+    limit: usize,
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args)]
@@ -113,7 +148,16 @@ pub fn run(action: Action, cwd: Option<&std::path::Path>) -> aimem_core::db::Res
             }
         }
         Action::Storage => print_json(&graph::storage()?),
-        Action::Status => print_json(&graph::status(id)?),
+        Action::Status => {
+            let mut status = serde_json::to_value(graph::status(id)?).unwrap();
+            if let Some(obj) = status.as_object_mut() {
+                obj.insert(
+                    "verification".into(),
+                    serde_json::json!(graph::verify(&project.root_path, id)?),
+                );
+            }
+            print_json(&status)
+        }
         Action::Tree { json } => {
             if graph::ensure_indexed(&project.root_path, id)? {
                 eprintln!("Auto-indexed local code graph for {id}.");
@@ -159,12 +203,71 @@ pub fn run(action: Action, cwd: Option<&std::path::Path>) -> aimem_core::db::Res
                 println!("{}", graph::format_brief(&b));
             }
         }
-        Action::DiffImpact { limit, json } => {
+        Action::Verify => {
+            let state = graph::verify(&project.root_path, id)?;
+            print_json(&state);
+            if !state.fresh {
+                return Err(aimem_core::db::DbError::InvalidInput(
+                    "Stale or incomplete index".into(),
+                ));
+            }
+        }
+        Action::BrokenRefs(opts)
+        | Action::Duplicates(opts)
+        | Action::Hotspots(opts)
+        | Action::Unused(opts) => {
+            graph::ensure_indexed(&project.root_path, id)?;
+            let kind = match action {
+                Action::BrokenRefs(_) => "broken-refs",
+                Action::Duplicates(_) => "duplicates",
+                Action::Hotspots(_) => "hotspots",
+                _ => "unused",
+            };
+            let rows = graph::review(
+                &project.root_path,
+                id,
+                kind,
+                opts.base.as_deref(),
+                opts.limit,
+            )?;
+            if opts.json {
+                print_json(&rows)
+            } else {
+                for row in rows {
+                    println!("{row}")
+                }
+            }
+        }
+        Action::Tests {
+            symbol,
+            changed,
+            base,
+            limit,
+            offset,
+            json,
+        } => {
+            graph::ensure_indexed(&project.root_path, id)?;
+            let n = (*limit).clamp(1, 200).saturating_add(*offset).min(5000);
+            let rows = if *changed {
+                graph::diff_from(&project.root_path, id, None, n, base.as_deref())?.tests
+            } else {
+                graph::impact(id, symbol.as_deref().unwrap_or_default(), true, n)?
+            };
+            let rows: Vec<_> = rows.into_iter().skip(*offset).take(*limit).collect();
+            if *json {
+                print_json(&rows)
+            } else {
+                for row in rows {
+                    println!("{row}")
+                }
+            }
+        }
+        Action::DiffImpact { limit, json, base } => {
             if graph::ensure_indexed(&project.root_path, id)? {
                 eprintln!("Auto-indexed local code graph for {id}.");
             }
             let db = aimem_core::db::Database::open_read_only_default().ok();
-            let d = graph::diff_impact(&project.root_path, id, db.as_ref(), *limit)?;
+            let d = graph::diff_from(&project.root_path, id, db.as_ref(), *limit, base.as_deref())?;
             if *json {
                 print_json(&d);
             } else {
@@ -177,31 +280,19 @@ pub fn run(action: Action, cwd: Option<&std::path::Path>) -> aimem_core::db::Res
                 "Pass --yes to clear the graph".into(),
             ))
         }
-        Action::Find(q)
-        | Action::Callers(q)
-        | Action::Callees(q)
-        | Action::Impact(q)
-        | Action::Tests(q) => {
+        Action::Find(q) | Action::Callers(q) | Action::Callees(q) | Action::Impact(q) => {
             if graph::ensure_indexed(&project.root_path, id)? {
                 eprintln!("Auto-indexed local code graph for {id}.");
             }
             let n = q.limit.clamp(1, 200);
-            if matches!(action, Action::Impact(_) | Action::Tests(_)) {
-                let rows = graph::impact(
-                    id,
-                    &q.symbol,
-                    matches!(action, Action::Tests(_)),
-                    n.saturating_add(q.offset).min(5000),
-                )?;
+            if matches!(action, Action::Impact(_)) {
+                let rows =
+                    graph::impact(id, &q.symbol, false, n.saturating_add(q.offset).min(5000))?;
                 let rows = &rows[q.offset.min(rows.len())..];
                 if q.json {
                     print_json(&rows);
                 } else if rows.is_empty() {
-                    let kind_label = if matches!(action, Action::Tests(_)) {
-                        "tests"
-                    } else {
-                        "impact callers"
-                    };
+                    let kind_label = "impact callers";
                     println!("0 {kind_label} for '{}'.", q.symbol);
                     if let Ok(view) = graph::view(id, &q.symbol, 5, 0) {
                         if !view.definitions.is_empty() {

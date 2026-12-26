@@ -150,17 +150,14 @@ fn external_callers_for(
 pub fn brief(id: &str, target: &str, db: Option<&Database>, limit: usize) -> Result<Brief> {
     let c = read(&storage::path(id))?;
     let tx = c.unchecked_transaction()?;
+    let ambiguous = query::ambiguous_names(&tx)?;
     let n = limit.clamp(1, 50);
 
     if let Some(resolved_file) = resolve_indexed_file(&tx, target) {
         let file_symbols = query::build_file_symbols(&tx, &resolved_file)?;
         let non_generic: Vec<String> = file_symbols
             .iter()
-            .filter(|s| {
-                s.name != "<module>"
-                    && s.name.len() >= 3
-                    && !query::is_generic_name(&s.name)
-            })
+            .filter(|s| s.name != "<module>" && !ambiguous.contains(&s.name.to_ascii_lowercase()))
             .map(|s| s.name.clone())
             .collect();
         let exclude: HashSet<String> = std::iter::once(resolved_file.clone()).collect();
@@ -172,16 +169,13 @@ pub fn brief(id: &str, target: &str, db: Option<&Database>, limit: usize) -> Res
             if tests.len() >= 8 {
                 break;
             }
-            if let Ok(rows) = query::impact_db(&tx, sym, true, 6) {
-                for r in rows {
-                    if seen_tests.insert(r.clone()) {
-                        tests.push(r);
-                        if tests.len() >= 8 {
-                            break;
-                        }
-                    }
-                }
-            }
+            tests.extend(query::unique_impact(
+                &tx,
+                sym,
+                true,
+                (8 - tests.len()).min(6),
+                &mut seen_tests,
+            )?);
         }
 
         let incoming = file_symbols.iter().map(|s| s.incoming).sum();
@@ -323,8 +317,18 @@ pub fn diff_impact(
     db: Option<&Database>,
     limit: usize,
 ) -> Result<DiffImpact> {
-    let _ = ensure_fresh(root, id);
-    let changed_files: Vec<String> = crate::project::git_changed_files(root, true)
+    ensure_indexed(root, id)?;
+    diff_from(root, id, db, limit, None)
+}
+
+pub fn diff_from(
+    root: &Path,
+    id: &str,
+    db: Option<&Database>,
+    limit: usize,
+    base: Option<&str>,
+) -> Result<DiffImpact> {
+    let changed_files: Vec<String> = crate::project::changed_since(root, base, true)?
         .into_iter()
         .filter(|p| engine::eligible(p))
         .collect();
@@ -340,7 +344,8 @@ pub fn diff_impact(
 
     let c = read(&storage::path(id))?;
     let tx = c.unchecked_transaction()?;
-    let n = limit.clamp(1, 50);
+    let ambiguous = query::ambiguous_names(&tx)?;
+    let n = limit.clamp(1, 5000);
     let changed_set: HashSet<String> = changed_files.iter().cloned().collect();
 
     let mut symbols = Vec::new();
@@ -355,8 +360,7 @@ pub fn diff_impact(
                 s.kind.as_str(),
                 "function" | "method" | "class" | "struct" | "interface" | "object" | "const"
             ) {
-                if !query::is_generic_name(&s.name)
-                    && s.name.len() >= 3
+                if !ambiguous.contains(&s.name.to_ascii_lowercase())
                     && seen_names.insert(s.name.to_lowercase())
                 {
                     query_names.push(s.name.clone());
@@ -373,7 +377,12 @@ pub fn diff_impact(
         }
     }
 
-    let ext = external_callers_for(&tx, &query_names, &changed_set, n);
+    for old in review::removed(root, base, &changed_files)?.names {
+        if seen_names.insert(old.to_lowercase()) {
+            query_names.push(old)
+        }
+    }
+    let ext = external_callers_for(&tx, &query_names, &changed_set, n.min(50));
     let external_callers: Vec<String> = ext
         .into_iter()
         .map(|item| format!("{}  {}:{}", item.label, item.file, item.line))
@@ -381,20 +390,24 @@ pub fn diff_impact(
 
     let mut tests = Vec::new();
     let mut seen_tests = HashSet::new();
-    for sym in query_names.iter().take(12) {
-        if tests.len() >= 10 {
+    tests.extend(
+        changed_files
+            .iter()
+            .filter(|file| query::is_test_path(file) && root.join(file).is_file())
+            .cloned(),
+    );
+    tests.truncate(n);
+    for sym in &query_names {
+        if tests.len() >= n {
             break;
         }
-        if let Ok(rows) = query::impact_db(&tx, sym, true, 5) {
-            for r in rows {
-                if seen_tests.insert(r.clone()) {
-                    tests.push(r);
-                    if tests.len() >= 10 {
-                        break;
-                    }
-                }
-            }
-        }
+        tests.extend(query::unique_impact(
+            &tx,
+            sym,
+            true,
+            (n - tests.len()).min(5),
+            &mut seen_tests,
+        )?);
     }
 
     let top_sym = query_names.first().map(String::as_str).unwrap_or("");

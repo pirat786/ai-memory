@@ -216,10 +216,17 @@ fn query_relaxation_supersedes_merge_and_index_mode() {
     db.ensure_project("local/q", "q", None).unwrap();
 
     // 1. Tokenization & camelCase / snake_case / RU multi-word alias
-    let toks = crate::context::tokenize_query("how does searchMemories handle часовой пояс?");
+    let custom =
+        std::collections::HashMap::from([("часовой пояс".to_owned(), "timezone".to_owned())]);
+    let toks = crate::context::tokenize_with_aliases(
+        "how does searchMemories handle часовой пояс?",
+        &custom,
+    );
     assert!(toks.contains(&"search".to_string()));
     assert!(toks.contains(&"memories".to_string()));
-    assert!(toks.contains(&"timezone".to_string()));
+    assert!(toks
+        .iter()
+        .any(|term| crate::context::expand_aliases(term, &custom) == ["timezone"]));
 
     // 2. AND -> OR relaxation
     let m1 = db
@@ -229,7 +236,12 @@ fn query_relaxation_supersedes_merge_and_index_mode() {
         .add_memory("local/q", "bug", "Old sync bug before snapshot hash", "sync", "claude")
         .unwrap();
     let res = db
-        .search_memories_with_options("синхронизация nonexistent_term_xyz", Some("local/q"), 10, &SearchOptions::default())
+        .search_memories_with_options(
+            "sync nonexistent_term_xyz",
+            Some("local/q"),
+            10,
+            &SearchOptions::default(),
+        )
         .unwrap();
     assert!(res.relaxed);
     assert!(!res.memories.is_empty());

@@ -1,0 +1,447 @@
+use serde_json::Value;
+use std::{
+    fs,
+    path::PathBuf,
+    process::{Command, Output},
+};
+
+struct Repo(PathBuf);
+
+impl Repo {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "aimem-workflow-{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let repo = Self(dir);
+        fs::create_dir(repo.root()).unwrap();
+        repo.git(&["init", "-q", "-b", "main"]);
+        repo.git(&[
+            "remote",
+            "add",
+            "origin",
+            "https://example.org/demo/workflow.git",
+        ]);
+        repo
+    }
+    fn root(&self) -> PathBuf {
+        self.0.join("repo")
+    }
+    fn write(&self, file: &str, content: &str) {
+        let path = self.root().join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap()
+    }
+    fn git(&self, args: &[&str]) {
+        let out = Command::new("git")
+            .current_dir(self.root())
+            .args([
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.org",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}")
+    }
+    fn commit(&self) {
+        self.git(&["add", "."]);
+        self.git(&["commit", "-qm", "fixture"]);
+    }
+    fn call(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_aimem"))
+            .current_dir(self.root())
+            .env("AIMEM_DATA_DIR", self.0.join("data"))
+            .env_remove("AIMEM_INBOX_DIR")
+            .args(args)
+            .output()
+            .unwrap()
+    }
+    fn ok(&self, args: &[&str]) -> String {
+        let out = self.call(args);
+        assert!(out.status.success(), "{args:?} {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    }
+    fn json(&self, args: &[&str]) -> Value {
+        serde_json::from_str(&self.ok(args)).unwrap()
+    }
+}
+impl Drop for Repo {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn head_and_dirty_files() {
+    let repo = Repo::new();
+    repo.write("old.py", "def old_search():\n    return 42\n");
+    repo.write(
+        "tests/test_search.py",
+        "def test_search():\n    assert old_search()\n",
+    );
+    repo.commit();
+    repo.ok(&["code", "index"]);
+    repo.git(&["switch", "-qc", "feature"]);
+    repo.git(&["mv", "old.py", "new name.py"]);
+    repo.write("new name.py", "def new_search():\n    return 43\n");
+    repo.commit();
+    repo.write("локальный.py", "def local_edit():\n    return 1\n");
+    assert!(!repo.call(&["code", "verify"]).status.success());
+    assert!(repo
+        .ok(&["code", "brief", "new_search"])
+        .contains("new name.py"));
+    assert!(repo
+        .ok(&["code", "brief", "local_edit"])
+        .contains("локальный.py"));
+    assert_eq!(repo.json(&["code", "verify"])["fresh"], true);
+    let diff = repo.json(&["code", "diff-impact", "--base", "main", "--json"]);
+    assert_eq!(diff["changed_files"].as_array().unwrap().len(), 3);
+    assert!(repo
+        .ok(&["code", "tests", "--changed", "--base", "main"])
+        .contains("test_search.py"));
+    assert!(repo
+        .ok(&["code", "broken-refs", "--base", "main"])
+        .contains("old_search"));
+    assert!(!repo
+        .call(&["code", "diff-impact", "--base", "missing"])
+        .status
+        .success());
+    fs::remove_file(repo.root().join("локальный.py")).unwrap();
+    assert!(!repo
+        .ok(&["code", "find", "local_edit", "--json"])
+        .contains("локальный.py"));
+    assert_eq!(repo.json(&["code", "verify"])["fresh"], true);
+}
+
+#[test]
+fn review_and_task() {
+    let repo = Repo::new();
+    for file in ["search.py", "copy.py"] {
+        repo.write(file,"def search_data(value):\n    if value is None:\n        return 'missing record'\n    return value.upper()\n");
+    }
+    repo.write(
+        "tests/test_search.py",
+        "def test_lookup():\n    assert search_data('test')\n    assert search_data('again')\n",
+    );
+    repo.commit();
+    repo.ok(&[
+        "add",
+        "Search data rejected missing records",
+        "--kind",
+        "bug",
+    ]);
+    assert!(repo.ok(&["code", "duplicates"]).contains("search.py"));
+    assert!(repo.ok(&["code", "hotspots"]).contains("copy.py"));
+    assert!(!repo.ok(&["code", "unused"]).contains("search_data"));
+    assert!(repo
+        .ok(&["code", "tests", "search_data"])
+        .contains("test_search.py"));
+    assert_eq!(
+        repo.json(&["code", "tests", "search_data", "--json"])
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    repo.ok(&["alias", "--set", "поиск=search"]);
+    let task = repo.ok(&["task", "поиск search_data", "--budget", "1500"]);
+    for key in [
+        "search.py",
+        "test_search.py",
+        "missing records",
+        "Dependencies",
+        "test_lookup -> search_data",
+        "[ambiguous]",
+    ] {
+        assert!(task.contains(key), "{task}")
+    }
+    let enc = tiktoken_rs::o200k_base_singleton();
+    assert!(enc.count_ordinary(&task) <= 1500);
+    let small = repo.ok(&["task", "поиск", "--budget", "37"]);
+    assert!(enc.count_ordinary(&small) <= 37 && small.contains("search_data"));
+}
+
+#[test]
+fn memory_and_mirror() {
+    let repo = Repo::new();
+    repo.write(
+        "tests/test_cache.py",
+        "def test_cache():\n    assert True\n",
+    );
+    repo.commit();
+    repo.ok(&["add", "Cache enabled", "--kind", "decision"]);
+    repo.ok(&["add", "Cache disabled", "--kind", "decision"]);
+    repo.ok(&["add", "Cache regression", "--kind", "bug"]);
+    let search = repo.json(&["search", "regression", "--json"]);
+    let id = search["items"][0]["id"].as_str().unwrap();
+    assert!(repo
+        .ok(&["search", "Cache", "--mode", "index"])
+        .contains("Cache"));
+    repo.ok(&["resolve", id]);
+    repo.ok(&["memory", "link-test", id, "tests/test_cache.py"]);
+    repo.ok(&["memory", "feedback", id, "--agent", "codex", "--helpful"]);
+    assert!(repo.ok(&["memory", "stats"]).contains("codex"));
+    repo.git(&["mv", "tests/test_cache.py", "tests/test_new_cache.py"]);
+    let audit = repo.json(&["memory", "audit"]);
+    assert_eq!(audit["possible_conflicts"].as_array().unwrap().len(), 1);
+    assert_eq!(audit["renamed"].as_array().unwrap().len(), 1);
+    repo.ok(&["inbox", "setup"]);
+    repo.ok(&["add", "Queued fixture", "--queue"]);
+    assert!(repo.ok(&["inbox", "import"]).contains("1"));
+    assert!(repo.ok(&["search", "Queued"]).contains("Queued fixture"));
+    fs::rename(
+        repo.0.join("data/memory.db"),
+        repo.0.join("data/memory.offline"),
+    )
+    .unwrap();
+    assert!(repo.ok(&["search", "Cache"]).contains("Cache enabled"));
+    assert!(!repo.0.join("data/memory.db").exists());
+    fs::write(repo.0.join("data/memory.db"), b"invalid sqlite header").unwrap();
+    let result = repo.call(&["search", "Cache"]);
+    assert!(result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("mirror"));
+    assert_eq!(
+        fs::read(repo.0.join("data/memory.db")).unwrap(),
+        b"invalid sqlite header"
+    );
+}
+
+#[test]
+fn checks_are_bound_to_state() {
+    let repo = Repo::new();
+    repo.write(
+        "Cargo.toml",
+        "[package]\nname=\"fixture\"\nversion=\"0.0.1\"\nedition=\"2021\"\n",
+    );
+    repo.write("src/lib.rs", "#[test] fn works(){ assert!(true); }\n");
+    repo.write(".gitignore", "target/\nCargo.lock\n");
+    repo.commit();
+    assert!(!repo
+        .call(&["release", "readiness", "--base", "main"])
+        .status
+        .success());
+    repo.ok(&["checks", "run", "--affected"]);
+    assert!(!repo
+        .call(&["release", "readiness", "--base", "main"])
+        .status
+        .success());
+    repo.ok(&["checks", "run", "--all"]);
+    assert_eq!(
+        repo.json(&["release", "readiness", "--base", "main"])["local_ready"],
+        true
+    );
+    repo.write("src/lib.rs", "#[test] fn broken(){ assert!(false); }\n");
+    assert!(!repo
+        .call(&["release", "readiness", "--base", "main"])
+        .status
+        .success());
+    assert!(!repo.call(&["checks", "run", "--all"]).status.success());
+    assert!(repo.ok(&["checks", "failures"]).contains("test"));
+    assert_eq!(
+        repo.json(&["checks", "history"]).as_array().unwrap().len(),
+        3
+    );
+}
+
+#[test]
+fn moved_python_module_catches_old_monkeypatch_targets() {
+    let repo = Repo::new();
+    let source="import subprocess\n\ndef _parse_line():\n    return 'ok'\n\ndef find_files():\n    return _parse_line()\n";
+    repo.write("back/routers/fs_search.py", source);
+    repo.write("tests/test_files.py","from back.routers import fs_search\n\ndef test_parse():\n    assert fs_search._parse_line()\n    assert fs_search.subprocess.Popen\n");
+    repo.commit();
+    repo.write("back/services/fs_search.py", source);
+    repo.write(
+        "back/routers/fs_search.py",
+        "from back.services.fs_search import find_files\n",
+    );
+    let rows = repo.ok(&["code", "broken-refs"]);
+    assert!(
+        rows.contains("fs_search.subprocess") && rows.contains("fs_search._parse_line"),
+        "{rows}"
+    );
+    repo.write("tests/test_files.py","from back.services import fs_search\n\ndef test_parse():\n    assert fs_search._parse_line()\n");
+    assert_eq!(repo.ok(&["code", "broken-refs"]), "");
+}
+
+#[test]
+fn failed_batch_preserves_previous_index() {
+    let repo = Repo::new();
+    repo.write("valid.py", "def valid_old():\n    pass\n");
+    repo.write("invalid.py", "def invalid_old():\n    pass\n");
+    repo.commit();
+    repo.ok(&["code", "index"]);
+    let old = repo.json(&["code", "verify"])["indexed_head"].clone();
+    repo.write("valid.py", "def valid_new_name():\n    pass\n");
+    repo.write("invalid.py", "\0\0");
+    repo.commit();
+    assert!(!repo.call(&["code", "index"]).status.success());
+    let out = repo.call(&["code", "verify"]);
+    assert!(!out.status.success());
+    let state: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(state["indexed_head"], old);
+    assert_eq!(state["changed"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn concepts_link_positive_fixture_to_generic_implementation() {
+    let repo = Repo::new();
+    repo.write(
+        "app/services/reader.py",
+        "def parse_document(url):\n    return url\n",
+    );
+    repo.write(
+        "app/services/parsers/other.py",
+        "def parse_other(url):\n    return url\n",
+    );
+    repo.write("tests/test_parser_sites.py","from app.services import reader\n@pytest.mark.parametrize('host', ['demo-shop.example'])\ndef test_site(host):\n    assert reader.parse_document(host)\n");
+    repo.write("tests/test_parser_other.py","from app.services.parsers import other\ndef test_other():\n    assert not other.parse_other('demo-shop.example')\n");
+    repo.write(
+        "app/assistant/history.py",
+        "def thread_history():\n    return []\n",
+    );
+    repo.commit();
+    for mapping in [
+        "парсер=parse",
+        "переписка=history",
+        "помощника=assistant",
+        "история=history",
+        "чата=conversation",
+    ] {
+        repo.ok(&["alias", "--set", mapping]);
+    }
+    let result = repo.ok(&["task", "проверить парсер demo", "--budget", "500"]);
+    assert!(
+        result.lines().nth(1).unwrap().contains("parse_document"),
+        "{result}"
+    );
+    assert!(result.contains("test_parser_sites.py"));
+    let result = repo.ok(&["task", "переписка помощника"]);
+    assert!(result.contains("thread_history"), "{result}");
+    repo.ok(&["add", "Store conversation history in assistant settings"]);
+    assert!(repo
+        .ok(&["search", "история чата", "--project-only"])
+        .contains("conversation history"));
+}
+
+#[test]
+fn context_reports_tokens_and_keeps_user_markdown_intact() {
+    let repo = Repo::new();
+    repo.write("app.py", "def find_records():\n    pass\n");
+    repo.commit();
+    repo.ok(&[
+        "add",
+        "Pinned rule\n## Nested heading\n- embedded list",
+        "--pin",
+    ]);
+    for i in 0..5 {
+        repo.ok(&[
+            "add",
+            &format!("Record {i} {}", "пример данных ".repeat(28)),
+        ]);
+    }
+    let output = repo.call(&["context", "--budget", "110", "--tokens"]);
+    let text = String::from_utf8(output.stdout).unwrap();
+    let actual = tiktoken_rs::o200k_base_singleton().count_ordinary(&text);
+    assert!(output.status.success() && actual <= 110 && actual > 0);
+    assert!(
+        text.contains("Pinned rule\n## Nested heading\n- embedded list"),
+        "{text}"
+    );
+    assert!(String::from_utf8(output.stderr)
+        .unwrap()
+        .contains(&format!("{actual} tokens")));
+    assert!(!repo.call(&["context", "--budget", "0"]).status.success());
+}
+
+#[test]
+fn unrelated_domains_use_source_evidence_and_explicit_aliases() {
+    let repo = Repo::new();
+    repo.write(
+        "sky.py",
+        "def first():\n    pass\ndef second():\n    pass\ndef propagate():\n    # орбитальные возмущения\n    pass\ndef last():\n    pass\n",
+    );
+    repo.write("sound.py", "def oscillator():\n    pass\n");
+    repo.commit();
+    let task = repo.ok(&["task", "орбитальных возмущений"]);
+    assert!(
+        task.lines().nth(1).unwrap().contains("propagate") && !task.contains("oscillator"),
+        "{task}"
+    );
+    repo.ok(&["add", "Oscillator tuning"]);
+    repo.ok(&["add", "Генератор сигналов"]);
+    assert!(!repo.ok(&["search", "генератор"]).contains("Oscillator"));
+    repo.ok(&["alias", "--set", "генератор=oscillator"]);
+    let found = repo.ok(&["search", "генератор"]);
+    assert!(
+        found.contains("Oscillator") && found.contains("Генератор"),
+        "{found}"
+    );
+    assert!(repo
+        .ok(&["code", "find", "генератор"])
+        .contains("oscillator"));
+    assert!(repo.ok(&["task", "генератор"]).contains("sound.py"));
+}
+
+#[test]
+fn local_vectors_respect_filters_and_corrupt_model_falls_back() {
+    let repo = Repo::new();
+    repo.write(
+        "lib.py",
+        "def wheel():\n    pass\ndef garden():\n    pass\n",
+    );
+    repo.commit();
+    repo.ok(&["add", "wheel", "--kind", "decision"]);
+    repo.ok(&["add", "garden", "--kind", "note"]);
+    repo.ok(&["add", "bike", "--kind", "bug"]);
+    let dir = repo.0.join("vectors");
+    fs::create_dir(&dir).unwrap();
+    let vocab = serde_json::json!({"model":{"vocab":[["▁колесо",-1],["▁wheel",-1],["▁garden",-1],["▁bike",-1]]}});
+    fs::write(dir.join("tokenizer.json"), vocab.to_string()).unwrap();
+    let header =
+        serde_json::json!({"embeddings":{"dtype":"F32","shape":[4,256],"data_offsets":[0,4096]}})
+            .to_string();
+    let mut data = (header.len() as u64).to_le_bytes().to_vec();
+    data.extend(header.as_bytes());
+    for index in [0, 0, 1, 0] {
+        let mut row = [0f32; 256];
+        row[index] = 1.;
+        for value in row {
+            data.extend(value.to_le_bytes());
+        }
+    }
+    fs::write(dir.join("model.safetensors"), &data).unwrap();
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_aimem"))
+            .current_dir(repo.root())
+            .env("AIMEM_DATA_DIR", repo.0.join("data"))
+            .env("AIMEM_MODEL_DIR", &dir)
+            .env_remove("AIMEM_INBOX_DIR")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let found = run(&["search", "колесо", "--kind", "decision", "--project-only"]);
+    assert!(
+        found.contains("wheel") && !found.contains("bike") && !found.contains("garden"),
+        "{found}"
+    );
+    assert!(run(&["task", "колесо"])
+        .lines()
+        .nth(1)
+        .unwrap()
+        .contains("wheel"));
+    assert!(run(&["context", "--query", "колесо", "--strict"]).contains("wheel"));
+    fs::write(dir.join("model.safetensors"), &data[..20]).unwrap();
+    assert!(!run(&["search", "колесо"]).contains("wheel"));
+    assert!(run(&["search", "garden"]).contains("garden"));
+}

@@ -121,6 +121,9 @@ pub struct ContextPreviewEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ContextPreview {
+    /// Byte ranges of whole rendered memories. User Markdown may itself contain section headings.
+    #[serde(skip)]
+    pub records: Vec<(bool, std::ops::Range<usize>)>,
     pub rendered: String,
     pub used_chars: usize,
     pub saved_chars: usize,

@@ -1,12 +1,16 @@
 mod brief;
+mod relevance;
+mod review;
+pub use relevance::{related_code, RelatedCode};
+pub use review::{review, verify, Verification};
 mod engine;
 mod parser;
 mod query;
 mod storage;
-pub use brief::{
-    brief, diff_impact, format_brief, format_diff_impact, Brief, BriefMemory, DiffImpact,
-};
 use crate::db::{data_dir, DbError, Result};
+pub use brief::{
+    brief, diff_from, diff_impact, format_brief, format_diff_impact, Brief, BriefMemory, DiffImpact,
+};
 pub use query::{
     compact_map, diagram, file_symbols, impact, lookup, prompt_hints, tree, view, Diagram,
     ModuleEdge, ProjectTree, TreeFile, TreeHub, TreeSymbol, View,
@@ -213,6 +217,7 @@ fn stamp(root: &Path, rel: &str) -> Option<(String, u64)> {
 }
 
 fn refresh(c: &mut Connection, root: &Path, id: &str, force: bool) -> Result<(usize, usize)> {
+    let head = crate::project::git_head_rev(root);
     let paths = engine::sources(root)?;
     let mut old = c
         .prepare("SELECT path,stamp FROM files")?
@@ -222,6 +227,9 @@ fn refresh(c: &mut Connection, root: &Path, id: &str, force: bool) -> Result<(us
     let mut skipped = 0;
     for file in paths {
         let Some((tag, size)) = stamp(root, &file) else {
+            if !root.join(&file).exists() {
+                continue;
+            }
             skipped += 1;
             continue;
         };
@@ -255,6 +263,11 @@ fn refresh(c: &mut Connection, root: &Path, id: &str, force: bool) -> Result<(us
             insert(&tx, p, tag)?;
             parsed += 1;
         }
+        if let Some(file) = tags.keys().find(|file| parser::supports(file)) {
+            return Err(fail(format!(
+                "Failed to parse {file}. Previous index retained."
+            )));
+        }
         for file in tags.keys() {
             tx.execute("DELETE FROM files WHERE path=?", [file])?;
         }
@@ -270,185 +283,60 @@ fn refresh(c: &mut Connection, root: &Path, id: &str, force: bool) -> Result<(us
     tx.execute("DELETE FROM meta", [])?;
     tx.execute(
         "INSERT INTO meta VALUES(?,?,?,?)",
-        params![
-            id,
-            root.to_string_lossy(),
-            &updated,
-            skipped
-        ],
+        params![id, root.to_string_lossy(), &updated, skipped],
     )?;
-    save_head_kv(&tx, root);
-    update_tree_cache(&tx, &updated);
+    if head != crate::project::git_head_rev(root) {
+        return Err(fail("HEAD changed while indexing. Retry the query."));
+    }
+    tx.execute("DELETE FROM meta_kv WHERE key='head'", [])?;
+    if skipped == 0 {
+        if let Some(head) = head {
+            tx.execute("INSERT INTO meta_kv VALUES('head',?1)", [head])?;
+        }
+    }
+    update_tree_cache(&tx, &updated)?;
     tx.commit()?;
     Ok((parsed, old.len()))
 }
 
-fn update_tree_cache(c: &Connection, updated: &str) {
-    let _ = c.execute_batch("CREATE TABLE IF NOT EXISTS tree_cache(updated TEXT,json TEXT);");
-    if let Ok(tree) = query::build_tree(c) {
-        if let Ok(json) = serde_json::to_string(&tree) {
-            let _ = c.execute("DELETE FROM tree_cache", []);
-            let _ = c.execute("INSERT INTO tree_cache VALUES(?1,?2)", params![updated, json]);
-        }
-    }
+fn update_tree_cache(c: &Connection, updated: &str) -> Result<()> {
+    let json = serde_json::to_string(&query::build_tree(c)?)?;
+    c.execute("DELETE FROM tree_cache", [])?;
+    c.execute(
+        "INSERT INTO tree_cache VALUES(?1,?2)",
+        params![updated, json],
+    )?;
+    Ok(())
 }
 
-fn save_head_kv(c: &Connection, root: &Path) {
-    let _ = c.execute_batch("CREATE TABLE IF NOT EXISTS meta_kv(key TEXT PRIMARY KEY,value TEXT);");
-    if let Some(rev) = crate::project::git_head_rev(root) {
-        let _ = c.execute(
-            "INSERT OR REPLACE INTO meta_kv(key,value) VALUES('head',?1)",
-            [rev],
-        );
-    }
-}
-
-fn spawn_background_index(root: &Path) {
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    let name = exe
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if !name.starts_with("aimem") {
-        return;
-    }
-    let mut cmd = std::process::Command::new(exe);
-    cmd.args(["code", "index"])
-        .current_dir(root)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    let _ = cmd.spawn();
-}
-
+/// Refresh before returning results so that reads never race a background rebuild.
 pub fn ensure_indexed(root: &Path, id: &str) -> Result<bool> {
-    if id == "global" || !root.is_dir() {
-        return Err(fail("Run inside a local project folder."));
-    }
-    let canon = root.canonicalize()?;
-    if !is_safe_project_root(&canon) {
-        return Err(fail("Refusing to index filesystem root or home directory."));
-    }
-    if let Some(st) = status(id)? {
-        if Some(canon.as_path()) == Some(Path::new(&st.root)) {
-            let _ = ensure_fresh(&canon, id);
-            return Ok(false);
+    let root = validate(root, id)?;
+    let new = status(id)?.is_none_or(|st| Path::new(&st.root) != root);
+    if new || !verify(&root, id)?.fresh {
+        let report = index(&root, id, false)?;
+        if report.stats.skipped > 0 {
+            eprintln!("Index incomplete: {} skipped files", report.stats.skipped);
         }
     }
-    index(&canon, id, false)?;
-    Ok(true)
+    Ok(new)
 }
 
 pub fn ensure_fresh(root: &Path, id: &str) -> bool {
-    let path = storage::path(id);
-    if !path.is_file() {
-        return false;
-    }
-    let Ok(canon_root) = root.canonicalize() else {
-        return false;
-    };
-    let Ok(info) = stats(&path) else {
-        return false;
-    };
-    if Path::new(&info.root) != canon_root {
-        return false;
-    }
-    if !canon_root.join(".git").exists() {
-        return false;
-    }
-    let changed: Vec<String> = crate::project::git_changed_files(&canon_root, false)
-        .into_iter()
-        .filter(|p| engine::eligible(p))
-        .collect();
-    if changed.len() > 50 {
-        spawn_background_index(&canon_root);
-        return false;
-    }
-    if changed.is_empty() {
-        if let Some(cur_head) = crate::project::git_head_rev(&canon_root) {
-            if let Ok(ro) = read(&path) {
-                let stored_head: Option<String> = ro
-                    .query_row("SELECT value FROM meta_kv WHERE key='head'", [], |r| {
-                        r.get(0)
-                    })
-                    .ok();
-                if let Some(prev) = stored_head {
-                    if prev != cur_head {
-                        spawn_background_index(&canon_root);
-                    }
-                }
+    match verify(root, id) {
+        Ok(info) if !info.fresh => match index(root, id, false) {
+            Ok(report) => report.stats.skipped == 0,
+            Err(error) => {
+                eprintln!("Index refresh failed: {error}");
+                false
             }
+        },
+        Err(error) => {
+            eprintln!("Cannot verify index: {error}");
+            false
         }
-        return false;
+        _ => false,
     }
-    let Ok(ro) = read(&path) else {
-        return false;
-    };
-    let mut to_parse = Vec::new();
-    let mut to_delete = Vec::new();
-    let mut stored_stmt = match ro.prepare("SELECT stamp FROM files WHERE path=?1") {
-        Ok(s) => s,
-        Err(_) => return false,
-    };
-    for rel in &changed {
-        let existing: Option<String> = stored_stmt.query_row([rel], |r| r.get(0)).ok();
-        match stamp(&canon_root, rel) {
-            Some((tag, _)) => {
-                if existing.as_ref() != Some(&tag) {
-                    to_parse.push((rel.clone(), tag));
-                }
-            }
-            None => {
-                if existing.is_some() {
-                    to_delete.push(rel.clone());
-                }
-            }
-        }
-    }
-    drop(stored_stmt);
-    drop(ro);
-    if to_parse.is_empty() && to_delete.is_empty() {
-        return false;
-    }
-    let Ok(_lock) = storage::lock() else {
-        return false;
-    };
-    let Ok(mut c) = Connection::open(&path) else {
-        return false;
-    };
-    let Ok(tx) = c.transaction() else {
-        return false;
-    };
-    for rel in &to_delete {
-        let _ = tx.execute("DELETE FROM files WHERE path=?1", [rel]);
-    }
-    if !to_parse.is_empty() {
-        let batch: Vec<String> = to_parse.iter().map(|(f, _)| f.clone()).collect();
-        let mut tags: HashMap<String, String> = to_parse.into_iter().collect();
-        if let Ok(rows) = engine::parse(&canon_root, &batch) {
-            for p in rows {
-                if let Some(tag) = tags.remove(&p.file) {
-                    let _ = insert(&tx, p, &tag);
-                }
-            }
-        }
-        for leftover in tags.keys() {
-            let _ = tx.execute("DELETE FROM files WHERE path=?1", [leftover]);
-        }
-    }
-    let updated = chrono::Utc::now().to_rfc3339();
-    let _ = tx.execute("UPDATE meta SET updated=?1", [&updated]);
-    save_head_kv(&tx, &canon_root);
-    update_tree_cache(&tx, &updated);
-    tx.commit().is_ok()
 }
 
 pub fn index(root: &Path, id: &str, force: bool) -> Result<Report> {

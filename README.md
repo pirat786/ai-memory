@@ -69,6 +69,42 @@ Built binaries:
    ```
 
 
+## Task and verification workflow
+
+```sh
+aimem task "search files" --budget 3000 --tokens
+aimem context --budget 1000 --tokens
+aimem tokens "hello world"
+aimem code verify
+aimem code status
+aimem code diff-impact --base main
+aimem code tests --changed --base main
+aimem code broken-refs --base main
+aimem code duplicates
+aimem code hotspots
+aimem code unused
+aimem checks run --affected --base main --jobs 2
+aimem checks run --all
+aimem checks failures
+aimem checks history --limit 5
+aimem release readiness --base main
+aimem memory audit --days 90
+aimem memory link-test BUG_ID tests/test_search.py
+aimem memory feedback MEMORY_ID --agent codex --helpful
+aimem memory stats
+aimem inbox setup
+```
+
+- Task search ranks source text, paths, symbols, Python imports and call sites locally. Optional user aliases apply across projects.
+- For local multilingual retrieval run `python scripts/install_semantic.py` from the repository root (Python 3.9+, one-time 531 MB [model](https://huggingface.co/minishlab/potion-multilingual-128M) and tokenizer download with SHA-256 verification). Restart long-running processes. Queries run offline.
+- `task` compares the query with paths and symbol names, `context --query` reranks memories, and `search` adds up to five semantic results after lexical hits. SQLite considers the most recent 10,000 memories per search scope for semantic retrieval. Static embeddings use simplified Unigram segmentation. Quality varies with language and identifier clarity.
+- Point `AIMEM_MODEL_DIR` to a directory containing `model.safetensors` and `tokenizer.json`, or set it to `off` for lexical-only retrieval. Missing files also select lexical search. Compare builds with `python scripts/benchmark_multilingual.py BEFORE AFTER MODEL_DIR`.
+- Text budgets count ordinary `o200k_base` tokens including headings and line breaks. Defaults are 3000 for `task` and 1300 for compact `context`. Use `--budget N` to override. Explicit `--max-chars`, index and full modes disable the default token ceiling. JSON context remains uncut. Add `--tokens` for the count on stderr, or use `aimem tokens` on stdin or a text argument. Counts exclude chat protocol overhead.
+- Verification compares HEAD, paths, sizes and timestamps. Use `code index --rebuild` after restoring timestamps. Base comparisons include local edits plus changes since the merge base.
+- References, affected tests, unused code, age and opposite statements are review hints. Duplicate detection compares exact function bodies of at least 40 bytes. Hotspots combine the last 100 commits with caller counts.
+- Run checks only in trusted checkouts. The runner executes discovered Cargo, npm, pytest, Ruff and uv suites at the root and one level below. Affected runs select suites by path and linked tests. Local reports include error excerpts. Readiness requires a clean checkout, fresh graph, no flagged references and a successful full run for the same state. It never deploys or checks remote CI.
+- Audits report possible renames without rewriting facts. Test paths are tagged on bugs. Helpful and unhelpful votes stay local. Inbox setup allows queued writes for this project and exports all active memories. Use a private, agent-accessible directory outside the repository, optionally specified by absolute `--directory`.
+
 ## Agent inbox for restricted workspaces
 
 1. Create an inbox folder that the agents can write to. Use a dedicated folder rather than your SQLite or Google credentials directory.
@@ -95,7 +131,7 @@ Required GitHub repository settings (**Settings → Secrets and variables → Ac
 - **Built-in native Rust `tree-sitter` parser:** 12 grammars (`Rust`, `Python`, `TypeScript/TSX`, `JavaScript/JSX`, `Go`, `C/C++`, `Java`, `C#`, `Ruby`, `PHP`, plus `<script>` extraction for `.vue`/`.svelte`) — no Node.js, npm, Docker, MCP, or Spanner server required. Optional `@google-cloud/spannercg` remains as fallback for `Swift`, `Kotlin`, `Dart`, `Scala`, and `Lua`.
 - **Global Project Tree & Architecture Overview UI:** 2-pane interactive folder → file → symbol tree with incoming/outgoing call counts, module cards, cross-module links, most connected hubs, file overview, and auto-refresh on window focus.
 - **Agent-focused code graph commands & accuracy:** `aimem code tree`, `aimem code brief <file|symbol>` (single-shot dossier with defs, callers/callees, impact, affected tests, and linked memories), `aimem code diff-impact`, language-aware cross-module edges, generic builtin noise filtering, and top-level `export const` / API object / Python singleton indexing.
-- **Auto-index, `tree_cache`, non-Git support & hooks:** automatic indexing on first `aimem code ...` / `aimem doctor` call (and detached background indexing on `SessionStart`), safe recursive file walking for non-Git folders, background catch-up on large diffs (`>50` files) or Git `HEAD` switches, SQLite `tree_cache` (`meta.updated`-keyed), `Code Map` & `Code Hints` in `aimem hook`, and `aimem doctor --fix`.
+- **Auto-index, `tree_cache`, non-Git support & hooks:** automatic indexing on first `aimem code ...` / `aimem doctor` call (and detached background indexing on `SessionStart`), safe recursive file walking for non-Git folders, synchronous refresh on Git `HEAD` switches, SQLite `tree_cache` (`meta.updated`-keyed), `Code Map` & `Code Hints` in `aimem hook`, and `aimem doctor --fix`.
 - **Reliable Desktop Auto-Updater:** checks every 30 minutes in the background, on tray reopen (15-minute cooldown), via the tray menu **Check for updates**, and via **Settings → Check for updates**, with an always-visible update button in the top tab bar and startup-race protection.
 
 ### Token & latency benchmarks (with vs. without `aimem`)
@@ -139,7 +175,7 @@ Both versions used the same symbol for each language. Times are medians of seven
 
 ## Local project graph and disk usage
 
-The Code Graph tab opens with a **Global Project Tree** (folders → files → symbols with incoming/outgoing call counts) and an **Architecture Overview** (modules, cross-module call links, and most connected symbols). Click any file to inspect its symbols, or click any symbol to open its 3-column call diagram. Use `aimem code tree` for a compact module/hub summary, `aimem code brief <file|symbol>` for a single-shot dossier (defs, callers, callees, tests, linked memories), and `aimem code diff-impact` to analyze the blast radius of current Git changes. Existing indexes auto-refresh changed files on query (and run a background re-index on large diffs or Git `HEAD` changes), missing indexes auto-build on first `aimem code ...` or `aimem doctor` run (and in the background on `SessionStart`), non-Git local project folders are supported via safe directory walking, a SQLite `tree_cache` keeps `tree` / `SessionStart` fast, and `aimem hook` injects a compact Code Map on `SessionStart` plus exact symbol/file hints when referenced in prompts. The desktop app checks for updates every 30 minutes, on tray reopen, from the tray menu, and via **Settings → Check for updates**, and auto-refreshes an open Code Graph when its index changes externally. Plain `aimem context` omits ID and author labels and suppresses identical entries within the same project, kind and tags. `--full` restores those labels and records. JSON and the underlying memory database are unchanged.
+The Code Graph tab opens with a **Global Project Tree** (folders → files → symbols with incoming/outgoing call counts) and an **Architecture Overview** (modules, cross-module call links, and most connected symbols). Click any file to inspect its symbols, or click any symbol to open its 3-column call diagram. Use `aimem code tree` for a compact module/hub summary, `aimem code brief <file|symbol>` for a single-shot dossier (defs, callers, callees, tests, linked memories), and `aimem code diff-impact` to analyze the blast radius of current Git changes. Existing indexes auto-refresh changed files on query before returning results, including after Git `HEAD` changes, missing indexes auto-build on first `aimem code ...` or `aimem doctor` run (and in the background on `SessionStart`), non-Git local project folders are supported via safe directory walking, a SQLite `tree_cache` keeps `tree` / `SessionStart` fast, and `aimem hook` injects a compact Code Map on `SessionStart` plus exact symbol/file hints when referenced in prompts. The desktop app checks for updates every 30 minutes, on tray reopen, from the tray menu, and via **Settings → Check for updates**, and auto-refreshes an open Code Graph when its index changes externally. Plain `aimem context` omits ID and author labels and suppresses identical entries within the same project, kind and tags. `--full` restores those labels and records. JSON and the underlying memory database are unchanged.
 
 ### Built-in parser & optional fallback
 

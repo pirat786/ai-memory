@@ -1,6 +1,9 @@
 mod add;
+mod assistant;
+mod checks;
 mod code;
 mod hook;
+mod tokens;
 use aimem_core::context::{render_with_options, RenderMode, RenderOptions};
 use aimem_core::graph;
 
@@ -36,6 +39,34 @@ enum ContextMode {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Count o200k_base tokens in ordinary text (stdin if omitted)
+    Tokens { text: Option<String> },
+    /// Build a compact task context with memory, code and tests
+    Task {
+        query: String,
+        #[arg(long, default_value_t = 3000)]
+        budget: usize,
+        /// Report actual o200k_base count on stderr
+        #[arg(long)]
+        tokens: bool,
+        #[arg(long)]
+        base: Option<String>,
+    },
+    /// Run local checks and inspect recorded outcomes
+    Checks {
+        #[command(subcommand)]
+        action: checks::Action,
+    },
+    /// Report release readiness without deploying
+    Release {
+        #[command(subcommand)]
+        action: checks::Release,
+    },
+    /// Audit facts, link regression tests, or record helpfulness
+    Memory {
+        #[command(subcommand)]
+        action: assistant::Action,
+    },
     /// Browse local project symbols and call sites (no MCP or Docker)
     Code {
         /// Detect project from this directory instead of current working directory
@@ -83,6 +114,12 @@ enum Commands {
         limit: Option<usize>,
         #[arg(long)]
         max_chars: Option<usize>,
+        /// Token ceiling for text (default 1300 in compact mode)
+        #[arg(long = "budget", alias = "max-tokens", conflicts_with = "json")]
+        token_budget: Option<usize>,
+        /// Report actual o200k_base count on stderr
+        #[arg(long)]
+        tokens: bool,
         #[arg(long)]
         json: bool,
     },
@@ -91,6 +128,8 @@ enum Commands {
     /// Full-text search across memories (FTS5 with OR relaxation and LIKE fallback)
     Search {
         query: String,
+        #[arg(long,value_enum,conflicts_with_all=["full","brief"])]
+        mode: Option<ContextMode>,
         #[arg(long)]
         project_only: bool,
         #[arg(long)]
@@ -268,6 +307,11 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum InboxAction {
+    /// Configure a private mirror and permit queued writes for this project
+    Setup {
+        #[arg(long)]
+        directory: Option<PathBuf>,
+    },
     /// Show configured inbox directory and pending files
     Status,
     /// Import pending inbox requests into SQLite
@@ -382,7 +426,10 @@ pub(crate) fn open_read_store() -> Result<ReadStore, String> {
     let db_path = data_dir().join("memory.db");
     let db_err = if db_path.exists() {
         match Database::open_read_only(&db_path) {
-            Ok(db) => return Ok(ReadStore::Db(db)),
+            Ok(db) => match db.get_project("global") {
+                Ok(_) => return Ok(ReadStore::Db(db)),
+                Err(err) => Some(err.to_string()),
+            },
             Err(err) => Some(err.to_string()),
         }
     } else {
@@ -391,6 +438,7 @@ pub(crate) fn open_read_store() -> Result<ReadStore, String> {
 
     if let Some(dir) = configured_inbox_dir() {
         if let Ok(mirror) = load_mirror(&dir) {
+            eprintln!("Using read-only mirror ({})", mirror.exported_at);
             return Ok(ReadStore::Mirror(mirror, dir));
         }
     }
@@ -405,7 +453,9 @@ pub(crate) fn open_read_store() -> Result<ReadStore, String> {
 
 pub(crate) fn refresh_mirror_if_configured(db: &Database) {
     if let Some(dir) = configured_inbox_dir() {
-        let _ = export_mirror(db, &dir);
+        if let Err(error) = export_mirror(db, &dir) {
+            eprintln!("Mirror refresh failed: {error}")
+        }
     }
 }
 
@@ -452,6 +502,19 @@ fn count_pending_inbox_files(dir: &std::path::Path) -> usize {
 }
 
 fn main() {
+    // Unoptimized clap derives exceed the default Windows main-thread stack.
+    #[cfg(all(windows, debug_assertions))]
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(run_cli)
+        .unwrap()
+        .join()
+        .unwrap();
+    #[cfg(not(all(windows, debug_assertions)))]
+    run_cli();
+}
+
+fn run_cli() {
     let cli = Cli::parse();
     if let Err(err) = run(cli.command) {
         eprintln!("Error: {err}");
@@ -461,7 +524,31 @@ fn main() {
 
 fn run(cmd: Commands) -> Result<(), String> {
     match cmd {
-        Commands::Code { cwd, action } => code::run(action, cwd.as_deref()).map_err(|e| e.to_string())?,
+        Commands::Checks { action } => checks::run(action)?,
+        Commands::Release { action } => checks::readiness(action)?,
+        Commands::Memory { action } => assistant::memory(action)?,
+        Commands::Tokens { text } => {
+            let input = match text {
+                Some(value) => value,
+                None => {
+                    let mut value = String::new();
+                    std::io::stdin()
+                        .read_to_string(&mut value)
+                        .map_err(|e| e.to_string())?;
+                    value
+                }
+            };
+            println!("{}", tokens::count(&input));
+        }
+        Commands::Task {
+            query,
+            budget,
+            base,
+            tokens,
+        } => assistant::task(&query, budget, base.as_deref(), tokens)?,
+        Commands::Code { cwd, action } => {
+            code::run(action, cwd.as_deref()).map_err(|e| e.to_string())?
+        }
         Commands::Context {
             mode,
             full,
@@ -476,8 +563,18 @@ fn run(cmd: Commands) -> Result<(), String> {
             cwd,
             limit,
             max_chars,
+            token_budget,
+            tokens,
             json,
         } => {
+            if token_budget == Some(0) {
+                return Err("Expected a positive token budget".into());
+            }
+            let compact = matches!(mode, ContextMode::Compact) && !full;
+            let ceiling = token_budget
+                .or_else(|| (compact && max_chars.is_none()).then_some(tokens::DEFAULT_CONTEXT));
+            let tokenizer = (ceiling.is_some() || tokens)
+                .then(|| std::thread::spawn(tiktoken_rs::o200k_base_singleton));
             let limit = limit.unwrap_or(if code { 5 } else { 30 });
             let store = open_read_store()?;
             let detected = detect_project(cwd.as_deref());
@@ -560,6 +657,9 @@ fn run(cmd: Commands) -> Result<(), String> {
                 kind_filter: kind,
                 tag_filter: tag,
             };
+            if let Some(worker) = tokenizer {
+                worker.join().map_err(|_| "Tokenizer failed")?;
+            }
             if json {
                 let preview = render_with_options(
                     &proj,
@@ -597,7 +697,7 @@ fn run(cmd: Commands) -> Result<(), String> {
                 if code {
                     out["code"] = locations.into();
                 }
-                println!("{}", serde_json::to_string(&out).unwrap());
+                tokens::emit(&format!("{out}\n"), tokens);
             } else {
                 let preview = render_with_options(
                     &proj,
@@ -608,20 +708,26 @@ fn run(cmd: Commands) -> Result<(), String> {
                     budget.saturating_sub(locations.chars().count()),
                     &render_opts,
                 );
-                print!("{}{locations}", preview.rendered);
+                let mut notice = String::new();
                 if preview.omitted_count > 0 || preview.truncated_count > 0 {
-                    println!(
-                        "\n_(omitted: {}, truncated: {}; refine with --query \"<topic>\", --mode index, or aimem search)_",
+                    notice = format!(
+                        "\n[{} omitted, {} truncated. Refine with --query.]\n",
                         preview.omitted_count, preview.truncated_count
                     );
                 }
                 if !query.trim().is_empty() && preview.query_hits == 0 {
-                    println!("_(0 direct query hits for \"{}\"; try aimem search \"{}\")_", query.trim(), query.trim());
+                    notice.push_str("[No direct matches. Try aimem search.]\n");
                 }
+                let text = match ceiling {
+                    Some(limit) => tokens::context(&preview, &locations, &notice, limit),
+                    None => format!("{}{locations}{notice}", preview.rendered),
+                };
+                tokens::emit(&text, tokens);
             }
         }
         Commands::Add(args) => add::run(args).map_err(|err| err.to_string())?,
         Commands::Search {
+            mode,
             query,
             project_only,
             project,
@@ -635,6 +741,8 @@ fn run(cmd: Commands) -> Result<(), String> {
             json,
         } => {
             let store = open_read_store()?;
+            let brief = brief || matches!(mode, Some(ContextMode::Index));
+            let full = full || matches!(mode, Some(ContextMode::Full));
             let pid = if let Some(p) = project {
                 Some(p)
             } else if project_only {
@@ -1109,6 +1217,38 @@ fn run(cmd: Commands) -> Result<(), String> {
             );
         }
         Commands::Inbox { action } => match action {
+            InboxAction::Setup { directory } => {
+                let mut settings = InboxSettings::load().map_err(|e| e.to_string())?;
+                let dir = directory
+                    .or_else(configured_inbox_dir)
+                    .unwrap_or_else(|| data_dir().join("agent-inbox"));
+                if !dir.is_absolute() {
+                    return Err("Use an absolute private directory".into());
+                }
+                let project = detect_project(None);
+                if project.id == "global" {
+                    return Err("Run inside a project".into());
+                }
+                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                if dir.canonicalize().map_err(|e| e.to_string())?.starts_with(
+                    project
+                        .root_path
+                        .canonicalize()
+                        .map_err(|e| e.to_string())?,
+                ) {
+                    return Err("Keep the memory mirror outside the repository".into());
+                }
+                let db = Database::open_default().map_err(|e| e.to_string())?;
+                settings.projects.push(project.id);
+                export_mirror(&db, &dir).map_err(|e| e.to_string())?;
+                InboxSettings::save_with_options(
+                    Some(dir.clone()),
+                    settings.projects,
+                    settings.allow_all_projects,
+                )
+                .map_err(|e| e.to_string())?;
+                println!("Private mirror and project inbox: {}", dir.display());
+            }
             InboxAction::Status => {
                 let settings = InboxSettings::load().unwrap_or_default();
                 let env_dir = std::env::var("AIMEM_INBOX_DIR")
@@ -1412,7 +1552,32 @@ fn run_doctor(fix: bool) {
     if detected.id != "global" && detected.root_path.is_dir() {
         match graph::status(&detected.id) {
             Ok(Some(st)) => {
-                let _ = graph::ensure_fresh(&detected.root_path, &detected.id);
+                let st = match graph::verify(&detected.root_path, &detected.id) {
+                    Ok(state) if state.fresh => st,
+                    Ok(state) if !fix => {
+                        println!(
+                            "[WARN] code graph stale ({} changed, {} skipped)",
+                            state.changed.len(),
+                            state.skipped
+                        );
+                        return;
+                    }
+                    Ok(_) => match graph::index(&detected.root_path, &detected.id, false) {
+                        Ok(report) if report.stats.skipped == 0 => report.stats,
+                        Ok(report) => {
+                            println!("[WARN] incomplete graph: {} skipped", report.stats.skipped);
+                            return;
+                        }
+                        Err(error) => {
+                            println!("[WARN] index failed: {error}");
+                            return;
+                        }
+                    },
+                    Err(error) => {
+                        println!("[WARN] verification failed: {error}");
+                        return;
+                    }
+                };
                 println!(
                     "[OK  ] code graph: {} ({} files, {} symbols, {} calls)",
                     detected.id, st.files, st.symbols, st.calls

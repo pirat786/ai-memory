@@ -70,8 +70,15 @@ pub fn extract_code_refs(content: &str, tags: &str) -> Vec<(String, String)> {
         }
     };
 
-    for tag in tags.split([',', ' ']).map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(scope) = tag.strip_prefix("scope:") {
+    for tag in tags
+        .split([',', ' '])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(scope) = tag
+            .strip_prefix("scope:")
+            .or_else(|| tag.strip_prefix("regression:"))
+        {
             let clean = scope.trim().replace('\\', "/");
             if !clean.is_empty() {
                 push("file", &clean);

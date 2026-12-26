@@ -187,6 +187,30 @@ impl Database {
         limit: usize,
         opts: &SearchOptions,
     ) -> Result<SearchResult> {
+        let mut result = self.lexical_search(query, project_id, limit, opts)?;
+        if result.memories.len() < limit {
+            if let Some(mut semantic) = crate::semantic::Query::new(query) {
+                let mut candidates = self.list_memories(project_id, 10000)?;
+                if project_id.is_some_and(|id| id != "global") {
+                    candidates.extend(self.list_memories(Some("global"), 10000)?);
+                }
+                semantic.supplement(
+                    &mut result,
+                    candidates.iter().filter(|m| matches_filters(m, opts)),
+                    limit,
+                );
+            }
+        }
+        Ok(result)
+    }
+
+    fn lexical_search(
+        &self,
+        query: &str,
+        project_id: Option<&str>,
+        limit: usize,
+        opts: &SearchOptions,
+    ) -> Result<SearchResult> {
         let trimmed = query.trim();
         if trimmed.is_empty() {
             let mut items = self.list_memories(project_id, i64::MAX as usize)?;
@@ -201,7 +225,7 @@ impl Database {
         }
 
         let custom_aliases = load_config().aliases;
-        let tokens = crate::context::tokenize_query(trimmed);
+        let tokens = crate::context::tokenize_with_aliases(trimmed, &custom_aliases);
         let total_terms = tokens.len();
         let fetch_limit = (limit.saturating_mul(4)).max(40) as i64;
 
@@ -230,8 +254,14 @@ impl Database {
                 if !rows.is_empty() {
                     let mut max_hits = 0usize;
                     rows.sort_by_cached_key(|m| {
-                        let (score, hits) =
-                            crate::context::score_memory(m, trimmed, &tokens, &[], None);
+                        let (score, hits) = crate::context::score_memory_with_aliases(
+                            m,
+                            trimmed,
+                            &tokens,
+                            &[],
+                            None,
+                            &custom_aliases,
+                        );
                         max_hits = max_hits.max(hits);
                         std::cmp::Reverse((hits, score))
                     });
@@ -273,8 +303,14 @@ impl Database {
             if !merged.is_empty() {
                 let mut max_hits = 0usize;
                 merged.sort_by_cached_key(|m| {
-                    let (score, hits) =
-                        crate::context::score_memory(m, trimmed, &tokens, &[], None);
+                    let (score, hits) = crate::context::score_memory_with_aliases(
+                        m,
+                        trimmed,
+                        &tokens,
+                        &[],
+                        None,
+                        &custom_aliases,
+                    );
                     max_hits = max_hits.max(hits);
                     std::cmp::Reverse((hits, score))
                 });

@@ -200,29 +200,72 @@ pub fn git_head_rev(root: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Return both sides of renames, including staged, unstaged and untracked paths.
+pub fn changed_since(
+    root: &Path,
+    base: Option<&str>,
+    fallback: bool,
+) -> std::io::Result<Vec<String>> {
+    use std::collections::BTreeSet;
+    let git = |args: &[&str]| -> std::io::Result<Vec<String>> {
+        let out = Command::new("git").current_dir(root).args(args).output()?;
+        if !out.status.success() {
+            return Err(std::io::Error::other(
+                String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .split('\0')
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect())
+    };
+    if !root.join(".git").exists() && base.is_none() {
+        return Ok(vec![]);
+    }
+    let mut files = BTreeSet::new();
+    if let Some(base) = base {
+        if base.starts_with('-') || base.is_empty() {
+            return Err(std::io::Error::other("Invalid base ref"));
+        }
+        files.extend(git(&[
+            "diff",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            &format!("{base}...HEAD"),
+            "--",
+        ])?);
+    }
+    files.extend(git(&[
+        "diff",
+        "--cached",
+        "--no-renames",
+        "--name-only",
+        "-z",
+        "--",
+    ])?);
+    files.extend(git(&["diff", "--no-renames", "--name-only", "-z", "--"])?);
+    files.extend(git(&["ls-files", "--others", "--exclude-standard", "-z"])?);
+    if files.is_empty() && fallback && base.is_none() && git_head_rev(root).is_some() {
+        files.extend(git(&[
+            "diff-tree",
+            "--root",
+            "--no-commit-id",
+            "-r",
+            "-m",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            "HEAD",
+            "--",
+        ])?);
+    }
+    Ok(files.into_iter().collect())
+}
+
 pub fn git_changed_files(root: &Path, include_last_commit_fallback: bool) -> Vec<String> {
-    let mut files = Vec::new();
-    if let Some(status) = run_git(root, &["status", "--porcelain"]) {
-        for line in status.lines() {
-            let path = line.get(3..).unwrap_or("").trim();
-            let path = path.rsplit(" -> ").next().unwrap_or(path).trim_matches('"');
-            let norm = path.replace('\\', "/");
-            if !norm.is_empty() && !files.contains(&norm) {
-                files.push(norm);
-            }
-        }
-    }
-    if files.is_empty() && include_last_commit_fallback {
-        if let Some(diff) = run_git(root, &["diff", "--name-only", "HEAD~1..HEAD"]) {
-            for line in diff.lines() {
-                let norm = line.trim().replace('\\', "/");
-                if !norm.is_empty() && !files.contains(&norm) {
-                    files.push(norm);
-                }
-            }
-        }
-    }
-    files
+    changed_since(root, None, include_last_commit_fallback).unwrap_or_default()
 }
 
 pub fn normalize_git_remote(remote: &str) -> Option<String> {

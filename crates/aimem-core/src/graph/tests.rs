@@ -34,7 +34,7 @@ fn index_pagination_and_cascades() {
             .collect(),
     };
     insert(&c, p, "1").unwrap();
-    let v = query::query_db(&c, "остатки", 6, 0).unwrap();
+    let v = query::query_db(&c, "Stock", 6, 0).unwrap();
     assert_eq!((v.matches, v.incoming, v.callers.len()), (1, 12, 6));
     let grouped = query::build_diagram(&c, "Stock", 0).unwrap();
     assert_eq!((grouped.view.incoming, grouped.caller_groups), (12, 1));
@@ -472,4 +472,26 @@ fn native_parser_extracts_exported_primitive_consts() {
     assert!(ts.nodes.iter().any(|(n, _, k, _)| n == "APP_CURRENT_VERSION" && k == "const"));
     assert!(ts.nodes.iter().any(|(n, _, k, _)| n == "WEB_PERSIST_ROOTS" && k == "const"));
     assert!(!ts.nodes.iter().any(|(n, _, _, _)| n == "localVal"));
+}
+
+#[test]
+fn ambiguity_depends_on_project_definitions() {
+    let c = Connection::open_in_memory().unwrap();
+    schema(&c).unwrap();
+    for file in ["left.rs", "right.rs"] {
+        insert(
+            &c,
+            engine::Parsed {
+                file: file.into(),
+                nodes: vec![("id".into(), "id".into(), "function".into(), 1)],
+                edges: vec![],
+            },
+            "1",
+        )
+        .unwrap();
+        assert_eq!(
+            query::ambiguous_names(&c).unwrap().contains("id"),
+            file == "right.rs"
+        );
+    }
 }

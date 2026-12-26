@@ -312,12 +312,22 @@ pub(super) fn sources(root: &Path) -> Result<Vec<String>> {
             paths.dedup();
             return Ok(paths);
         }
+        return Err(fail(
+            "Git source enumeration failed or timed out. Index retained.",
+        ));
     }
     Ok(walk_sources(root))
 }
 
 // Git returns only names. A single minified line used to exceed the capture budget.
 pub(super) fn matching(root: &Path, query: &str) -> Vec<String> {
+    matching_any(root, &[query])
+}
+
+pub(super) fn matching_any(root: &Path, queries: &[&str]) -> Vec<String> {
+    if queries.is_empty() {
+        return Vec::new();
+    }
     if root.join(".git").exists() {
         let mut git = Command::new("git");
         git.current_dir(root).args([
@@ -330,8 +340,11 @@ pub(super) fn matching(root: &Path, query: &str) -> Vec<String> {
             "-z",
             "-i",
             "-F",
-            "-e",
-            query,
+        ]);
+        for query in queries {
+            git.args(["-e", query]);
+        }
+        git.args([
             "--",
             "*.rs",
             "*.py",
@@ -370,7 +383,7 @@ pub(super) fn matching(root: &Path, query: &str) -> Vec<String> {
                 .collect();
         }
     }
-    let needle = query.to_ascii_lowercase();
+    let needles: Vec<_> = queries.iter().map(|term| term.to_lowercase()).collect();
     let mut hits = Vec::new();
     for rel in walk_sources(root) {
         let full = root.join(&rel);
@@ -383,7 +396,8 @@ pub(super) fn matching(root: &Path, query: &str) -> Vec<String> {
         let Ok(content) = std::fs::read_to_string(&full) else {
             continue;
         };
-        if content.to_ascii_lowercase().contains(&needle) {
+        let lower = content.to_lowercase();
+        if needles.iter().any(|needle| lower.contains(needle)) {
             hits.push(rel);
             if hits.len() >= 200 {
                 break;

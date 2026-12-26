@@ -414,7 +414,8 @@ impl MemoryMirror {
             };
         }
 
-        let tokens = crate::context::tokenize_query(trimmed);
+        let custom = crate::db::load_config().aliases;
+        let tokens = crate::context::tokenize_with_aliases(trimmed, &custom);
         let total_terms = tokens.len();
         let candidates: Vec<&Memory> = self
             .memories
@@ -425,64 +426,91 @@ impl MemoryMirror {
             .filter(|m| filter_meta(m))
             .collect();
 
-        let matches_tok = |m: &Memory, tok: &str| -> bool {
-            let hay_content = m.content.to_lowercase();
-            let hay_tags = m.tags.to_lowercase();
-            let hay_kind = m.kind.to_lowercase();
-            let has = |v: &str| hay_content.contains(v) || hay_tags.contains(v) || hay_kind.contains(v);
-            has(tok) || crate::context::alias(tok).is_some_and(has)
-        };
-
-        let mut strict: Vec<Memory> = candidates
-            .iter()
-            .filter(|m| tokens.iter().all(|tok| matches_tok(m, tok)))
-            .map(|m| (*m).clone())
-            .collect();
-        if !strict.is_empty() {
-            strict.sort_by_cached_key(|m| {
-                let (score, hits) = crate::context::score_memory(m, trimmed, &tokens, &[], None);
-                std::cmp::Reverse((hits, score))
-            });
-            strict.truncate(limit);
-            return crate::db::SearchResult {
-                memories: strict,
-                relaxed: false,
-                matched_terms: total_terms,
-                total_terms,
+        let mut result = (|| {
+            let matches_tok = |m: &Memory, tok: &str| -> bool {
+                let hay_content = m.content.to_lowercase();
+                let hay_tags = m.tags.to_lowercase();
+                let hay_kind = m.kind.to_lowercase();
+                let has = |v: &str| {
+                    hay_content.contains(v) || hay_tags.contains(v) || hay_kind.contains(v)
+                };
+                has(tok)
+                    || crate::context::expand_aliases(tok, &custom)
+                        .iter()
+                        .any(|v| has(v))
             };
-        }
 
-        if tokens.len() > 1 {
-            let mut relaxed: Vec<(usize, i32, Memory)> = candidates
+            let mut strict: Vec<Memory> = candidates
                 .iter()
-                .filter_map(|m| {
-                    let (score, hits) = crate::context::score_memory(m, trimmed, &tokens, &[], None);
-                    if hits > 0 {
-                        Some((hits, score, (*m).clone()))
-                    } else {
-                        None
-                    }
-                })
+                .filter(|m| tokens.iter().all(|tok| matches_tok(m, tok)))
+                .map(|m| (*m).clone())
                 .collect();
-            if !relaxed.is_empty() {
-                relaxed.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
-                let max_hits = relaxed[0].0;
-                let memories = relaxed.into_iter().take(limit).map(|(_, _, m)| m).collect();
+            if !strict.is_empty() {
+                strict.sort_by_cached_key(|m| {
+                    let (score, hits) = crate::context::score_memory_with_aliases(
+                        m,
+                        trimmed,
+                        &tokens,
+                        &[],
+                        None,
+                        &custom,
+                    );
+                    std::cmp::Reverse((hits, score))
+                });
+                strict.truncate(limit);
                 return crate::db::SearchResult {
-                    memories,
-                    relaxed: true,
-                    matched_terms: max_hits.min(total_terms),
+                    memories: strict,
+                    relaxed: false,
+                    matched_terms: total_terms,
                     total_terms,
                 };
             }
-        }
 
-        crate::db::SearchResult {
-            memories: Vec::new(),
-            relaxed: false,
-            matched_terms: 0,
-            total_terms,
+            if tokens.len() > 1 {
+                let mut relaxed: Vec<(usize, i32, Memory)> = candidates
+                    .iter()
+                    .filter_map(|m| {
+                        let (score, hits) = crate::context::score_memory_with_aliases(
+                            m,
+                            trimmed,
+                            &tokens,
+                            &[],
+                            None,
+                            &custom,
+                        );
+                        if hits > 0 {
+                            Some((hits, score, (*m).clone()))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if !relaxed.is_empty() {
+                    relaxed.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+                    let max_hits = relaxed[0].0;
+                    let memories = relaxed.into_iter().take(limit).map(|(_, _, m)| m).collect();
+                    return crate::db::SearchResult {
+                        memories,
+                        relaxed: true,
+                        matched_terms: max_hits.min(total_terms),
+                        total_terms,
+                    };
+                }
+            }
+
+            crate::db::SearchResult {
+                memories: Vec::new(),
+                relaxed: false,
+                matched_terms: 0,
+                total_terms,
+            }
+        })();
+        if result.memories.len() < limit {
+            if let Some(mut semantic) = crate::semantic::Query::new(query) {
+                semantic.supplement(&mut result, candidates.iter().copied(), limit);
+            }
         }
+        result
     }
 }
 

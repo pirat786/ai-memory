@@ -1,0 +1,181 @@
+use tiktoken_rs::o200k_base_singleton;
+
+/// Count ordinary text, including whitespace and special-token-looking user input.
+pub fn count(text: &str) -> usize {
+    o200k_base_singleton().count_ordinary(text)
+}
+
+pub fn emit(text: &str, stats: bool) {
+    if stats {
+        eprintln!("o200k_base: {} tokens", count(text))
+    }
+    print!("{text}");
+}
+
+/// Respect UTF-8 boundaries and count the final string, including headings and separators.
+fn prefix(text: &str, limit: usize) -> &str {
+    if limit == 0 {
+        return "";
+    }
+    let encoder = o200k_base_singleton();
+    let ids = encoder.encode_ordinary(text);
+    if ids.len() <= limit {
+        return text;
+    }
+    let mut end = limit;
+    while end > 0 {
+        if let Ok(bytes) = encoder.decode_bytes(&ids[..end]) {
+            if let Some(part) = text.get(..bytes.len()) {
+                if count(part) <= limit {
+                    return part;
+                }
+            }
+        }
+        end -= 1;
+    }
+    ""
+}
+
+pub fn task(sections: &[(&str, Vec<String>)], budget: usize) -> String {
+    let mut out = String::new();
+    let mut remaining = budget;
+    if budget < 64 {
+        let text = sections
+            .iter()
+            .filter_map(|(_, rows)| rows.first())
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n");
+        return prefix(&text, budget).to_owned();
+    }
+    let mut active = sections.iter().filter(|(_, rows)| !rows.is_empty()).count();
+    for (heading, rows) in sections {
+        if rows.is_empty() {
+            continue;
+        }
+        let first = format!("## {heading}\n{}\n", rows[0]);
+        let allowance = (remaining / active).max(count(&first).min(remaining));
+        active -= 1;
+        let mut block = format!("## {heading}\n");
+        let header_len = block.len();
+        for row in rows {
+            let next = format!("{block}{row}\n");
+            if count(&next) > allowance {
+                if !out.is_empty() && block.len() == header_len {
+                    break;
+                }
+                if block.len() == header_len && allowance > count(&block) + 4 {
+                    block = prefix(&next, allowance.saturating_sub(2))
+                        .trim_end()
+                        .to_owned();
+                    block.push_str("…\n");
+                }
+                break;
+            }
+            block = next;
+        }
+        if block.len() > header_len {
+            out.push_str(&block);
+            remaining = budget.saturating_sub(count(&out));
+        }
+    }
+    prefix(&out, budget).to_owned()
+}
+
+pub const DEFAULT_CONTEXT: usize = 1300;
+
+/// Keep complete ranked records and reserve space for project facts and requested code.
+pub fn context(
+    preview: &aimem_core::db::ContextPreview,
+    locations: &str,
+    notice: &str,
+    budget: usize,
+) -> String {
+    let rendered = &preview.rendered;
+    let whole = format!("{rendered}{locations}{notice}");
+    if count(&whole) <= budget {
+        return whole;
+    }
+    let Some((global, first)) = preview.records.first() else {
+        return prefix(&whole, budget).to_owned();
+    };
+    let headings = ["\n## Project Memory\n", "\n## Global Preferences & Rules\n"];
+    let intro = &rendered[..first.start - headings[*global as usize].len()];
+    let code = prefix(locations, budget / 2);
+    let suffix = "\n[Context shortened. Use --full or --query.]\n";
+    let available = budget.saturating_sub(count(code) + count(suffix));
+    if available < 20 {
+        return prefix(&whole, budget).to_owned();
+    }
+    let mut out = prefix(intro, available.min(budget / 3)).to_owned();
+    if !out.ends_with('\n') {
+        out.push('\n')
+    }
+    let has_project = preview.records.iter().any(|(global, _)| !*global);
+    for global in [true, false] {
+        let used = count(&out);
+        let room = available.saturating_sub(used);
+        let allowance = if global && has_project {
+            room * 3 / 5
+        } else {
+            room
+        };
+        let heading = headings[global as usize];
+        let mut section = String::from(heading);
+        let mut cost = count(heading);
+        for (is_global, range) in &preview.records {
+            if *is_global != global {
+                continue;
+            }
+            let line = &rendered[range.clone()];
+            let size = count(line);
+            if cost + size <= allowance {
+                section.push_str(line);
+                cost += size;
+            }
+        }
+        if section.len() > heading.len() {
+            out.push_str(&section)
+        }
+    }
+    out.push_str(code);
+    if count(&out) + count(suffix) <= budget {
+        out.push_str(suffix)
+    }
+    prefix(&out, budget).to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ordinary_text_matches_reference_o200k() {
+        for (text, expected) in [
+            ("Привет, мир!", 5),
+            ("привет мир 🔧\nhello_world()", 9),
+            ("<|endoftext|>", 7),
+            ("Поиск по заказам и файлам", 8),
+            ("\n\n✨你好🙂", 4),
+            ("fn hello_world() { println!(\"Привет\"); }", 11),
+            ("", 0),
+        ] {
+            assert_eq!(count(text), expected, "{text}");
+            for budget in 0..=expected {
+                let value = prefix(text, budget);
+                assert!(text.starts_with(value) && count(value) <= budget)
+            }
+        }
+    }
+
+    #[test]
+    fn every_budget_includes_headings_and_newlines() {
+        let sections = [
+            ("Code", vec!["日本語🚀 пример кода ".repeat(25)]),
+            ("Tests", vec!["test_search()".to_owned()]),
+        ];
+        for size in [1, 2, 7, 30, 63, 64, 75, 92, 120, 169, 300, 450] {
+            let result = task(&sections, size);
+            assert!(count(&result) <= size);
+        }
+    }
+}
