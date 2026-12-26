@@ -90,11 +90,44 @@ function t(key) {
   return dict[key];
 }
 
+const HTML_ESCAPE_MAP = {
+  '&': '&amp;',
+  '<': '&lt;',
+  '>': '&gt;',
+  '"': '&quot;',
+  "'": '&#39;',
+};
+let toastTimer = null;
+
 function toast(msg) {
   const el = document.getElementById('toast');
   el.textContent = msg;
   el.classList.add('show');
-  setTimeout(() => el.classList.remove('show'), 3200);
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 3200);
+}
+
+async function refreshDashboard({ status = false, projects = false, reset = false } = {}) {
+  const tasks = [];
+  if (status) tasks.push(loadStatus());
+  if (projects) tasks.push(loadProjects());
+  tasks.push(loadAnalytics());
+  tasks.push(reset ? resetAndLoadMemories() : loadMemories());
+  await Promise.all(tasks);
+}
+
+function setActiveProjectItem(projectId) {
+  for (const node of document.querySelectorAll('#projectList .project-item')) {
+    node.classList.toggle('active', node.dataset.projectId === projectId);
+  }
+}
+
+function openToolModal({ title, bodyHtml, copyPayload = null }) {
+  toolModalCopyPayload = copyPayload || '';
+  document.getElementById('toolModalTitle').textContent = title;
+  document.getElementById('toolModalCopyBtn').style.display = copyPayload != null ? 'inline-flex' : 'none';
+  document.getElementById('toolModalBody').innerHTML = bodyHtml;
+  document.getElementById('toolModal').classList.add('open');
 }
 
 function applyTranslations() {
@@ -206,10 +239,7 @@ async function toggleLang() {
   lang = lang === 'ru' ? 'en' : 'ru';
   localStorage.setItem('aimem_lang', lang);
   applyTranslations();
-  await loadStatus();
-  await loadProjects();
-  await loadAnalytics();
-  await loadMemories();
+  await refreshDashboard({ status: true, projects: true });
 }
 
 async function loadStatus() {
@@ -284,18 +314,19 @@ async function loadProjects() {
 
   const allEl = document.createElement('div');
   allEl.className = 'project-item' + (currentProjectId === 'all' ? ' active' : '');
+  allEl.dataset.projectId = 'all';
   allEl.innerHTML = `<div><div class="project-name">${escapeHtml(t('allProjects'))}</div><div class="project-sub">${escapeHtml(t('allProjectsSub'))}</div></div>`;
   allEl.onclick = () => {
     currentProjectId = 'all';
-    loadProjects();
-    loadAnalytics();
-    resetAndLoadMemories();
+    setActiveProjectItem('all');
+    refreshDashboard({ reset: true });
   };
   list.appendChild(allEl);
 
   for (const p of projects) {
     const el = document.createElement('div');
     el.className = 'project-item' + (currentProjectId === p.id ? ' active' : '');
+    el.dataset.projectId = p.id;
     el.innerHTML = `
       <div style="min-width:0">
         <div class="project-name">${escapeHtml(p.name)}</div>
@@ -305,9 +336,8 @@ async function loadProjects() {
     `;
     el.onclick = () => {
       currentProjectId = p.id;
-      loadProjects();
-      loadAnalytics();
-      resetAndLoadMemories();
+      setActiveProjectItem(p.id);
+      refreshDashboard({ reset: true });
     };
     list.appendChild(el);
   }
@@ -603,9 +633,7 @@ async function bulkDeleteSelected() {
     toast(`${t('deleted')}: ${n}`);
     selectedIds.clear();
     updateBulkBar();
-    await loadProjects();
-    await loadAnalytics();
-    await loadMemories();
+    await refreshDashboard({ projects: true });
   } catch (e) {
     toast(String(e));
   }
@@ -618,8 +646,7 @@ async function bulkChangeKind() {
     const n = await invoke('bulk_update_memories', { ids: [...selectedIds], kind, projectId: null });
     toast(`${t('saved')}: ${n}`);
     clearSelection();
-    await loadAnalytics();
-    await loadMemories();
+    await refreshDashboard();
   } catch (e) {
     toast(String(e));
   }
@@ -632,9 +659,7 @@ async function bulkMoveProject() {
     const n = await invoke('bulk_update_memories', { ids: [...selectedIds], kind: null, projectId });
     toast(`${t('saved')}: ${n}`);
     clearSelection();
-    await loadProjects();
-    await loadAnalytics();
-    await loadMemories();
+    await refreshDashboard({ projects: true });
   } catch (e) {
     toast(String(e));
   }
@@ -659,13 +684,9 @@ async function openDuplicatesFinder() {
     const groups = await invoke('find_duplicates', {
       projectId: currentProjectId === 'all' ? null : currentProjectId,
     });
-    toolModalCopyPayload = '';
-    document.getElementById('toolModalTitle').textContent = t('findDuplicatesBtn');
-    document.getElementById('toolModalCopyBtn').style.display = 'none';
-    if (!groups.length) {
-      document.getElementById('toolModalBody').innerHTML = `<div style="color:var(--muted);font-size:13px;">${escapeHtml(t('noDuplicates'))}</div>`;
-    } else {
-      document.getElementById('toolModalBody').innerHTML = groups.map((g) => `
+    const bodyHtml = !groups.length
+      ? `<div style="color:var(--muted);font-size:13px;">${escapeHtml(t('noDuplicates'))}</div>`
+      : groups.map((g) => `
         <div class="dup-group-card">
           <div style="display:flex;justify-content:space-between;margin-bottom:6px;">
             <span class="badge">${escapeHtml(g.reason === 'exact' ? t('dupExact') : t('dupSimilar'))}</span>
@@ -682,8 +703,7 @@ async function openDuplicatesFinder() {
           `).join('')}
         </div>
       `).join('');
-    }
-    document.getElementById('toolModal').classList.add('open');
+    openToolModal({ title: t('findDuplicatesBtn'), bodyHtml });
   } catch (e) {
     toast(String(e));
   }
@@ -851,9 +871,7 @@ async function addMemory() {
     document.getElementById('newContent').value = '';
     document.getElementById('newTags').value = '';
     toast(t('saved'));
-    await loadProjects();
-    await loadAnalytics();
-    await loadMemories();
+    await refreshDashboard({ projects: true });
   } catch (e) {
     toast(String(e));
   }
@@ -863,9 +881,7 @@ async function deleteMemory(id) {
   try {
     await invoke('delete_memory', { id });
     toast(t('deleted'));
-    await loadProjects();
-    await loadAnalytics();
-    await loadMemories();
+    await refreshDashboard({ projects: true });
   } catch (e) {
     toast(String(e));
   }
@@ -875,9 +891,7 @@ async function importMemories() {
   try {
     const res = await invoke('import_memories', { projectsDir: null });
     toast(`+${res.memories_imported} (${res.projects_touched} projects)`);
-    await loadProjects();
-    await loadAnalytics();
-    await loadMemories();
+    await refreshDashboard({ projects: true });
   } catch (e) {
     toast(String(e));
   }
@@ -891,10 +905,7 @@ async function syncNow() {
   try {
     const res = await invoke('sync_now');
     toast(`+${res.merged.memories_added} / ~${res.merged.memories_updated}`);
-    await loadStatus();
-    await loadProjects();
-    await loadAnalytics();
-    await loadMemories();
+    await refreshDashboard({ status: true, projects: true });
   } catch (e) {
     toast(String(e));
     await loadStatus();
@@ -908,7 +919,7 @@ async function openSettings() {
   try {
     const [autostart, inbox] = await Promise.all([invoke('get_autostart'), invoke('get_inbox_settings')]);
     document.getElementById('cfgAutostart').checked = autostart;
-    document.getElementById('inboxDirectory').value = (inbox.directory || '').replace(/^\\\\\?\\/, '');
+    document.getElementById('inboxDirectory').value = cleanRoot(inbox.directory);
     document.getElementById('inboxProjects').value = inbox.projects.join('\n');
     document.getElementById('optShowAnalytics').checked = uiPrefs.showAnalytics;
     document.getElementById('optCompactCards').checked = uiPrefs.compactCards;
@@ -1070,13 +1081,7 @@ async function installUpdate() {
 }
 
 function escapeHtml(str) {
-  return String(str).replace(/[&<>"']/g, (c) => ({
-    '&': '&amp;',
-    '<': '&lt;',
-    '>': '&gt;',
-    '"': '&quot;',
-    "'": '&#39;',
-  }[c]));
+  return String(str).replace(/[&<>"']/g, (c) => HTML_ESCAPE_MAP[c]);
 }
 
 (async () => {
@@ -1138,14 +1143,6 @@ function escapeHtml(str) {
     }
   });
   await listen('update-check-error', (e) => toast(t('updateErr') + e.payload));
-  await loadStatus();
-  await loadProjects();
-  await loadAnalytics();
-  await loadMemories();
-  await listen('memory-synced', async () => {
-    await loadStatus();
-    await loadProjects();
-    await loadAnalytics();
-    await loadMemories();
-  });
+  await refreshDashboard({ status: true, projects: true });
+  await listen('memory-synced', () => refreshDashboard({ status: true, projects: true }));
 })();

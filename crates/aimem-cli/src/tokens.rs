@@ -43,15 +43,6 @@ pub fn count(text: &str) -> usize {
     o200k_base_singleton().count_ordinary(text)
 }
 
-#[allow(dead_code)]
-pub fn emit(text: &str, stats: bool) {
-    if stats {
-        eprintln!("o200k_base: {} tokens", count(text))
-    }
-    crate::stats::record_output(text);
-    print!("{text}");
-}
-
 /// Respect UTF-8 boundaries and count the final string, including headings and separators.
 fn prefix(text: &str, limit: usize) -> &str {
     if limit == 0 {
@@ -127,21 +118,31 @@ pub fn task(sections: &[(&str, Vec<String>)], budget: usize) -> String {
         active -= 1;
         let mut block = format!("## {heading}\n");
         let header_len = block.len();
+        let mut block_tokens = count(&block);
         for row in rows {
-            let next = format!("{block}{row}\n");
-            if count(&next) > allowance {
+            let row_tokens = count(row) + 1;
+            if block_tokens + row_tokens > allowance {
+                let candidate = format!("{block}{row}\n");
+                let exact = count(&candidate);
+                if exact <= allowance {
+                    block = candidate;
+                    block_tokens = exact;
+                    continue;
+                }
                 if !out.is_empty() && block.len() == header_len {
                     break;
                 }
-                if block.len() == header_len && allowance > count(&block) + 4 {
-                    block = prefix(&next, allowance.saturating_sub(2))
+                if block.len() == header_len && allowance > block_tokens + 4 {
+                    block = prefix(&candidate, allowance.saturating_sub(2))
                         .trim_end()
                         .to_owned();
                     block.push_str("…\n");
                 }
                 break;
             }
-            block = next;
+            block.push_str(row);
+            block.push('\n');
+            block_tokens += row_tokens;
         }
         if block.len() > header_len {
             out.push_str(&block);
@@ -154,53 +155,61 @@ pub fn task(sections: &[(&str, Vec<String>)], budget: usize) -> String {
 pub const DEFAULT_CONTEXT: usize = 1300;
 pub const SMART_CONTEXT: usize = 500;
 
-/// Strict token budget prioritizing `## Core Context` (up to 75%) before `## Additional Context`.
-pub fn context_smart(
+struct ContextBudgetSpec {
+    headings: [&'static str; 2],
+    suffix: &'static str,
+    intro_div: usize,
+    min_available: usize,
+    primary_num: usize,
+    primary_den: usize,
+    primary_floor: usize,
+}
+
+fn context_budgeted(
     preview: &aimem_core::db::ContextPreview,
     locations: &str,
     notice: &str,
     budget: usize,
+    spec: ContextBudgetSpec,
 ) -> String {
     let rendered = &preview.rendered;
     let whole = format!("{rendered}{locations}{notice}");
     if count(&whole) <= budget {
         return whole;
     }
-    let Some((first_is_core, first)) = preview.records.first() else {
+    let Some((first_primary, first)) = preview.records.first() else {
         return prefix(&whole, budget).to_owned();
     };
-    let headings = ["\n## Additional Context\n", "\n## Core Context\n"];
     let intro_end = first
         .start
-        .saturating_sub(headings[*first_is_core as usize].len());
+        .saturating_sub(spec.headings[*first_primary as usize].len());
     let intro = &rendered[..intro_end];
     let code = prefix(locations, budget / 2);
-    let suffix = "\n[Shortened. Use --query or --full.]\n";
-    let available = budget.saturating_sub(count(code) + count(suffix));
-    if available < 24 {
+    let available = budget.saturating_sub(count(code) + count(spec.suffix));
+    if available < spec.min_available {
         return prefix(&whole, budget).to_owned();
     }
-    let mut out = prefix(intro, available.min(budget / 5)).to_owned();
+    let mut out = prefix(intro, available.min(budget / spec.intro_div)).to_owned();
     if !out.ends_with('\n') {
         out.push('\n');
     }
-    let has_extra = preview.records.iter().any(|(is_core, _)| !*is_core);
-    for is_core in [true, false] {
+    let has_secondary = preview.records.iter().any(|(flag, _)| !*flag);
+    for is_primary in [true, false] {
         let used = count(&out);
         let room = available.saturating_sub(used);
         if room < 8 {
             break;
         }
-        let allowance = if is_core && has_extra {
-            (room * 3 / 4).max(room.min(60))
+        let allowance = if is_primary && has_secondary {
+            (room * spec.primary_num / spec.primary_den).max(room.min(spec.primary_floor))
         } else {
             room
         };
-        let heading = headings[is_core as usize];
+        let heading = spec.headings[is_primary as usize];
         let mut section = String::from(heading);
         let mut cost = count(heading);
-        for (rec_core, range) in &preview.records {
-            if *rec_core != is_core {
+        for (rec_primary, range) in &preview.records {
+            if *rec_primary != is_primary {
                 continue;
             }
             let line = &rendered[range.clone()];
@@ -215,10 +224,34 @@ pub fn context_smart(
         }
     }
     out.push_str(code);
-    if count(&out) + count(suffix) <= budget {
-        out.push_str(suffix);
+    if count(&out) + count(spec.suffix) <= budget {
+        out.push_str(spec.suffix);
     }
     prefix(&out, budget).to_owned()
+}
+
+/// Strict token budget prioritizing `## Core Context` (up to 75%) before `## Additional Context`.
+pub fn context_smart(
+    preview: &aimem_core::db::ContextPreview,
+    locations: &str,
+    notice: &str,
+    budget: usize,
+) -> String {
+    context_budgeted(
+        preview,
+        locations,
+        notice,
+        budget,
+        ContextBudgetSpec {
+            headings: ["\n## Additional Context\n", "\n## Core Context\n"],
+            suffix: "\n[Shortened. Use --query or --full.]\n",
+            intro_div: 5,
+            min_available: 24,
+            primary_num: 3,
+            primary_den: 4,
+            primary_floor: 60,
+        },
+    )
 }
 
 /// Keep complete ranked records and reserve space for project facts and requested code.
@@ -228,58 +261,21 @@ pub fn context(
     notice: &str,
     budget: usize,
 ) -> String {
-    let rendered = &preview.rendered;
-    let whole = format!("{rendered}{locations}{notice}");
-    if count(&whole) <= budget {
-        return whole;
-    }
-    let Some((global, first)) = preview.records.first() else {
-        return prefix(&whole, budget).to_owned();
-    };
-    let headings = ["\n## Project Memory\n", "\n## Global Preferences & Rules\n"];
-    let intro = &rendered[..first.start - headings[*global as usize].len()];
-    let code = prefix(locations, budget / 2);
-    let suffix = "\n[Context shortened. Use --full or --query.]\n";
-    let available = budget.saturating_sub(count(code) + count(suffix));
-    if available < 20 {
-        return prefix(&whole, budget).to_owned();
-    }
-    let mut out = prefix(intro, available.min(budget / 3)).to_owned();
-    if !out.ends_with('\n') {
-        out.push('\n')
-    }
-    let has_project = preview.records.iter().any(|(global, _)| !*global);
-    for global in [true, false] {
-        let used = count(&out);
-        let room = available.saturating_sub(used);
-        let allowance = if global && has_project {
-            room * 3 / 5
-        } else {
-            room
-        };
-        let heading = headings[global as usize];
-        let mut section = String::from(heading);
-        let mut cost = count(heading);
-        for (is_global, range) in &preview.records {
-            if *is_global != global {
-                continue;
-            }
-            let line = &rendered[range.clone()];
-            let size = count(line);
-            if cost + size <= allowance {
-                section.push_str(line);
-                cost += size;
-            }
-        }
-        if section.len() > heading.len() {
-            out.push_str(&section)
-        }
-    }
-    out.push_str(code);
-    if count(&out) + count(suffix) <= budget {
-        out.push_str(suffix)
-    }
-    prefix(&out, budget).to_owned()
+    context_budgeted(
+        preview,
+        locations,
+        notice,
+        budget,
+        ContextBudgetSpec {
+            headings: ["\n## Project Memory\n", "\n## Global Preferences & Rules\n"],
+            suffix: "\n[Context shortened. Use --full or --query.]\n",
+            intro_div: 3,
+            min_available: 20,
+            primary_num: 3,
+            primary_den: 5,
+            primary_floor: 0,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -340,5 +336,16 @@ mod tests {
         assert!(count(&out) <= 250, "got {} tokens", count(&out));
         assert!(out.contains("## Code"), "{out}");
         assert!(out.contains("## Memory"), "{out}");
+    }
+
+    #[test]
+    fn context_budget_handles_short_record_start_without_underflow() {
+        let preview = aimem_core::db::ContextPreview {
+            rendered: "- [note#11111111] alpha beta gamma delta epsilon zeta eta theta\n".repeat(4),
+            records: vec![(true, 0..64)],
+            ..Default::default()
+        };
+        let out = context(&preview, "", "", 20);
+        assert!(count(&out) <= 20, "got {} tokens", count(&out));
     }
 }

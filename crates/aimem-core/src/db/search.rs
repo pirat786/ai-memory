@@ -27,8 +27,9 @@ pub fn jaccard_similarity(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
     if a.is_empty() && b.is_empty() {
         return 1.0;
     }
-    let inter = a.intersection(b).count();
-    let union = a.union(b).count();
+    let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    let inter = small.iter().filter(|k| large.contains(*k)).count();
+    let union = a.len() + b.len() - inter;
     if union == 0 {
         0.0
     } else {
@@ -36,7 +37,7 @@ pub fn jaccard_similarity(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
     }
 }
 
-fn matches_filters(m: &Memory, opts: &SearchOptions) -> bool {
+pub(crate) fn matches_filters(m: &Memory, opts: &SearchOptions) -> bool {
     if !opts.include_inactive && crate::context::inactive(m) {
         return false;
     }
@@ -66,16 +67,9 @@ impl Database {
             .filter(|m| pid.is_none_or(|p| m.project_id == p))
             .collect();
 
-        let normalize = |s: &str| -> String {
-            s.split_whitespace()
-                .map(|w| w.to_lowercase())
-                .collect::<Vec<_>>()
-                .join(" ")
-        };
-
         let mut exact_map: HashMap<(String, String), Vec<Memory>> = HashMap::new();
         for m in &items {
-            let key = (m.project_id.clone(), normalize(&m.content));
+            let key = (m.project_id.clone(), crate::text::normalize_ws_lower(&m.content));
             exact_map.entry(key).or_default().push(m.clone());
         }
 
@@ -482,36 +476,19 @@ impl Database {
         limit: i64,
     ) -> Result<Vec<Memory>> {
         let like = format!("%{}%", escape_like(term));
-        let mut results = Vec::new();
-        if let Some(pid) = project_id {
-            let mut stmt = self.conn.prepare(
-                "SELECT id, project_id, kind, content, tags, source_agent, created_at, updated_at, deleted_at
-                 FROM memories
-                 WHERE deleted_at IS NULL
-                   AND (project_id = ?2 OR project_id = 'global')
-                   AND (content LIKE ?1 ESCAPE '\\' OR tags LIKE ?1 ESCAPE '\\')
-                 ORDER BY updated_at DESC
-                 LIMIT ?3",
-            )?;
-            let rows = stmt.query_map(params![like, pid, limit], row_to_memory)?;
-            for r in rows {
-                results.push(r?);
-            }
-        } else {
-            let mut stmt = self.conn.prepare(
-                "SELECT id, project_id, kind, content, tags, source_agent, created_at, updated_at, deleted_at
-                 FROM memories
-                 WHERE deleted_at IS NULL
-                   AND (content LIKE ?1 ESCAPE '\\' OR tags LIKE ?1 ESCAPE '\\')
-                 ORDER BY updated_at DESC
-                 LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![like, limit], row_to_memory)?;
-            for r in rows {
-                results.push(r?);
-            }
-        }
-        Ok(results)
+        let mut stmt = self.conn.prepare(
+            "SELECT id, project_id, kind, content, tags, source_agent, created_at, updated_at, deleted_at
+             FROM memories
+             WHERE deleted_at IS NULL
+               AND (?2 IS NULL OR project_id = ?2 OR project_id = 'global')
+               AND (content LIKE ?1 ESCAPE '\\' OR tags LIKE ?1 ESCAPE '\\')
+             ORDER BY updated_at DESC
+             LIMIT ?3",
+        )?;
+        let rows = stmt
+            .query_map(params![like, project_id, limit], row_to_memory)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 }
 

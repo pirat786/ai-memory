@@ -4,7 +4,7 @@ use std::path::Path;
 use tree_sitter::{Node, Parser};
 
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
-enum Lang {
+pub(super) enum Lang {
     Rust,
     Python,
     TypeScript,
@@ -1082,7 +1082,7 @@ fn parse_unit(
     walker.visit(tree.root_node());
 }
 
-fn parse_with_cache(
+pub(super) fn parse_with_cache(
     parsers: &mut HashMap<Lang, Parser>,
     file: &str,
     source: &str,
@@ -1102,17 +1102,28 @@ fn parse_with_cache(
         file: file.to_string(),
         nodes,
         edges,
+        source: None,
     })
 }
 
-pub(super) fn function_bodies(file: &str, source: &str) -> Vec<(usize, [u8; 32])> {
+pub(super) fn function_bodies_with_cache(
+    parsers: &mut HashMap<Lang, Parser>,
+    file: &str,
+    source: &str,
+) -> Vec<(usize, [u8; 32])> {
     use sha2::{Digest, Sha256};
     let mut result = Vec::new();
-    let Some(lang) = detect(file).and_then(ts_language) else {
+    let Some(lang) = detect(file) else {
         return result;
     };
-    let mut parser = Parser::new();
-    if parser.set_language(&lang).is_err() {
+    let parser = parsers.entry(lang).or_insert_with(|| {
+        let mut p = Parser::new();
+        if let Some(ts_lang) = ts_language(lang) {
+            let _ = p.set_language(&ts_lang);
+        }
+        p
+    });
+    if parser.language().is_none() {
         return result;
     }
     let Some(tree) = parser.parse(source, None) else {
@@ -1146,6 +1157,7 @@ pub(super) fn function_bodies(file: &str, source: &str) -> Vec<(usize, [u8; 32])
     result
 }
 
+#[cfg(test)]
 pub(super) fn parse_source(file: &str, source: &str) -> Option<Parsed> {
     let mut parsers = HashMap::new();
     parse_with_cache(&mut parsers, file, source)
@@ -1187,7 +1199,8 @@ pub(super) fn parse_files(root: &Path, files: &[String]) -> Vec<Parsed> {
         let Ok(source) = String::from_utf8(bytes) else {
             continue;
         };
-        if let Some(parsed) = parse_with_cache(&mut parsers, file, &source) {
+        if let Some(mut parsed) = parse_with_cache(&mut parsers, file, &source) {
+            parsed.source = Some(source);
             remaining = remaining.saturating_sub(len);
             out.push(parsed);
         }

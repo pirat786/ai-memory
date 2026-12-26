@@ -22,10 +22,13 @@ pub use brief::{
     brief, diff_from, diff_impact, format_brief, format_diff_impact, Brief, BriefMemory, DiffImpact,
 };
 pub use query::{
-    compact_map, diagram, file_symbols, impact, lookup, prompt_hints, tree, view, Diagram,
-    ModuleEdge, ProjectTree, TreeFile, TreeHub, TreeSymbol, View,
+    compact_map, diagram, file_symbols, impact, is_test_path, lookup, module_key, prompt_hints,
+    tree, view, Diagram, ModuleEdge, ProjectTree, TreeFile, TreeHub, TreeSymbol, View,
 };
-use rusqlite::{params, Connection, OpenFlags};
+pub fn graph_db_path(id: &str) -> PathBuf {
+    storage::path(id)
+}
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::Serialize;
 use std::{
     collections::HashMap,
@@ -123,10 +126,39 @@ pub fn status(id: &str) -> Result<Option<Stats>> {
     stats(&path).map(Some)
 }
 
+pub(super) fn table_exists(c: &Connection, name: &str) -> bool {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        [name],
+        |r| r.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
+pub(super) fn resolve_file_path(c: &Connection, target: &str) -> Result<Option<String>> {
+    let norm = target.trim().replace('\\', "/");
+    if norm.is_empty() {
+        return Ok(None);
+    }
+    c.query_row(
+        "SELECT path FROM files
+         WHERE lower(replace(path, '\\', '/')) = lower(?1)
+            OR lower(replace(path, '\\', '/')) LIKE ('%/' || lower(?1))
+         ORDER BY length(path) ASC LIMIT 1",
+        [&norm],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+pub type ResolvedRefItem = (String, String, Option<(String, u32)>);
+pub type BenchmarkSample = (Vec<(String, String)>, Vec<(String, String, String)>);
+
 pub fn resolve_refs(
     project_id: &str,
     refs: &[(String, String)],
-) -> Result<Option<Vec<(String, String, Option<(String, u32)>)>>> {
+) -> Result<Option<Vec<ResolvedRefItem>>> {
     let path = storage::path(project_id);
     if !path.is_file() {
         return Ok(None);
@@ -217,6 +249,35 @@ fn insert(c: &Connection, p: engine::Parsed, stamp: &str) -> Result<()> {
     insert_full(c, p, stamp, "", "", None, None)
 }
 
+fn index_parsed_file(
+    tx: &Connection,
+    root: &Path,
+    mut p: engine::Parsed,
+    tag: &str,
+    encoder: Option<&mut crate::semantic::Encoder>,
+) -> Result<Vec<String>> {
+    let sym_lines: Vec<(String, u32)> = p.nodes.iter().map(|(n, _, _, l)| (n.clone(), *l)).collect();
+    let syms: Vec<String> = p.nodes.iter().map(|n| n.0.clone()).collect();
+    let owned_src = if p.source.is_none() {
+        fs::read_to_string(root.join(&p.file)).ok()
+    } else {
+        None
+    };
+    let src_ref = p.source.as_deref().or(owned_src.as_deref());
+    let (doc, body, facts) = src_ref
+        .map(|src| {
+            (
+                docs::extract_docs(&p.file, src),
+                docs::extract_body_terms(src),
+                arch::extract_file_facts(&p.file, src, &sym_lines),
+            )
+        })
+        .unwrap_or_default();
+    p.source = None;
+    insert_full(tx, p, tag, &doc, &body, Some(&facts), encoder)?;
+    Ok(syms)
+}
+
 fn insert_full(
     c: &Connection,
     p: engine::Parsed,
@@ -224,7 +285,7 @@ fn insert_full(
     docs: &str,
     body: &str,
     arch_facts: Option<&arch::FileArchFacts>,
-    mut encoder: Option<&mut crate::semantic::Encoder>,
+    encoder: Option<&mut crate::semantic::Encoder>,
 ) -> Result<()> {
     delete_file_by_path(c, &p.file)?;
     c.execute(
@@ -261,7 +322,7 @@ fn insert_full(
     if let Some(facts) = arch_facts {
         insert_arch_facts(c, id, facts)?;
     }
-    if let Some(enc) = encoder.as_deref_mut() {
+    if let Some(enc) = encoder {
         let embed_text = docs::file_embed_text(&p.file, &node_names, docs);
         if let Some(blob) = enc.encode_quantized(&embed_text) {
             c.execute(
@@ -290,12 +351,17 @@ fn rebuild_vocab(c: &Connection) -> Result<()> {
         )?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut syms_stmt = c.prepare_cached("SELECT name FROM nodes WHERE file = ?1")?;
+    let mut syms_by_file: HashMap<i64, Vec<String>> = HashMap::with_capacity(files.len());
+    {
+        let mut syms_stmt = c.prepare("SELECT file, name FROM nodes")?;
+        for row in syms_stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))? {
+            let (fid, name) = row?;
+            syms_by_file.entry(fid).or_default().push(name);
+        }
+    }
     for (fid, path, doc) in files {
-        let syms: Vec<String> = syms_stmt
-            .query_map([fid], |r| r.get(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for term in docs::extract_terms(&path, &syms, &doc) {
+        let syms = syms_by_file.get(&fid).map(Vec::as_slice).unwrap_or(&[]);
+        for term in docs::extract_terms(&path, syms, &doc) {
             *dfs.entry(term).or_default() += 1;
         }
     }
@@ -430,21 +496,7 @@ fn refresh(c: &mut Connection, root: &Path, id: &str, force: bool) -> Result<(us
             let tag = tags
                 .remove(&p.file)
                 .ok_or_else(|| fail("Unexpected parser path"))?;
-            let sym_lines: Vec<(String, u32)> = p
-                .nodes
-                .iter()
-                .map(|(n, _, _, l)| (n.clone(), *l))
-                .collect();
-            let (doc, body, facts) = fs::read_to_string(root.join(&p.file))
-                .map(|src| {
-                    (
-                        docs::extract_docs(&p.file, &src),
-                        docs::extract_body_terms(&src),
-                        arch::extract_file_facts(&p.file, &src, &sym_lines),
-                    )
-                })
-                .unwrap_or_default();
-            insert_full(&tx, p, tag, &doc, &body, Some(&facts), encoder.as_mut())?;
+            index_parsed_file(&tx, root, p, tag, encoder.as_mut())?;
             parsed += 1;
         }
         if let Some(file) = tags.keys().find(|file| parser::supports(file)) {
@@ -726,13 +778,10 @@ pub fn ensure_fresh(root: &Path, id: &str) -> bool {
     }
 }
 
-pub fn sample_benchmark_data(
-    project_id: &str,
-    data_root: &Path,
-) -> Result<(Vec<(String, String)>, Vec<(String, String, String)>)> {
-    use sha2::{Digest, Sha256};
-    let hash = format!("{:x}", Sha256::digest(project_id.as_bytes()));
-    let db_path = data_root.join("graphs").join(format!("{hash}.sqlite"));
+pub fn sample_benchmark_data(project_id: &str, data_root: &Path) -> Result<BenchmarkSample> {
+    let db_path = data_root
+        .join("graphs")
+        .join(graph_db_path(project_id).file_name().unwrap_or_default());
     if !db_path.is_file() {
         return Ok((Vec::new(), Vec::new()));
     }
@@ -839,25 +888,27 @@ pub fn index_files(root: &Path, id: &str, rel_paths: &[String]) -> Result<usize>
         let mut new_terms = Vec::new();
         for p in rows {
             if let Some(tag) = tags.remove(&p.file) {
-                let sym_lines: Vec<(String, u32)> = p
-                    .nodes
-                    .iter()
-                    .map(|(n, _, _, l)| (n.clone(), *l))
-                    .collect();
-                let (doc, body, facts) = fs::read_to_string(root.join(&p.file))
-                    .map(|src| {
-                        (
-                            docs::extract_docs(&p.file, &src),
-                            docs::extract_body_terms(&src),
-                            arch::extract_file_facts(&p.file, &src, &sym_lines),
-                        )
-                    })
-                    .unwrap_or_default();
-                let syms: Vec<String> = p.nodes.iter().map(|n| n.0.clone()).collect();
+                let file_name = p.file.clone();
+                let owned_src = if p.source.is_none() {
+                    fs::read_to_string(root.join(&file_name)).ok()
+                } else {
+                    None
+                };
                 if rel_paths.len() <= 10 {
-                    new_terms.extend(docs::extract_terms(&p.file, &syms, &doc));
+                    let syms: Vec<String> = p.nodes.iter().map(|n| n.0.clone()).collect();
+                    let doc = p
+                        .source
+                        .as_deref()
+                        .or(owned_src.as_deref())
+                        .map(|src| docs::extract_docs(&file_name, src))
+                        .unwrap_or_default();
+                    new_terms.extend(docs::extract_terms(&file_name, &syms, &doc));
                 }
-                insert_full(&tx, p, &tag, &doc, &body, Some(&facts), encoder.as_mut())?;
+                let mut parsed = p;
+                if parsed.source.is_none() {
+                    parsed.source = owned_src;
+                }
+                index_parsed_file(&tx, &root, parsed, &tag, encoder.as_mut())?;
                 updated_count += 1;
             }
         }

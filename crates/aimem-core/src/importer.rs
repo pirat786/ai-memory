@@ -1,18 +1,16 @@
 use crate::db::{load_config, normalize_kind, Database};
 use crate::project::detect_project;
-use crate::rules::home_dir;
+use crate::rules::{home_dir, END_MARKER as OUR_END, START_MARKER as OUR_START};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-
-const OUR_START: &str = "<!-- AI-MEMORY-START -->";
-const OUR_END: &str = "<!-- AI-MEMORY-END -->";
 
 struct ImportCtx<'a> {
     db: &'a Database,
     report: ImportReport,
     touched_projects: HashSet<String>,
     seen_cache: HashMap<String, HashSet<String>>,
+    mem_cache: HashMap<String, Vec<crate::db::Memory>>,
 }
 
 impl<'a> ImportCtx<'a> {
@@ -22,17 +20,26 @@ impl<'a> ImportCtx<'a> {
             report: ImportReport::default(),
             touched_projects: HashSet::new(),
             seen_cache: HashMap::new(),
+            mem_cache: HashMap::new(),
         }
     }
 
-    fn is_duplicate(&mut self, project_id: &str, content: &str) -> Result<bool, String> {
-        if !self.seen_cache.contains_key(project_id) {
+    fn load_project_memories(&mut self, project_id: &str) -> Result<&[crate::db::Memory], String> {
+        if !self.mem_cache.contains_key(project_id) {
             let existing = self
                 .db
                 .list_memories(Some(project_id), 10000)
                 .map_err(|e| e.to_string())?;
-            let set = existing
-                .into_iter()
+            self.mem_cache.insert(project_id.to_string(), existing);
+        }
+        Ok(self.mem_cache.get(project_id).unwrap())
+    }
+
+    fn is_duplicate(&mut self, project_id: &str, content: &str) -> Result<bool, String> {
+        if !self.seen_cache.contains_key(project_id) {
+            let set = self
+                .load_project_memories(project_id)?
+                .iter()
                 .map(|m| m.content.trim().to_string())
                 .collect();
             self.seen_cache.insert(project_id.to_string(), set);
@@ -65,14 +72,12 @@ fn default_scan_roots(home: &Path) -> Vec<PathBuf> {
             .filter(|p| p.is_dir())
             .collect();
     }
-    let mut candidates = vec![
+    let candidates = vec![
         home.join("Projects"),
         home.join("Cods"),
         home.join("dev"),
         home.join("src"),
     ];
-    #[cfg(target_os = "windows")]
-    candidates.push(PathBuf::from(r"C:\RABOTA\Cods"));
     candidates.into_iter().filter(|p| p.is_dir()).collect()
 }
 
@@ -369,7 +374,7 @@ fn decode_windows_claude_path(encoded: &str) -> Option<PathBuf> {
                     Some((char_count, name_norm, e.path()))
                 })
                 .collect();
-            candidates.sort_by(|a, b| b.0.cmp(&a.0));
+            candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
             let rest_norm: String = rest
                 .chars()
                 .map(|c| {
@@ -446,10 +451,18 @@ fn import_markdown_file(
         .unwrap_or("memory.md");
     let title_prefix = fm_title.as_deref().map(|t| format!("[{t}] ({file_label})")).unwrap_or_else(|| format!("[{file_label}]"));
 
-    let existing = ctx
-        .db
-        .list_memories(Some(project_id), 10000)
-        .map_err(|e| e.to_string())?;
+    let existing_by_tag: HashMap<String, (String, String, String)> = {
+        let mut map = HashMap::new();
+        for m in ctx.load_project_memories(project_id)? {
+            for t in crate::context::tags(m) {
+                if t.starts_with("source_file:") {
+                    map.entry(t.to_string())
+                        .or_insert_with(|| (m.id.clone(), m.content.clone(), m.tags.clone()));
+                }
+            }
+        }
+        map
+    };
 
     let sections = split_markdown_sections(body_trimmed, 650);
     for (idx, section) in sections.iter().enumerate() {
@@ -459,15 +472,13 @@ fn import_markdown_file(
             format!("source_file:{file_label}#{}", idx + 1)
         };
         let content = format!("{title_prefix}\n{section}");
-        if let Some(prev) = existing.iter().find(|m| {
-            crate::context::tags(m).any(|t| t == source_tag)
-        }) {
-            if prev.content.trim() == content.trim() {
+        if let Some((prev_id, prev_content, prev_tags)) = existing_by_tag.get(&source_tag) {
+            if prev_content.trim() == content.trim() {
                 ctx.report.memories_skipped_duplicate += 1;
                 continue;
             }
             ctx.db
-                .update_memory(&prev.id, Some(&kind), Some(&content), Some(&prev.tags))
+                .update_memory(prev_id, Some(&kind), Some(&content), Some(prev_tags))
                 .map_err(|e| e.to_string())?;
             ctx.report.memories_imported += 1;
             ctx.touched_projects.insert(project_id.to_string());

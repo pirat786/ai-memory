@@ -23,17 +23,17 @@ pub struct View {
     pub matches: usize,
 }
 
-fn parse_query(query: &str) -> Result<(String, Option<String>, bool)> {
+fn parse_query_with_aliases(
+    query: &str,
+    aliases: &HashMap<String, String>,
+) -> Result<(String, Option<String>, bool)> {
     if query.len() > 512 || query.chars().any(char::is_control) {
         return Err(fail("Invalid query"));
     }
     let trimmed = query.trim();
-    let config = crate::db::load_config();
-    let trimmed = config
-        .aliases
-        .get(&trimmed.to_lowercase())
-        .map(String::as_str)
-        .unwrap_or(trimmed);
+    let lower_orig = trimmed.to_lowercase();
+    let trimmed = aliases.get(&lower_orig).map(String::as_str).unwrap_or(trimmed);
+    let lower = trimmed.to_ascii_lowercase();
     let is_path = trimmed.contains('/')
         || trimmed.contains('\\')
         || [
@@ -41,7 +41,7 @@ fn parse_query(query: &str) -> Result<(String, Option<String>, bool)> {
             ".c", ".h",
         ]
         .iter()
-        .any(|ext| trimmed.to_lowercase().ends_with(ext));
+        .any(|ext| lower.ends_with(ext));
     if is_path {
         return Ok((trimmed.to_string(), None, true));
     }
@@ -61,6 +61,11 @@ fn parse_query(query: &str) -> Result<(String, Option<String>, bool)> {
         ));
     }
     Ok((clean.to_string(), None, false))
+}
+
+fn parse_query(query: &str) -> Result<(String, Option<String>, bool)> {
+    let config = crate::db::load_config();
+    parse_query_with_aliases(query, &config.aliases)
 }
 
 fn norm_ident(s: &str) -> String {
@@ -140,19 +145,21 @@ pub(super) fn query_db(c: &Connection, q: &str, limit: usize, offset: usize) -> 
                     "SELECT name,label,kind,path,line FROM nodes JOIN files ON files.id=nodes.file",
                 )?;
                 let all_rows = stmt.query_map([], |r| {
-                    Ok(Item {
-                        name: r.get(0)?,
+                    let raw_name = r.get_ref(0)?.as_str()?;
+                    if !norm_ident(raw_name).contains(&qnorm) {
+                        return Ok(None);
+                    }
+                    Ok(Some(Item {
+                        name: raw_name.to_string(),
                         label: r.get(1)?,
                         kind: r.get(2)?,
                         file: r.get(3)?,
                         line: r.get(4)?,
                         lines: Vec::new(),
-                    })
+                    }))
                 })?;
-                for r in all_rows.flatten() {
-                    if norm_ident(&r.name).contains(&qnorm) {
-                        defs.push(r);
-                    }
+                for r in all_rows.flatten().flatten() {
+                    defs.push(r);
                 }
                 total_m = defs.len();
             }
@@ -500,7 +507,7 @@ pub struct ProjectTree {
     pub files: Vec<TreeFile>,
 }
 
-pub(super) fn is_test_path(path: &str) -> bool {
+pub fn is_test_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     lower.starts_with("tests.")
         || lower.starts_with("spec/")
@@ -546,7 +553,7 @@ pub(super) fn ambiguous_names(c: &Connection) -> Result<HashSet<String>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-pub(super) fn module_key(path: &str) -> String {
+pub fn module_key(path: &str) -> String {
     let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
     if parts.len() <= 1 {
         return "(root)".to_string();
@@ -1017,30 +1024,50 @@ pub(super) fn build_file_symbols(c: &Connection, file_path: &str) -> Result<Vec<
     let mut stmt = c.prepare(
         "SELECT name, label, kind, line FROM nodes WHERE file=?1 ORDER BY line ASC, name ASC",
     )?;
-    let mut inc_stmt = c.prepare_cached("SELECT count(*) FROM calls WHERE dst=?1")?;
-    let mut out_stmt = c.prepare_cached("SELECT count(*) FROM calls WHERE src=?1")?;
-    let rows = stmt.query_map([file_id], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, u32>(3)?,
-        ))
-    })?;
-    let mut out = Vec::new();
-    for r in rows {
-        let (name, label, kind, line) = r?;
-        let incoming: usize = inc_stmt.query_row([&name], |r| r.get(0))?;
-        let outgoing: usize = out_stmt.query_row([&name], |r| r.get(0))?;
-        out.push(TreeSymbol {
-            name,
-            label,
-            kind,
-            line,
-            incoming,
-            outgoing,
-        });
+    let rows: Vec<(String, String, String, u32)> = stmt
+        .query_map([file_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut incoming_map: HashMap<String, usize> = HashMap::new();
+    {
+        let mut inc_stmt = c.prepare_cached(
+            "SELECT calls.dst, count(*) FROM calls
+             WHERE calls.dst IN (SELECT name FROM nodes WHERE file=?1)
+             GROUP BY calls.dst",
+        )?;
+        for r in inc_stmt.query_map([file_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, usize>(1)?)))? {
+            let (name, cnt) = r?;
+            incoming_map.insert(name, cnt);
+        }
     }
+    let mut outgoing_map: HashMap<String, usize> = HashMap::new();
+    {
+        let mut out_stmt = c.prepare_cached(
+            "SELECT calls.src, count(*) FROM calls
+             WHERE calls.src IN (SELECT name FROM nodes WHERE file=?1)
+             GROUP BY calls.src",
+        )?;
+        for r in out_stmt.query_map([file_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, usize>(1)?)))? {
+            let (name, cnt) = r?;
+            outgoing_map.insert(name, cnt);
+        }
+    }
+    let out = rows
+        .into_iter()
+        .map(|(name, label, kind, line)| {
+            let incoming = *incoming_map.get(&name).unwrap_or(&0);
+            let outgoing = *outgoing_map.get(&name).unwrap_or(&0);
+            TreeSymbol {
+                name,
+                label,
+                kind,
+                line,
+                incoming,
+                outgoing,
+            }
+        })
+        .collect();
     Ok(out)
 }
 
@@ -1050,18 +1077,20 @@ pub fn impact(id: &str, q: &str, tests: bool, limit: usize) -> Result<Vec<String
 }
 
 pub(super) fn impact_db(c: &Connection, q: &str, tests: bool, limit: usize) -> Result<Vec<String>> {
-    unique_impact(c, q, tests, limit, &mut HashSet::new())
+    let config = crate::db::load_config();
+    unique_impact_with_aliases(c, q, tests, limit, &mut HashSet::new(), &config.aliases)
 }
 
-pub(super) fn unique_impact(
+pub(super) fn unique_impact_with_aliases(
     c: &Connection,
     q: &str,
     tests: bool,
     limit: usize,
     reported: &mut HashSet<(String, String)>,
+    aliases: &HashMap<String, String>,
 ) -> Result<Vec<String>> {
     let mut seen = HashSet::new();
-    let mut queue = VecDeque::from([(parse_query(q)?.0, 0)]);
+    let mut queue = VecDeque::from([(parse_query_with_aliases(q, aliases)?.0, 0)]);
     let mut lines = Vec::new();
     while let Some((name, depth)) = queue.pop_front() {
         if depth >= 3 || !seen.insert(name.to_lowercase()) {

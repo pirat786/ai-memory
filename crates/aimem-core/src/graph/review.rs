@@ -25,11 +25,7 @@ pub fn verify(root: &Path, id: &str) -> Result<Verification> {
             .prepare("SELECT path,stamp FROM files")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
-        if c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta_kv')",
-            [],
-            |row| row.get::<_, bool>(0),
-        )? {
+        if table_exists(&c, "meta_kv") {
             use rusqlite::OptionalExtension;
             indexed_head = c
                 .query_row("SELECT value FROM meta_kv WHERE key='head'", [], |r| {
@@ -155,6 +151,7 @@ pub(super) fn removed(root: &Path, base: Option<&str>, files: &[String]) -> Resu
             blobs.push((path, parts[2]));
         }
     }
+    let mut parsers = HashMap::new();
     for chunk in blobs.chunks(256) {
         use std::io::{BufRead, BufReader, Read, Write};
         use std::process::Stdio;
@@ -196,7 +193,7 @@ pub(super) fn removed(root: &Path, base: Option<&str>, files: &[String]) -> Resu
                             .insert(path.trim_end_matches(".py").replace('/', "."), missing);
                     }
                 }
-                if let Some(parsed) = parser::parse_source(path, text) {
+                if let Some(parsed) = parser::parse_with_cache(&mut parsers, path, text) {
                     for (name, _, _, _) in parsed.nodes {
                         previous.names.insert(name);
                     }
@@ -308,6 +305,7 @@ fn broken(c: &Connection, root: &Path, base: Option<&str>, limit: usize) -> Resu
 fn duplicates(root: &Path, c: &Connection, limit: usize) -> Result<Vec<String>> {
     let mut bodies = BTreeMap::<_, Vec<String>>::new();
     let mut stmt = c.prepare("SELECT path FROM files ORDER BY path")?;
+    let mut parsers = HashMap::new();
     for path in stmt.query_map([], |r| r.get::<_, String>(0))? {
         let path = path?;
         if stamp(root, &path).is_none() {
@@ -316,7 +314,7 @@ fn duplicates(root: &Path, c: &Connection, limit: usize) -> Result<Vec<String>> 
         let Ok(source) = fs::read_to_string(root.join(&path)) else {
             continue;
         };
-        for (line, body) in parser::function_bodies(&path, &source) {
+        for (line, body) in parser::function_bodies_with_cache(&mut parsers, &path, &source) {
             bodies
                 .entry(body)
                 .or_default()
@@ -343,13 +341,23 @@ fn hotspots(root: &Path, c: &Connection, limit: usize) -> Result<Vec<String>> {
     {
         *counts.entry(path).or_insert(0usize) += 1;
     }
-    let mut query = c.prepare(
-        "SELECT count(DISTINCT calls.file) FROM nodes JOIN calls ON calls.dst=nodes.name
-        JOIN files ON files.id=nodes.file WHERE path=?1 AND calls.file!=nodes.file",
-    )?;
+    let mut fan_map: HashMap<String, i64> = HashMap::new();
+    {
+        let mut query = c.prepare(
+            "SELECT files.path, count(DISTINCT calls.file)
+             FROM nodes JOIN calls ON calls.dst=nodes.name
+             JOIN files ON files.id=nodes.file
+             WHERE calls.file!=nodes.file
+             GROUP BY files.path",
+        )?;
+        for r in query.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+            let (p, f) = r?;
+            fan_map.insert(p, f);
+        }
+    }
     let mut rows = Vec::new();
     for (file, count) in counts {
-        let fan: i64 = query.query_row([file], |r| r.get(0))?;
+        let fan: i64 = *fan_map.get(file).unwrap_or(&0);
         rows.push((
             count * (1 + fan as usize),
             format!("{file} ({count} commits, {fan} caller files)"),
@@ -400,13 +408,7 @@ pub fn review(
         "hotspots" => hotspots(&root, &c, limit),
         "unused" => {
             let ambiguous = query::ambiguous_names(&c)?;
-            let has_ep = c
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='endpoints')",
-                    [],
-                    |r| r.get::<_, bool>(0),
-                )
-                .unwrap_or(false);
+            let has_ep = table_exists(&c, "endpoints");
             let endpoint_syms: std::collections::HashSet<(String, String)> = if has_ep {
                 c.prepare("SELECT f.path, lower(e.symbol) FROM endpoints e JOIN files f ON f.id=e.file")
                     .ok()
@@ -422,13 +424,7 @@ pub fn review(
             } else {
                 std::collections::HashSet::new()
             };
-            let has_imp = c
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='imports')",
-                    [],
-                    |r| r.get::<_, bool>(0),
-                )
-                .unwrap_or(false);
+            let has_imp = table_exists(&c, "imports");
             let imported_syms: std::collections::HashSet<String> = if has_imp {
                 c.prepare("SELECT DISTINCT lower(symbol) FROM imports WHERE symbol != ''")
                     .ok()

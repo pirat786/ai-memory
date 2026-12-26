@@ -183,7 +183,14 @@ function graphInspect(node) {
     <small>${escapeHtml(row.file)} · ${t('gLines')} ${lines.join(', ')}</small></div>
     ${row.name === '<module>' || row.name === row.file ? '' :
       `<button data-symbol="${escapeHtml(row.name)}">${t('gFollow')} →</button>`}`;
-  drawGraphLinks();
+  const svg = document.querySelector('.graph-map svg.graph-links');
+  if (svg) {
+    for (const edge of svg.querySelectorAll('path[data-edge-side]')) {
+      edge.classList.toggle('selected', edge.dataset.edgeSide === side && edge.dataset.edgeIdx === idx);
+    }
+  } else {
+    drawGraphLinks();
+  }
   if (node === document.activeElement && !graphEl('graphDetail').matches(':hover')) {
     detail.scrollIntoView({block:'nearest'});
   }
@@ -213,6 +220,8 @@ function drawGraphLinks() {
     const bend = (x2-x1)*.65;
     edge.setAttribute('d',`M${x1} ${y1} C${x1+bend} ${y1} ${x2-bend} ${y2} ${x2} ${y2} m-5 -3 l5 3 -5 3`);
     edge.setAttribute('stroke', incoming ? 'var(--green)' : 'var(--purple)');
+    edge.dataset.edgeSide = node.dataset.side;
+    edge.dataset.edgeIdx = node.dataset.idx;
     if (active) edge.classList.add('selected');
     svg.append(edge);
   }
@@ -275,7 +284,8 @@ async function graphSearch(value,section,offset=0) {
     if (section === 'definitions') panel.innerHTML = definitionList(result,offset);
     else {
       panel.innerHTML = graphSection(section,result,offset);
-      graphInspect(panel.querySelector('[data-side]'));
+      const firstNode = panel.querySelector('[data-side]');
+      if (firstNode) graphInspect(firstNode);
       drawGraphLinks();
     }
   } catch (e) { if (version === graphState.version) target.textContent = String(e); }

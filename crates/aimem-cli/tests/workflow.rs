@@ -1032,7 +1032,7 @@ fn stage6_memory_verify_conflicts_consolidate_history_bind_and_suggest() {
     // Suggest after change
     repo.write("app.py", "def calculate_tax():\n    return 2\n");
     let sug = repo.json(&["memory", "suggest", "--json"]);
-    assert!(sug["suggestions"].as_array().unwrap().len() >= 1, "{sug}");
+    assert!(!sug["suggestions"].as_array().unwrap().is_empty(), "{sug}");
 }
 
 #[test]
@@ -1145,6 +1145,8 @@ fn stage8_mcp_server_handoff_session_reads_and_dedup() {
         serde_json::json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"aimem_search","arguments":{"query":"MCP smoke fact alpha","project_only":true,"cwd":cwd}}}),
         serde_json::json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"aimem_handoff","arguments":{"action":"save","title":"MCP handoff","agent":"codex","cwd":cwd}}}),
         serde_json::json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"aimem_code_architecture","arguments":{"cwd":cwd}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"aimem_context","arguments":{"query":"MCP smoke fact alpha","cwd":cwd}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"aimem_add","arguments":{"content":"MCP global pref beta","kind":"pref","global":true,"cwd":cwd}}}),
     ];
     for m in msgs {
         writeln!(stdin, "{m}").unwrap();
@@ -1156,7 +1158,7 @@ fn stage8_mcp_server_handoff_session_reads_and_dedup() {
         .lines()
         .map(|l| serde_json::from_str(l).expect(l))
         .collect();
-    assert_eq!(lines.len(), 7, "expected 7 responses (notification skipped): {lines:?}");
+    assert_eq!(lines.len(), 9, "expected 9 responses (notification skipped): {lines:?}");
     let tool_names: Vec<&str> = lines[1]["result"]["tools"]
         .as_array()
         .unwrap()
@@ -1167,4 +1169,7 @@ fn stage8_mcp_server_handoff_session_reads_and_dedup() {
     assert!(lines[3]["result"]["content"][0]["text"].as_str().unwrap().contains("MCP smoke fact alpha"));
     assert!(lines[4]["result"]["content"][0]["text"].as_str().unwrap().contains("[dedup:"));
     assert!(lines[6]["result"]["content"][0]["text"].as_str().unwrap().contains("Architecture:"));
+    let ctx_text = lines[7]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(ctx_text.contains("MCP smoke fact alpha"), "MCP aimem_context must return saved memories: {ctx_text}");
+    assert!(lines[8]["result"]["content"][0]["text"].as_str().unwrap().contains("-> global"));
 }

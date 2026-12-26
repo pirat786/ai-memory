@@ -186,19 +186,36 @@ pub fn authenticate_google(cfg: &mut AppConfig) -> Result<()> {
         .into_json()
         .map_err(|e| SyncError::OAuth(e.to_string()))?;
 
-    let expires_in = token.expires_in.unwrap_or(3500);
-    cfg.google_access_token = Some(token.access_token);
-    cfg.google_token_expires_at =
-        Some((Utc::now() + Duration::seconds(expires_in - 60)).to_rfc3339());
-    if let Some(rt) = token.refresh_token {
-        cfg.google_refresh_token = Some(rt);
-    }
+    apply_token_response(cfg, &token);
     save_config(cfg)?;
     Ok(())
 }
 
-pub fn ensure_access_token(cfg: &mut AppConfig) -> Result<String> {
-    ensure_access_token_with_agent(&http_agent(), cfg)
+fn apply_token_response(cfg: &mut AppConfig, token: &TokenResponse) {
+    let expires_in = token.expires_in.unwrap_or(3500);
+    cfg.google_access_token = Some(token.access_token.clone());
+    cfg.google_token_expires_at =
+        Some((Utc::now() + Duration::seconds(expires_in - 60)).to_rfc3339());
+    if let Some(ref rt) = token.refresh_token {
+        cfg.google_refresh_token = Some(rt.clone());
+    }
+}
+
+fn with_auth_retry<T>(
+    agent: &ureq::Agent,
+    cfg: &mut AppConfig,
+    auth_header: &mut String,
+    mut call: impl FnMut(&str) -> Result<T>,
+) -> Result<T> {
+    match call(auth_header) {
+        Err(SyncError::Http(msg)) if msg.contains("401") => {
+            cfg.google_access_token = None;
+            let token = ensure_access_token_with_agent(agent, cfg)?;
+            *auth_header = format!("Bearer {token}");
+            call(auth_header)
+        }
+        other => other,
+    }
 }
 
 fn ensure_access_token_with_agent(agent: &ureq::Agent, cfg: &mut AppConfig) -> Result<String> {
@@ -232,10 +249,7 @@ fn ensure_access_token_with_agent(agent: &ureq::Agent, cfg: &mut AppConfig) -> R
         .into_json()
         .map_err(|e| SyncError::OAuth(e.to_string()))?;
 
-    let expires_in = token.expires_in.unwrap_or(3500);
-    cfg.google_access_token = Some(token.access_token.clone());
-    cfg.google_token_expires_at =
-        Some((Utc::now() + Duration::seconds(expires_in - 60)).to_rfc3339());
+    apply_token_response(cfg, &token);
     save_config(cfg)?;
     Ok(token.access_token)
 }
@@ -243,39 +257,18 @@ fn ensure_access_token_with_agent(agent: &ureq::Agent, cfg: &mut AppConfig) -> R
 pub fn sync_with_drive(db: &mut Database, cfg: &mut AppConfig) -> Result<SyncReport> {
     let _guard = SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let agent = http_agent();
-    let mut token = ensure_access_token_with_agent(&agent, cfg)?;
+    let token = ensure_access_token_with_agent(&agent, cfg)?;
     let mut auth_header = format!("Bearer {token}");
 
     let (mut file_id, remote_md5) = match cfg.drive_file_id.clone() {
-        Some(id) => match get_drive_file_meta(&agent, &auth_header, &id) {
-            Ok(Some(f)) => (Some(f.id), f.md5_checksum),
-            Ok(None) => (None, None),
-            Err(SyncError::Http(msg)) if msg.contains("401") => {
-                cfg.google_access_token = None;
-                token = ensure_access_token_with_agent(&agent, cfg)?;
-                auth_header = format!("Bearer {token}");
-                match get_drive_file_meta(&agent, &auth_header, &id)? {
-                    Some(f) => (Some(f.id), f.md5_checksum),
-                    None => (None, None),
-                }
-            }
-            Err(e) => return Err(e),
-        },
-        None => match find_drive_file(&agent, &auth_header) {
-            Ok(Some(f)) => (Some(f.id), f.md5_checksum),
-            Ok(None) => (None, None),
-            Err(SyncError::Http(msg)) if msg.contains("401") => {
-                cfg.google_access_token = None;
-                token = ensure_access_token_with_agent(&agent, cfg)?;
-                auth_header = format!("Bearer {token}");
-                match find_drive_file(&agent, &auth_header)? {
-                    Some(f) => (Some(f.id), f.md5_checksum),
-                    None => (None, None),
-                }
-            }
-            Err(e) => return Err(e),
-        },
-    };
+        Some(id) => with_auth_retry(&agent, cfg, &mut auth_header, |hdr| {
+            get_drive_file_meta(&agent, hdr, &id)
+        })?,
+        None => with_auth_retry(&agent, cfg, &mut auth_header, |hdr| {
+            find_drive_file(&agent, hdr)
+        })?,
+    }
+    .map_or((None, None), |f| (Some(f.id), f.md5_checksum));
 
     let device = cfg.device_name.clone().unwrap_or_else(default_device_name);
     let initial = db.export_snapshot(&device)?;

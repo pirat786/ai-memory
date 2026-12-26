@@ -51,18 +51,13 @@ impl Database {
     pub fn health(&self) -> Result<Health> {
         let projects = self.list_projects_with_counts()?;
         let memories = self.list_all_active_memories()?;
-        let budget = load_config().context_max_chars;
+        let cfg = load_config();
+        let budget = cfg.context_max_chars;
         let mut proj_chars: HashMap<String, usize> = HashMap::new();
         let mut stale_bugs = 0usize;
         for m in &memories {
             *proj_chars.entry(m.project_id.clone()).or_insert(0) += m.content.chars().count();
-            if m.kind == "bug"
-                && !crate::context::inactive(m)
-                && !crate::context::tags(m).any(|t| t == "pinned")
-                && chrono::DateTime::parse_from_rfc3339(&m.updated_at)
-                    .map(|dt| (Utc::now() - dt.with_timezone(&Utc)).num_days() > 30)
-                    .unwrap_or(false)
-            {
+            if !crate::context::inactive(m) && crate::context::is_stale_unpinned_bug(m) {
                 stale_bugs += 1;
             }
         }
@@ -70,7 +65,7 @@ impl Database {
             .into_iter()
             .filter(|(_, chars)| budget > 0 && *chars > budget)
             .collect();
-        over_budget.sort_by(|a, b| b.1.cmp(&a.1));
+        over_budget.sort_by_key(|a| std::cmp::Reverse(a.1));
 
         let mut report = Health {
             active: memories.len(),
@@ -92,7 +87,7 @@ impl Database {
             stale_bugs,
             stale_code_links: self.stale_links(None)?.len(),
             over_budget_projects: over_budget,
-            links: load_config().context_links,
+            links: cfg.context_links,
             ..Default::default()
         };
         for (p, n) in &projects {
@@ -131,7 +126,7 @@ impl Database {
             .sum();
 
         let to_item = |m: &Memory| ConsolidationItem {
-            id: m.id.get(..8).unwrap_or(&m.id).to_string(),
+            id: crate::text::short_id(&m.id).to_string(),
             kind: m.kind.clone(),
             chars: m.content.chars().count(),
             snippet: m.content.chars().take(160).collect(),
@@ -146,13 +141,7 @@ impl Database {
 
         let stale_bugs: Vec<ConsolidationItem> = active_items
             .iter()
-            .filter(|m| {
-                m.kind == "bug"
-                    && !crate::context::tags(m).any(|t| t == "pinned")
-                    && chrono::DateTime::parse_from_rfc3339(&m.updated_at)
-                        .map(|dt| (Utc::now() - dt.with_timezone(&Utc)).num_days() > 30)
-                        .unwrap_or(false)
-            })
+            .filter(|m| crate::context::is_stale_unpinned_bug(m))
             .map(|m| to_item(m))
             .collect();
 

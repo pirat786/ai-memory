@@ -1,6 +1,7 @@
 use aimem_core::db::{Database, DbError, Memory, Result};
-use aimem_core::inbox::{InboxEntry, InboxSettings};
+use aimem_core::inbox::InboxEntry;
 use aimem_core::project::detect_project;
+use aimem_core::text::{short_id, truncate_chars};
 use clap::Args;
 use std::io::Read;
 use std::path::PathBuf;
@@ -163,30 +164,29 @@ pub fn run(args: AddArgs) -> Result<()> {
         );
     }
 
-    match save(&entry, &name, remote.as_deref(), &args.supersedes) {
+    match save_memory_direct(&entry, &name, remote.as_deref(), &args.supersedes) {
         Ok((db, memory, created, superseded)) => {
-            let _ = db.sync_memory_links(&memory);
-            crate::refresh_mirror_if_configured(&db);
             let verb = if created { "Saved" } else { "Already saved" };
-            let short = memory.id.get(..8).unwrap_or(&memory.id);
+            let short = short_id(&memory.id);
             println!(
                 "{verb} [{}#{}] -> {} ({})",
                 memory.kind, short, memory.project_id, memory.content
             );
             if !superseded.is_empty() {
-                let list: Vec<&str> = superseded
-                    .iter()
-                    .map(|s| s.get(..8).unwrap_or(s.as_str()))
-                    .collect();
+                let list: Vec<&str> = superseded.iter().map(|s| short_id(s)).collect();
                 println!("Superseded: {}", list.join(", "));
             }
             if created {
-                if let Ok(similar) =
-                    db.find_similar_memories(&memory.project_id, &memory.content, Some(&memory.id), 0.45, 2)
-                {
+                if let Ok(similar) = db.find_similar_memories(
+                    &memory.project_id,
+                    &memory.content,
+                    Some(&memory.id),
+                    0.45,
+                    2,
+                ) {
                     for (sim_mem, score) in similar {
-                        let sid = sim_mem.id.get(..8).unwrap_or(&sim_mem.id);
-                        let snip: String = sim_mem.content.chars().take(100).collect();
+                        let sid = short_id(&sim_mem.id);
+                        let snip = truncate_chars(&sim_mem.content, 100);
                         println!(
                             "Hint: similar active memory [{}#{}] ({:.0}% overlap): \"{}\" — consider 'aimem edit {sid}' or 'aimem merge {short} {sid}'",
                             sim_mem.kind,
@@ -205,7 +205,7 @@ pub fn run(args: AddArgs) -> Result<()> {
             ))
         }
         Err(err) if err.is_access_failure() => {
-            if let Some(directory) = inbox_directory(args.inbox)? {
+            if let Some(directory) = crate::resolve_inbox_dir(args.inbox)? {
                 enqueue(entry, directory)
             } else {
                 Err(DbError::InvalidInput(
@@ -217,7 +217,7 @@ pub fn run(args: AddArgs) -> Result<()> {
     }
 }
 
-fn save(
+pub(crate) fn save_memory_direct(
     entry: &InboxEntry,
     name: &str,
     remote: Option<&str>,
@@ -227,29 +227,19 @@ fn save(
     if entry.project_id != "global" {
         db.ensure_project(&entry.project_id, name, remote)?;
     }
-    if supersedes.is_empty() {
+    let (mem, created, sup) = if supersedes.is_empty() {
         let (mem, created) = db.add_entry_dedup(entry)?;
-        Ok((db, mem, created, Vec::new()))
+        (mem, created, Vec::new())
     } else {
-        let (mem, created, sup) = db.add_entry_with_supersedes(entry, supersedes)?;
-        Ok((db, mem, created, sup))
-    }
+        db.add_entry_with_supersedes(entry, supersedes)?
+    };
+    let _ = db.sync_memory_links(&mem);
+    crate::refresh_mirror_if_configured(&db);
+    Ok((db, mem, created, sup))
 }
 
 fn inbox_directory(explicit: Option<PathBuf>) -> Result<Option<PathBuf>> {
-    let override_dir = explicit.or_else(|| {
-        std::env::var_os("AIMEM_INBOX_DIR")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-    });
-    match override_dir {
-        Some(path) => Ok(Some(path)),
-        None => match InboxSettings::load() {
-            Ok(settings) => Ok(settings.directory),
-            Err(DbError::Io(err)) if err.kind() == std::io::ErrorKind::PermissionDenied => Ok(None),
-            Err(err) => Err(err),
-        },
-    }
+    crate::resolve_inbox_dir(explicit)
 }
 
 fn enqueue(entry: InboxEntry, directory: PathBuf) -> Result<()> {

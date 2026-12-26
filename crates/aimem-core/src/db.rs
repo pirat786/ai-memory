@@ -151,7 +151,7 @@ pub use config::*;
 mod analytics;
 mod links;
 mod maintenance;
-mod search;
+pub(crate) mod search;
 mod snapshot;
 pub use links::{extract_code_refs, LinkSyncReport, MemoryLink};
 pub use maintenance::{ConsolidationPacket, Health};
@@ -335,16 +335,7 @@ impl Database {
             .query_row(
                 "SELECT id, name, git_remote, summary, created_at, updated_at FROM projects WHERE id = ?1",
                 params![id],
-                |row| {
-                    Ok(Project {
-                        id: row.get(0)?,
-                        name: row.get(1)?,
-                        git_remote: row.get(2)?,
-                        summary: row.get(3)?,
-                        created_at: row.get(4)?,
-                        updated_at: row.get(5)?,
-                    })
-                },
+                row_to_project,
             )
             .optional()
             .map_err(DbError::from)
@@ -356,16 +347,7 @@ impl Database {
              FROM projects
              ORDER BY CASE WHEN id = 'global' THEN 0 ELSE 1 END, updated_at DESC",
         )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(Project {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                git_remote: row.get(2)?,
-                summary: row.get(3)?,
-                created_at: row.get(4)?,
-                updated_at: row.get(5)?,
-            })
-        })?;
+        let rows = stmt.query_map([], row_to_project)?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(DbError::from)
     }
@@ -381,17 +363,7 @@ impl Database {
         )?;
         let rows = stmt.query_map([], |row| {
             let count: i64 = row.get(6)?;
-            Ok((
-                Project {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    git_remote: row.get(2)?,
-                    summary: row.get(3)?,
-                    created_at: row.get(4)?,
-                    updated_at: row.get(5)?,
-                },
-                count.max(0) as usize,
-            ))
+            Ok((row_to_project(row)?, count.max(0) as usize))
         })?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(DbError::from)
@@ -567,7 +539,7 @@ impl Database {
             (mem, inserted)
         };
 
-        let tag = format!("superseded_by:{}", memory.id.get(..8).unwrap_or(&memory.id));
+        let tag = format!("superseded_by:{}", crate::text::short_id(&memory.id));
         let mut superseded_ids = Vec::new();
         for old_id in resolved_ids {
             if old_id == memory.id {
@@ -721,7 +693,7 @@ impl Database {
             _ => Err(DbError::InvalidInput(format!(
                 "Ambiguous ID prefix '{trimmed}': matches {} memories (e.g. {}). Provide more characters.",
                 matches.len(),
-                matches.iter().map(|s| s.get(..8).unwrap_or(s)).collect::<Vec<_>>().join(", ")
+                matches.iter().map(|s| crate::text::short_id(s)).collect::<Vec<_>>().join(", ")
             ))),
         }
     }
@@ -841,7 +813,7 @@ impl Database {
             let src = load(sid)?;
             push_tags(&src.tags);
             if content.is_none() && !combined_content.contains(src.content.trim()) {
-                combined_content.push_str("\n");
+                combined_content.push('\n');
                 combined_content.push_str(src.content.trim());
             }
         }
@@ -858,7 +830,7 @@ impl Database {
             params![final_kind, final_content, final_tags, now, target_id],
         )?;
 
-        let sup_tag = format!("superseded_by:{}", target_id.get(..8).unwrap_or(&target_id));
+        let sup_tag = format!("superseded_by:{}", crate::text::short_id(&target_id));
         for sid in &source_ids {
             if delete_sources {
                 tx.execute(
@@ -938,33 +910,17 @@ impl Database {
 
     pub fn list_memories(&self, project_id: Option<&str>, limit: usize) -> Result<Vec<Memory>> {
         let limit_i = limit as i64;
-        let mut results = Vec::new();
-        if let Some(pid) = project_id {
-            let mut stmt = self.conn.prepare(
-                "SELECT id, project_id, kind, content, tags, source_agent, created_at, updated_at, deleted_at
-                 FROM memories
-                 WHERE deleted_at IS NULL AND project_id = ?1
-                 ORDER BY updated_at DESC
-                 LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![pid, limit_i], row_to_memory)?;
-            for r in rows {
-                results.push(r?);
-            }
-        } else {
-            let mut stmt = self.conn.prepare(
-                "SELECT id, project_id, kind, content, tags, source_agent, created_at, updated_at, deleted_at
-                 FROM memories
-                 WHERE deleted_at IS NULL
-                 ORDER BY updated_at DESC
-                 LIMIT ?1",
-            )?;
-            let rows = stmt.query_map(params![limit_i], row_to_memory)?;
-            for r in rows {
-                results.push(r?);
-            }
-        }
-        Ok(results)
+        let mut stmt = self.conn.prepare(
+            "SELECT id, project_id, kind, content, tags, source_agent, created_at, updated_at, deleted_at
+             FROM memories
+             WHERE deleted_at IS NULL AND (?1 IS NULL OR project_id = ?1)
+             ORDER BY updated_at DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![project_id, limit_i], row_to_memory)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     pub fn list_all_active_memories(&self) -> Result<Vec<Memory>> {
@@ -984,11 +940,13 @@ impl Database {
         let now = Utc::now().to_rfc3339();
         let tx = self.conn.transaction()?;
         let mut count = 0usize;
-        for id in ids {
-            count += tx.execute(
+        {
+            let mut stmt = tx.prepare_cached(
                 "UPDATE memories SET deleted_at = ?1, updated_at = ?1 WHERE id = ?2 AND deleted_at IS NULL",
-                params![now, id],
             )?;
+            for id in ids {
+                count += stmt.execute(params![now, id])?;
+            }
         }
         tx.commit()?;
         Ok(count)
@@ -1010,22 +968,32 @@ impl Database {
         }
         let tx = self.conn.transaction()?;
         let mut count = 0usize;
-        for id in ids {
-            if let Some(ref k) = norm_kind {
-                count += tx.execute(
-                    "UPDATE memories SET kind = ?1, updated_at = ?2 WHERE id = ?3 AND deleted_at IS NULL",
-                    params![k, now, id],
+        match (&norm_kind, project_id) {
+            (Some(k), Some(pid)) => {
+                let mut stmt = tx.prepare_cached(
+                    "UPDATE memories SET kind = ?1, project_id = ?2, updated_at = ?3 WHERE id = ?4 AND deleted_at IS NULL",
                 )?;
-            }
-            if let Some(pid) = project_id {
-                let n = tx.execute(
-                    "UPDATE memories SET project_id = ?1, updated_at = ?2 WHERE id = ?3 AND deleted_at IS NULL",
-                    params![pid, now, id],
-                )?;
-                if norm_kind.is_none() {
-                    count += n;
+                for id in ids {
+                    count += stmt.execute(params![k, pid, now, id])?;
                 }
             }
+            (Some(k), None) => {
+                let mut stmt = tx.prepare_cached(
+                    "UPDATE memories SET kind = ?1, updated_at = ?2 WHERE id = ?3 AND deleted_at IS NULL",
+                )?;
+                for id in ids {
+                    count += stmt.execute(params![k, now, id])?;
+                }
+            }
+            (None, Some(pid)) => {
+                let mut stmt = tx.prepare_cached(
+                    "UPDATE memories SET project_id = ?1, updated_at = ?2 WHERE id = ?3 AND deleted_at IS NULL",
+                )?;
+                for id in ids {
+                    count += stmt.execute(params![pid, now, id])?;
+                }
+            }
+            (None, None) => {}
         }
         tx.commit()?;
         Ok(count)
@@ -1033,10 +1001,7 @@ impl Database {
 }
 
 fn normalize_ws_lower(raw: &str) -> String {
-    raw.split_whitespace()
-        .map(str::to_lowercase)
-        .collect::<Vec<_>>()
-        .join(" ")
+    crate::text::normalize_ws_lower(raw)
 }
 
 fn escape_like(raw: &str) -> String {
@@ -1048,6 +1013,17 @@ fn escape_like(raw: &str) -> String {
         out.push(c);
     }
     out
+}
+
+fn row_to_project(row: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
+    Ok(Project {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        git_remote: row.get(2)?,
+        summary: row.get(3)?,
+        created_at: row.get(4)?,
+        updated_at: row.get(5)?,
+    })
 }
 
 fn row_to_memory(row: &rusqlite::Row<'_>) -> rusqlite::Result<Memory> {

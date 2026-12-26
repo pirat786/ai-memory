@@ -4,10 +4,7 @@ use std::path::PathBuf;
 async fn background<T: Send + 'static>(
     task: impl FnOnce() -> aimem_core::db::Result<T> + Send + 'static,
 ) -> Result<T, String> {
-    tauri::async_runtime::spawn_blocking(task)
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())
+    crate::run_blocking(task).await
 }
 
 #[tauri::command]

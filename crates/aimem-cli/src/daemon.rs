@@ -64,6 +64,81 @@ pub(crate) struct CapturedOutput {
     pub tokens_exact: bool,
 }
 
+impl CapturedOutput {
+    pub(crate) fn emit(self) {
+        if let Some(ref pid) = self.project_id {
+            crate::stats::set_project(pid);
+        }
+        if let Some(count) = self.result_count {
+            crate::stats::record_results(count);
+        }
+        if !self.stderr.is_empty() {
+            eprint!("{}", self.stderr);
+        }
+        if !self.stdout.is_empty() {
+            crate::stats::emit_stdout(&self.stdout);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ContextRequest {
+    pub mode: String,
+    pub full: bool,
+    pub smart: bool,
+    pub delta: bool,
+    pub session: Option<String>,
+    pub reset_session: bool,
+    pub query: String,
+    pub strict: bool,
+    pub no_git_hints: bool,
+    pub kind: Option<String>,
+    pub tag: Option<String>,
+    pub code: bool,
+    pub repo: Option<String>,
+    pub project: Option<String>,
+    pub cwd: Option<PathBuf>,
+    pub limit: Option<usize>,
+    pub max_chars: Option<usize>,
+    pub token_budget: Option<usize>,
+    pub tokens: bool,
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct SearchRequest {
+    pub query: String,
+    pub mode: Option<String>,
+    pub project_only: bool,
+    pub project: Option<String>,
+    pub cwd: Option<PathBuf>,
+    pub kind: Option<String>,
+    pub tag: Option<String>,
+    pub include_inactive: bool,
+    pub brief: bool,
+    pub full: bool,
+    pub limit: usize,
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct TaskRequest {
+    pub query: String,
+    pub budget: usize,
+    pub base: Option<String>,
+    pub tokens: bool,
+    pub json: bool,
+    pub cwd: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct CodeBriefRequest {
+    pub cwd: Option<PathBuf>,
+    pub target: String,
+    pub limit: usize,
+    pub json: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct DaemonInfo {
     pid: u32,
@@ -80,69 +155,24 @@ struct DaemonRequest {
     op: DaemonOp,
 }
 
+#[derive(Serialize)]
+struct DaemonRequestRef<'a> {
+    token: &'a str,
+    version: &'a str,
+    op: &'a DaemonOp,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) enum DaemonOp {
     Ping,
     Status,
     Shutdown,
-    Context {
-        mode: String,
-        full: bool,
-        smart: bool,
-        delta: bool,
-        session: Option<String>,
-        reset_session: bool,
-        query: String,
-        strict: bool,
-        no_git_hints: bool,
-        kind: Option<String>,
-        tag: Option<String>,
-        code: bool,
-        repo: Option<String>,
-        project: Option<String>,
-        cwd: Option<PathBuf>,
-        limit: Option<usize>,
-        max_chars: Option<usize>,
-        token_budget: Option<usize>,
-        tokens: bool,
-        json: bool,
-    },
-    Search {
-        query: String,
-        mode: Option<String>,
-        project_only: bool,
-        project: Option<String>,
-        cwd: Option<PathBuf>,
-        kind: Option<String>,
-        tag: Option<String>,
-        include_inactive: bool,
-        brief: bool,
-        full: bool,
-        limit: usize,
-        json: bool,
-    },
-    Task {
-        query: String,
-        budget: usize,
-        base: Option<String>,
-        tokens: bool,
-        json: bool,
-        cwd: Option<PathBuf>,
-    },
-    CodeTree {
-        cwd: Option<PathBuf>,
-        json: bool,
-    },
-    CodeBrief {
-        cwd: Option<PathBuf>,
-        target: String,
-        limit: usize,
-        json: bool,
-    },
-    NotifyChange {
-        cwd: PathBuf,
-        files: Vec<String>,
-    },
+    Context(ContextRequest),
+    Search(SearchRequest),
+    Task(TaskRequest),
+    CodeTree { cwd: Option<PathBuf>, json: bool },
+    CodeBrief(CodeBriefRequest),
+    NotifyChange { cwd: PathBuf, files: Vec<String> },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -300,7 +330,7 @@ fn gen_token() -> String {
     format!("{:x}", hash)
 }
 
-fn file_stamp(path: &Path) -> String {
+pub(crate) fn file_stamp(path: &Path) -> String {
     match fs::metadata(path) {
         Ok(m) => {
             let ns = m
@@ -315,12 +345,7 @@ fn file_stamp(path: &Path) -> String {
     }
 }
 
-fn graph_path(id: &str) -> PathBuf {
-    let hash = format!("{:x}", Sha256::digest(id.as_bytes()));
-    data_dir().join("graphs").join(format!("{hash}.sqlite"))
-}
-
-fn memory_stamp() -> String {
+pub(crate) fn memory_stamp() -> String {
     let dir = data_dir();
     let wal_path = dir.join("memory.db-wal");
     let wal_stamp = match fs::metadata(&wal_path) {
@@ -383,7 +408,11 @@ fn register_watched(state: &ServerState, pid: &str, root: &Path) -> (String, boo
             existing.last_verified = Instant::now();
         } else {
             if map.len() >= MAX_WATCHED {
-                if let Some(evict) = map.keys().next().cloned() {
+                if let Some(evict) = map
+                    .iter()
+                    .min_by_key(|(_, w)| w.last_verified)
+                    .map(|(k, _)| k.clone())
+                {
                     map.remove(&evict);
                 }
             }
@@ -402,8 +431,10 @@ fn register_watched(state: &ServerState, pid: &str, root: &Path) -> (String, boo
     (dirty_digest, verified_recently, dirty_files)
 }
 
+type WatchedSnapshot = (String, PathBuf, Option<String>, HashMap<String, String>);
+
 fn run_watcher_tick(state: &ServerState) {
-    let snapshot: Vec<(String, PathBuf, Option<String>, HashMap<String, String>)> = {
+    let snapshot: Vec<WatchedSnapshot> = {
         let Ok(map) = state.watched.read() else {
             return;
         };
@@ -462,13 +493,7 @@ fn run_watcher_tick(state: &ServerState) {
 
 fn cache_key(op: &DaemonOp) -> Option<String> {
     match op {
-        DaemonOp::Context {
-            delta: true, ..
-        }
-        | DaemonOp::Context {
-            reset_session: true,
-            ..
-        } => None,
+        DaemonOp::Context(req) if req.delta || req.reset_session => None,
         DaemonOp::Ping
         | DaemonOp::Status
         | DaemonOp::Shutdown
@@ -480,34 +505,36 @@ fn cache_key(op: &DaemonOp) -> Option<String> {
 fn request_stamp(op: &DaemonOp, state: &ServerState) -> (String, bool, Option<Vec<String>>) {
     let mem = memory_stamp();
     match op {
-        DaemonOp::Task { cwd, base, .. } => {
-            let proj = detect_project(cwd.as_deref());
+        DaemonOp::Task(req) => {
+            let proj = detect_project(req.cwd.as_deref());
             let (dirty, fresh_hint, dirty_files) = register_watched(state, &proj.id, &proj.root_path);
-            let gs = file_stamp(&graph_path(&proj.id));
-            let prefetched = if base.is_none() {
-                Some(dirty_files)
-            } else {
-                None
-            };
+            let gs = file_stamp(&graph::graph_db_path(&proj.id));
+            let prefetched = req.base.is_none().then_some(dirty_files);
             (format!("{mem}|{gs}|{dirty}"), fresh_hint, prefetched)
         }
-        DaemonOp::CodeTree { cwd, .. } | DaemonOp::CodeBrief { cwd, .. } => {
+        DaemonOp::CodeTree { cwd, .. } => {
             let proj = detect_project(cwd.as_deref());
             let (dirty, fresh_hint, _) = register_watched(state, &proj.id, &proj.root_path);
-            let gs = file_stamp(&graph_path(&proj.id));
+            let gs = file_stamp(&graph::graph_db_path(&proj.id));
             (format!("{mem}|{gs}|{dirty}"), fresh_hint, None)
         }
-        DaemonOp::Context { cwd, code, .. } => {
-            let proj = detect_project(cwd.as_deref());
-            let gs = if *code {
-                file_stamp(&graph_path(&proj.id))
+        DaemonOp::CodeBrief(req) => {
+            let proj = detect_project(req.cwd.as_deref());
+            let (dirty, fresh_hint, _) = register_watched(state, &proj.id, &proj.root_path);
+            let gs = file_stamp(&graph::graph_db_path(&proj.id));
+            (format!("{mem}|{gs}|{dirty}"), fresh_hint, None)
+        }
+        DaemonOp::Context(req) => {
+            let proj = detect_project(req.cwd.as_deref());
+            let gs = if req.code {
+                file_stamp(&graph::graph_db_path(&proj.id))
             } else {
                 String::new()
             };
             (format!("{mem}|{gs}|{}", proj.id), false, None)
         }
-        DaemonOp::Search { cwd, .. } => {
-            let proj = detect_project(cwd.as_deref());
+        DaemonOp::Search(req) => {
+            let proj = detect_project(req.cwd.as_deref());
             (format!("{mem}|{}", proj.id), false, None)
         }
         _ => (mem, false, None),
@@ -607,103 +634,16 @@ fn execute_op(op: DaemonOp, state: &ServerState) -> DaemonResponse {
     state.query_misses.fetch_add(1, Ordering::Relaxed);
 
     let result: Result<CapturedOutput, String> = match op {
-        DaemonOp::Context {
-            mode,
-            full,
-            smart,
-            delta,
-            session,
-            reset_session,
-            query,
-            strict,
-            no_git_hints,
-            kind,
-            tag,
-            code,
-            repo,
-            project,
-            cwd,
-            limit,
-            max_chars,
-            token_budget,
-            tokens,
-            json,
-        } => crate::render_context(
-            &mode,
-            full,
-            smart,
-            delta,
-            session,
-            reset_session,
-            query,
-            strict,
-            no_git_hints,
-            kind,
-            tag,
-            code,
-            repo,
-            project,
-            cwd,
-            limit,
-            max_chars,
-            token_budget,
-            tokens,
-            json,
-        ),
-        DaemonOp::Search {
-            query,
-            mode,
-            project_only,
-            project,
-            cwd,
-            kind,
-            tag,
-            include_inactive,
-            brief,
-            full,
-            limit,
-            json,
-        } => crate::render_search(
-            query,
-            mode.as_deref(),
-            project_only,
-            project,
-            cwd,
-            kind,
-            tag,
-            include_inactive,
-            brief,
-            full,
-            limit,
-            json,
-        ),
-        DaemonOp::Task {
-            query,
-            budget,
-            base,
-            tokens,
-            json,
-            cwd,
-        } => crate::assistant::render_task(
-            &query,
-            budget,
-            base.as_deref(),
-            tokens,
-            json,
-            cwd.as_deref(),
-            skip_verify,
-            prefetched_changes,
-        ),
+        DaemonOp::Context(req) => crate::render_context(req),
+        DaemonOp::Search(req) => crate::render_search(req),
+        DaemonOp::Task(req) => crate::assistant::render_task(&req, skip_verify, prefetched_changes),
         DaemonOp::CodeTree { cwd, json } => {
             crate::code::render_tree(cwd.as_deref(), json, skip_verify).map_err(|e| e.to_string())
         }
-        DaemonOp::CodeBrief {
-            cwd,
-            target,
-            limit,
-            json,
-        } => crate::code::render_brief(cwd.as_deref(), &target, limit, json, skip_verify)
-            .map_err(|e| e.to_string()),
+        DaemonOp::CodeBrief(req) => {
+            crate::code::render_brief(req.cwd.as_deref(), &req.target, req.limit, req.json, skip_verify)
+                .map_err(|e| e.to_string())
+        }
         _ => unreachable!(),
     };
 
@@ -779,6 +719,14 @@ fn handle_client(mut stream: TcpStream, state: &ServerState) {
     };
     let _ = writeln!(stream, "{}", serde_json::to_string(&resp).unwrap_or_default());
     let _ = stream.flush();
+    if state.shutdown.load(Ordering::Relaxed) {
+        wake_listener(state.port);
+    }
+}
+
+fn wake_listener(port: u16) {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
 }
 
 pub fn serve(idle_minutes: u64) -> Result<(), String> {
@@ -789,9 +737,6 @@ pub fn serve(idle_minutes: u64) -> Result<(), String> {
         .local_addr()
         .map_err(|e| e.to_string())?
         .port();
-    listener
-        .set_nonblocking(true)
-        .map_err(|e| e.to_string())?;
 
     let token = gen_token();
     let info = DaemonInfo {
@@ -831,7 +776,8 @@ pub fn serve(idle_minutes: u64) -> Result<(), String> {
         warm_state.model_ready.store(ready, Ordering::Relaxed);
     });
 
-    // Background watcher thread for incremental code indexing & cache invalidation.
+    // Background watcher thread for incremental code indexing, cache invalidation, and idle shutdown.
+    let idle_limit = (idle_minutes > 0).then_some(idle_minutes * 60);
     let watch_state = Arc::clone(&state);
     let watcher = std::thread::spawn(move || {
         while !watch_state.shutdown.load(Ordering::Relaxed) {
@@ -839,34 +785,37 @@ pub fn serve(idle_minutes: u64) -> Result<(), String> {
                 if watch_state.shutdown.load(Ordering::Relaxed) {
                     return;
                 }
+                if let Some(limit_secs) = idle_limit {
+                    let idle = watch_state
+                        .started_at
+                        .elapsed()
+                        .as_secs()
+                        .saturating_sub(watch_state.last_activity_secs.load(Ordering::Relaxed));
+                    if idle >= limit_secs {
+                        watch_state.shutdown.store(true, Ordering::Relaxed);
+                        wake_listener(watch_state.port);
+                        return;
+                    }
+                }
                 std::thread::sleep(Duration::from_millis(200));
             }
             run_watcher_tick(&watch_state);
         }
     });
 
-    let idle_limit = (idle_minutes > 0).then_some(idle_minutes * 60);
-    while !state.shutdown.load(Ordering::Relaxed) {
-        if let Some(limit_secs) = idle_limit {
-            let idle = state
-                .started_at
-                .elapsed()
-                .as_secs()
-                .saturating_sub(state.last_activity_secs.load(Ordering::Relaxed));
-            if idle >= limit_secs {
-                state.shutdown.store(true, Ordering::Relaxed);
-                break;
-            }
+    for incoming in listener.incoming() {
+        if state.shutdown.load(Ordering::Relaxed) {
+            break;
         }
-        match listener.accept() {
-            Ok((stream, _)) => {
+        match incoming {
+            Ok(stream) => {
                 let st = Arc::clone(&state);
                 std::thread::spawn(move || handle_client(stream, &st));
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(2));
-            }
             Err(_) => {
+                if state.shutdown.load(Ordering::Relaxed) {
+                    break;
+                }
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
@@ -890,10 +839,10 @@ fn send_raw(info: &DaemonInfo, op: &DaemonOp) -> Option<Result<DaemonResponse, S
     let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).ok()?;
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-    let req = DaemonRequest {
-        token: info.token.clone(),
-        version: env!("CARGO_PKG_VERSION").into(),
-        op: op.clone(),
+    let req = DaemonRequestRef {
+        token: &info.token,
+        version: env!("CARGO_PKG_VERSION"),
+        op,
     };
     let line = serde_json::to_string(&req).ok()?;
     if writeln!(stream, "{line}").is_err() || stream.flush().is_err() {
@@ -908,51 +857,39 @@ fn send_raw(info: &DaemonInfo, op: &DaemonOp) -> Option<Result<DaemonResponse, S
     Some(Ok(resp))
 }
 
-/// Attempt to satisfy an operation via the running daemon and return its stdout directly.
-pub(crate) fn try_call_raw(op: &DaemonOp) -> Option<Result<String, String>> {
+fn try_call_response(op: &DaemonOp) -> Option<Result<DaemonResponse, String>> {
     if is_disabled() {
         return None;
     }
     let info = load_info()?;
-    let resp = match send_raw(&info, op)? {
-        Ok(r) => r,
-        Err(_) => return None,
-    };
+    let resp = send_raw(&info, op)?.ok()?;
     if !resp.ok {
         return Some(Err(resp.error.unwrap_or_else(|| "Daemon error".into())));
     }
     telemetry::record_cache(CacheKind::DaemonQuery, resp.cache_hit);
-    Some(Ok(resp.stdout))
+    Some(Ok(resp))
+}
+
+/// Attempt to satisfy an operation via the running daemon and return its stdout directly.
+pub(crate) fn try_call_raw(op: &DaemonOp) -> Option<Result<String, String>> {
+    try_call_response(op).map(|r| r.map(|resp| resp.stdout))
 }
 
 /// Attempt to satisfy a CLI operation via the running daemon.
 /// Returns `None` when disabled or unavailable so the caller falls back cleanly.
 pub(crate) fn try_call(op: DaemonOp) -> Option<Result<(), String>> {
-    if is_disabled() {
-        return None;
-    }
-    let info = load_info()?;
-    let resp = match send_raw(&info, &op)? {
-        Ok(r) => r,
-        Err(_) => return None,
-    };
-    if !resp.ok {
-        return Some(Err(resp.error.unwrap_or_else(|| "Daemon error".into())));
-    }
-    telemetry::record_cache(CacheKind::DaemonQuery, resp.cache_hit);
-    if let Some(ref pid) = resp.project_id {
-        crate::stats::set_project(pid);
-    }
-    if let Some(count) = resp.result_count {
-        crate::stats::record_results(count);
-    }
-    if !resp.stderr.is_empty() {
-        eprint!("{}", resp.stderr);
-    }
-    if !resp.stdout.is_empty() {
-        crate::stats::emit_stdout(&resp.stdout);
-    }
-    Some(Ok(()))
+    try_call_response(&op).map(|r| {
+        r.map(|resp| {
+            CapturedOutput {
+                stdout: resp.stdout,
+                stderr: resp.stderr,
+                result_count: resp.result_count,
+                project_id: resp.project_id,
+                tokens_exact: resp.tokens_exact,
+            }
+            .emit();
+        })
+    })
 }
 
 #[cfg(windows)]

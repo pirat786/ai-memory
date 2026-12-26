@@ -152,6 +152,27 @@ pub struct Query {
     json: bool,
 }
 
+fn ensure_indexed_if_needed(
+    root: &std::path::Path,
+    id: &str,
+    skip_verify: bool,
+) -> aimem_core::db::Result<String> {
+    if !(skip_verify && graph::status(id)?.is_some()) && graph::ensure_indexed(root, id)? {
+        Ok(format!("Auto-indexed local code graph for {id}.\n"))
+    } else {
+        Ok(String::new())
+    }
+}
+
+fn emit_output<T: serde::Serialize>(json: bool, value: &T, text: impl FnOnce() -> String) {
+    let out = if json {
+        format!("{}\n", serde_json::to_string(value).unwrap())
+    } else {
+        text()
+    };
+    crate::stats::emit_stdout(&out);
+}
+
 pub(crate) fn render_tree(
     cwd: Option<&std::path::Path>,
     json: bool,
@@ -159,12 +180,7 @@ pub(crate) fn render_tree(
 ) -> aimem_core::db::Result<crate::daemon::CapturedOutput> {
     let project = detect_project(cwd);
     let id = &project.id;
-    let mut stderr = String::new();
-    if !(skip_verify && graph::status(id)?.is_some()) {
-        if graph::ensure_indexed(&project.root_path, id)? {
-            stderr = format!("Auto-indexed local code graph for {id}.\n");
-        }
-    }
+    let stderr = ensure_indexed_if_needed(&project.root_path, id, skip_verify)?;
     let t = graph::tree(id)?;
     let stdout = if json {
         format!("{}\n", serde_json::to_string(&t).unwrap())
@@ -208,12 +224,7 @@ pub(crate) fn render_brief(
 ) -> aimem_core::db::Result<crate::daemon::CapturedOutput> {
     let project = detect_project(cwd);
     let id = &project.id;
-    let mut stderr = String::new();
-    if !(skip_verify && graph::status(id)?.is_some()) {
-        if graph::ensure_indexed(&project.root_path, id)? {
-            stderr = format!("Auto-indexed local code graph for {id}.\n");
-        }
-    }
+    let stderr = ensure_indexed_if_needed(&project.root_path, id, skip_verify)?;
     let db = aimem_core::db::Database::open_read_only_default().ok();
     let b = graph::brief(id, target, db.as_ref(), limit)?;
     let count = b.definitions.len() + b.file_symbols.len();
@@ -285,30 +296,14 @@ pub fn run(action: Action, cwd: Option<&std::path::Path>) -> aimem_core::db::Res
             print_json(&status)
         }
         Action::Tree { json } => {
-            let cap = render_tree(cwd, *json, false)?;
-            crate::stats::set_project(cap.project_id.as_deref().unwrap_or(id));
-            if let Some(count) = cap.result_count {
-                crate::stats::record_results(count);
-            }
-            if !cap.stderr.is_empty() {
-                eprint!("{}", cap.stderr);
-            }
-            crate::stats::emit_stdout(&cap.stdout);
+            render_tree(cwd, *json, false)?.emit();
         }
         Action::Brief {
             target,
             limit,
             json,
         } => {
-            let cap = render_brief(cwd, target, *limit, *json, false)?;
-            crate::stats::set_project(cap.project_id.as_deref().unwrap_or(id));
-            if let Some(count) = cap.result_count {
-                crate::stats::record_results(count);
-            }
-            if !cap.stderr.is_empty() {
-                eprint!("{}", cap.stderr);
-            }
-            crate::stats::emit_stdout(&cap.stdout);
+            render_brief(cwd, target, *limit, *json, false)?.emit();
         }
         Action::Verify => {
             let state = graph::verify(&project.root_path, id)?;
@@ -373,18 +368,14 @@ pub fn run(action: Action, cwd: Option<&std::path::Path>) -> aimem_core::db::Res
             }
         }
         Action::DiffImpact { limit, json, base } => {
-            if graph::ensure_indexed(&project.root_path, id)? {
-                eprintln!("Auto-indexed local code graph for {id}.");
+            let note = ensure_indexed_if_needed(&project.root_path, id, false)?;
+            if !note.is_empty() {
+                eprint!("{note}");
             }
             let db = aimem_core::db::Database::open_read_only_default().ok();
             let d = graph::diff_from(&project.root_path, id, db.as_ref(), *limit, base.as_deref())?;
             crate::stats::record_results(d.changed_files.len());
-            if *json {
-                print_json(&d);
-            } else {
-                let text = format!("{}\n", graph::format_diff_impact(&d));
-                crate::stats::emit_stdout(&text);
-            }
+            emit_output(*json, &d, || format!("{}\n", graph::format_diff_impact(&d)));
         }
         Action::Clear { yes: true } => graph::clear(id)?,
         Action::Clear { yes: false } => {
@@ -399,17 +390,13 @@ pub fn run(action: Action, cwd: Option<&std::path::Path>) -> aimem_core::db::Res
             offset: _,
             json,
         } => {
-            if graph::ensure_indexed(&project.root_path, id)? {
-                eprintln!("Auto-indexed local code graph for {id}.");
+            let note = ensure_indexed_if_needed(&project.root_path, id, false)?;
+            if !note.is_empty() {
+                eprint!("{note}");
             }
             let report = graph::impact_analysis(id, symbol, *depth, *limit)?;
             crate::stats::record_results(report.callers.len());
-            let out = if *json {
-                format!("{}\n", serde_json::to_string(&report).unwrap())
-            } else {
-                graph::format_impact(&report)
-            };
-            crate::stats::emit_stdout(&out);
+            emit_output(*json, &report, || graph::format_impact(&report));
         }
         Action::Trace {
             symbol,
@@ -418,44 +405,32 @@ pub fn run(action: Action, cwd: Option<&std::path::Path>) -> aimem_core::db::Res
             limit,
             json,
         } => {
-            if graph::ensure_indexed(&project.root_path, id)? {
-                eprintln!("Auto-indexed local code graph for {id}.");
+            let note = ensure_indexed_if_needed(&project.root_path, id, false)?;
+            if !note.is_empty() {
+                eprint!("{note}");
             }
             let report = graph::trace(id, symbol, direction, *depth, *limit)?;
             crate::stats::record_results(report.upstream.len() + report.downstream.len());
-            let out = if *json {
-                format!("{}\n", serde_json::to_string(&report).unwrap())
-            } else {
-                graph::format_trace(&report)
-            };
-            crate::stats::emit_stdout(&out);
+            emit_output(*json, &report, || graph::format_trace(&report));
         }
         Action::Architecture { limit, json } => {
-            if graph::ensure_indexed(&project.root_path, id)? {
-                eprintln!("Auto-indexed local code graph for {id}.");
+            let note = ensure_indexed_if_needed(&project.root_path, id, false)?;
+            if !note.is_empty() {
+                eprint!("{note}");
             }
             let report = graph::architecture(&project.root_path, id, *limit)?;
             crate::stats::record_results(report.modules.len() + report.api_links.len());
-            let out = if *json {
-                format!("{}\n", serde_json::to_string(&report).unwrap())
-            } else {
-                graph::format_architecture(&report)
-            };
-            crate::stats::emit_stdout(&out);
+            emit_output(*json, &report, || graph::format_architecture(&report));
         }
         Action::Explain { file, json } => {
-            if graph::ensure_indexed(&project.root_path, id)? {
-                eprintln!("Auto-indexed local code graph for {id}.");
+            let note = ensure_indexed_if_needed(&project.root_path, id, false)?;
+            if !note.is_empty() {
+                eprint!("{note}");
             }
             let db = aimem_core::db::Database::open_read_only_default().ok();
             let report = graph::explain_file(&project.root_path, id, file, db.as_ref())?;
             crate::stats::record_results(report.symbols.len());
-            let out = if *json {
-                format!("{}\n", serde_json::to_string(&report).unwrap())
-            } else {
-                graph::format_explain(&report)
-            };
-            crate::stats::emit_stdout(&out);
+            emit_output(*json, &report, || graph::format_explain(&report));
         }
         Action::Dependencies {
             target,
@@ -463,21 +438,20 @@ pub fn run(action: Action, cwd: Option<&std::path::Path>) -> aimem_core::db::Res
             limit,
             json,
         } => {
-            if graph::ensure_indexed(&project.root_path, id)? {
-                eprintln!("Auto-indexed local code graph for {id}.");
+            let note = ensure_indexed_if_needed(&project.root_path, id, false)?;
+            if !note.is_empty() {
+                eprint!("{note}");
             }
             let report = graph::dependencies(id, target, *depth, *limit)?;
-            crate::stats::record_results(report.incoming.len() + report.outgoing_internal.len() + report.callees.len());
-            let out = if *json {
-                format!("{}\n", serde_json::to_string(&report).unwrap())
-            } else {
-                graph::format_dependencies(&report)
-            };
-            crate::stats::emit_stdout(&out);
+            crate::stats::record_results(
+                report.incoming.len() + report.outgoing_internal.len() + report.callees.len(),
+            );
+            emit_output(*json, &report, || graph::format_dependencies(&report));
         }
         Action::Find(q) | Action::Callers(q) | Action::Callees(q) => {
-            if graph::ensure_indexed(&project.root_path, id)? {
-                eprintln!("Auto-indexed local code graph for {id}.");
+            let note = ensure_indexed_if_needed(&project.root_path, id, false)?;
+            if !note.is_empty() {
+                eprint!("{note}");
             }
             let n = q.limit.clamp(1, 200);
             let view = graph::view(id, &q.symbol, n, q.offset)?;
@@ -488,10 +462,12 @@ pub fn run(action: Action, cwd: Option<&std::path::Path>) -> aimem_core::db::Res
             };
             crate::stats::record_results(rows.len());
             let linked = if let Ok(db) = aimem_core::db::Database::open_read_only_default() {
-                let mut files: Vec<String> = rows.iter().map(|r| r.file.clone()).collect();
-                for d in &view.definitions {
-                    if !files.contains(&d.file) {
-                        files.push(d.file.clone());
+                let mut seen_files: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                let mut files: Vec<String> = Vec::new();
+                for f in rows.iter().map(|r| &r.file).chain(view.definitions.iter().map(|d| &d.file)) {
+                    if seen_files.insert(f.clone()) {
+                        files.push(f.clone());
                     }
                 }
                 db.memories_for_code(id, &view.symbol, &files, 5)
@@ -504,7 +480,7 @@ pub fn run(action: Action, cwd: Option<&std::path::Path>) -> aimem_core::db::Res
                     .iter()
                     .map(|(m, reason)| {
                         serde_json::json!({
-                            "id": m.id.get(..8).unwrap_or(&m.id),
+                            "id": aimem_core::text::short_id(&m.id),
                             "kind": m.kind,
                             "via": reason,
                             "content": m.content
@@ -536,11 +512,8 @@ pub fn run(action: Action, cwd: Option<&std::path::Path>) -> aimem_core::db::Res
                 if !linked.is_empty() {
                     println!("\nLinked memories ({}):", linked.len());
                     for (m, reason) in &linked {
-                        let sid = m.id.get(..8).unwrap_or(&m.id);
-                        let mut snip: String = m.content.chars().take(140).collect();
-                        if snip.chars().count() < m.content.chars().count() {
-                            snip.push('…');
-                        }
+                        let sid = aimem_core::text::short_id(&m.id);
+                        let snip = aimem_core::text::truncate_chars(&m.content, 140);
                         println!("  - [{}#{}] ({}) {}", m.kind, sid, reason, snip);
                     }
                 }

@@ -32,6 +32,7 @@ fn index_pagination_and_cascades() {
         edges: (1..=12)
             .map(|i| ("load".into(), "Repo::load".into(), "Stock".into(), i))
             .collect(),
+        source: None,
     };
     insert(&c, p, "1").unwrap();
     let v = query::query_db(&c, "Stock", 6, 0).unwrap();
@@ -195,6 +196,7 @@ fn project_tree_and_file_symbols_work() {
                 ("query_all".into(), "query_all".into(), "function".into(), 20),
             ],
             edges: vec![("query_all".into(), "query_all".into(), "open_db".into(), 22)],
+            source: None,
         },
         "1",
     )
@@ -208,6 +210,7 @@ fn project_tree_and_file_symbols_work() {
                 ("run_cli".into(), "run_cli".into(), "open_db".into(), 7),
                 ("run_cli".into(), "run_cli".into(), "query_all".into(), 8),
             ],
+            source: None,
         },
         "2",
     )
@@ -247,6 +250,7 @@ fn tree_filters_generic_noise_and_respects_language_boundaries() {
                 ("sync_stock".into(), "WildberriesParser.sync_stock".into(), "get".into(), 6),
                 ("sync_stock".into(), "WildberriesParser.sync_stock".into(), "str".into(), 7),
             ],
+            source: None,
         },
         "1",
     )
@@ -262,6 +266,7 @@ fn tree_filters_generic_noise_and_respects_language_boundaries() {
                 ("SyncDashboard".into(), "SyncDashboard".into(), "function".into(), 4),
             ],
             edges: vec![("SyncDashboard".into(), "SyncDashboard".into(), "get".into(), 5)],
+            source: None,
         },
         "2",
     )
@@ -272,6 +277,7 @@ fn tree_filters_generic_noise_and_respects_language_boundaries() {
             file: "backend/worker.py".into(),
             nodes: vec![("run_worker".into(), "run_worker".into(), "function".into(), 1)],
             edges: vec![("run_worker".into(), "run_worker".into(), "sync_stock".into(), 2)],
+            source: None,
         },
         "3",
     )
@@ -326,6 +332,7 @@ fn brief_and_compact_map_and_prompt_hints_work() {
                 file: "src/core/engine.rs".into(),
                 nodes: vec![("build_plan".into(), "build_plan".into(), "function".into(), 10)],
                 edges: vec![("build_plan".into(), "build_plan".into(), "validate_plan".into(), 12)],
+                source: None,
             },
             "1",
         )
@@ -336,6 +343,7 @@ fn brief_and_compact_map_and_prompt_hints_work() {
                 file: "src/cli/run.rs".into(),
                 nodes: vec![("execute_cli".into(), "execute_cli".into(), "function".into(), 5)],
                 edges: vec![("execute_cli".into(), "execute_cli".into(), "build_plan".into(), 8)],
+                source: None,
             },
             "2",
         )
@@ -346,6 +354,7 @@ fn brief_and_compact_map_and_prompt_hints_work() {
                 file: "tests/plan_test.rs".into(),
                 nodes: vec![("test_plan".into(), "test_plan".into(), "function".into(), 1)],
                 edges: vec![("test_plan".into(), "test_plan".into(), "build_plan".into(), 3)],
+                source: None,
             },
             "3",
         )
@@ -485,6 +494,7 @@ fn ambiguity_depends_on_project_definitions() {
                 file: file.into(),
                 nodes: vec![("id".into(), "id".into(), "function".into(), 1)],
                 edges: vec![],
+                source: None,
             },
             "1",
         )

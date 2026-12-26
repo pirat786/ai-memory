@@ -369,7 +369,7 @@ enum InboxAction {
 }
 
 fn short_id(id: &str) -> &str {
-    id.get(..8).unwrap_or(id)
+    aimem_core::text::short_id(id)
 }
 
 #[derive(Subcommand)]
@@ -497,19 +497,7 @@ impl ReadStore {
         }
     }
 
-    #[allow(dead_code)]
-    fn search_memories(
-        &self,
-        query: &str,
-        project_id: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<Memory>, String> {
-        Ok(self
-            .search_memories_with_options(query, project_id, limit, &SearchOptions::default())?
-            .memories)
-    }
-
-    fn source_label(&self) -> String {
+    pub(crate) fn source_label(&self) -> String {
         match self {
             Self::Db(_) => data_dir().display().to_string(),
             Self::Mirror(_, dir) => format!("mirror ({})", dir.join(MIRROR_FILENAME).display()),
@@ -517,12 +505,73 @@ impl ReadStore {
     }
 }
 
-fn configured_inbox_dir() -> Option<std::path::PathBuf> {
-    std::env::var("AIMEM_INBOX_DIR")
-        .ok()
+pub(crate) fn resolve_session_key(explicit: Option<String>, fallback: &str) -> String {
+    explicit
         .filter(|s| !s.trim().is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(|| InboxSettings::load().ok().and_then(|s| s.directory))
+        .or_else(|| {
+            std::env::var("AIMEM_SESSION_ID")
+                .ok()
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+pub(crate) fn resolve_inbox_dir(explicit: Option<PathBuf>) -> aimem_core::db::Result<Option<PathBuf>> {
+    let override_dir = explicit.or_else(|| {
+        std::env::var_os("AIMEM_INBOX_DIR")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    });
+    match override_dir {
+        Some(path) => Ok(Some(path)),
+        None => match InboxSettings::load() {
+            Ok(settings) => Ok(settings.directory),
+            Err(aimem_core::db::DbError::Io(err))
+                if err.kind() == std::io::ErrorKind::PermissionDenied =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        },
+    }
+}
+
+pub(crate) fn load_context_memories(
+    store: &ReadStore,
+    detected: &aimem_core::project::DetectedProject,
+    pid: &str,
+    load_memories: bool,
+) -> Result<(Project, Vec<Memory>, Vec<Memory>, aimem_core::db::AppConfig), String> {
+    let proj = store.get_project(pid)?.unwrap_or_else(|| Project {
+        id: pid.to_string(),
+        name: detected.name.clone(),
+        git_remote: detected.git_remote.clone(),
+        summary: String::new(),
+        created_at: String::new(),
+        updated_at: String::new(),
+    });
+    let global = if load_memories {
+        store.list_memories(Some("global"), i64::MAX as usize)?
+    } else {
+        Vec::new()
+    };
+    let mut local = if !load_memories || pid == "global" {
+        Vec::new()
+    } else {
+        store.list_memories(Some(pid), i64::MAX as usize)?
+    };
+    let cfg = load_config();
+    if load_memories {
+        for source in cfg.sources_for(pid) {
+            local.extend(store.list_memories(Some(&source), i64::MAX as usize)?);
+        }
+        local.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    }
+    Ok((proj, global, local, cfg))
+}
+
+fn configured_inbox_dir() -> Option<std::path::PathBuf> {
+    resolve_inbox_dir(None).ok().flatten()
 }
 
 pub(crate) fn open_read_store() -> Result<ReadStore, String> {
@@ -752,42 +801,29 @@ fn run_cli() {
     }
 }
 
-fn emit_captured(cap: daemon::CapturedOutput) {
-    if let Some(ref pid) = cap.project_id {
-        stats::set_project(pid);
-    }
-    if let Some(count) = cap.result_count {
-        stats::record_results(count);
-    }
-    if !cap.stderr.is_empty() {
-        eprint!("{}", cap.stderr);
-    }
-    stats::emit_stdout(&cap.stdout);
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn render_context(
-    mode_name: &str,
-    full: bool,
-    smart: bool,
-    delta: bool,
-    session: Option<String>,
-    reset_session: bool,
-    query: String,
-    strict: bool,
-    no_git_hints: bool,
-    kind: Option<String>,
-    tag: Option<String>,
-    code: bool,
-    repo: Option<String>,
-    project: Option<String>,
-    cwd: Option<PathBuf>,
-    limit: Option<usize>,
-    max_chars: Option<usize>,
-    token_budget: Option<usize>,
-    show_tokens: bool,
-    json: bool,
-) -> Result<daemon::CapturedOutput, String> {
+pub(crate) fn render_context(req: daemon::ContextRequest) -> Result<daemon::CapturedOutput, String> {
+    let daemon::ContextRequest {
+        mode: mode_name,
+        full,
+        smart,
+        delta,
+        session,
+        reset_session,
+        query,
+        strict,
+        no_git_hints,
+        kind,
+        tag,
+        code,
+        repo,
+        project,
+        cwd,
+        limit,
+        max_chars,
+        token_budget,
+        tokens: show_tokens,
+        json,
+    } = req;
     if token_budget == Some(0) {
         return Err("Expected a positive token budget".into());
     }
@@ -809,10 +845,7 @@ pub(crate) fn render_context(
     let store = open_read_store()?;
     let detected = detect_project(cwd.as_deref());
     let pid = project.unwrap_or_else(|| detected.id.clone());
-    let session_key = session
-        .or_else(|| std::env::var("AIMEM_SESSION_ID").ok())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "default".to_string());
+    let session_key = resolve_session_key(session, "default");
     if reset_session {
         let _ = aimem_core::telemetry::reset_session(&session_key, Some(&pid));
     }
@@ -821,29 +854,7 @@ pub(crate) fn render_context(
     } else {
         std::collections::HashMap::new()
     };
-    let proj = store.get_project(&pid)?.unwrap_or_else(|| Project {
-        id: pid.clone(),
-        name: detected.name.clone(),
-        git_remote: detected.git_remote.clone(),
-        summary: String::new(),
-        created_at: String::new(),
-        updated_at: String::new(),
-    });
-    let global = if limit == 0 {
-        Vec::new()
-    } else {
-        store.list_memories(Some("global"), i64::MAX as usize)?
-    };
-    let mut local = if limit == 0 || pid == "global" {
-        Vec::new()
-    } else {
-        store.list_memories(Some(&pid), i64::MAX as usize)?
-    };
-    let cfg = load_config();
-    for source in cfg.sources_for(&pid).into_iter().filter(|_| limit > 0) {
-        local.extend(store.list_memories(Some(&source), i64::MAX as usize)?);
-    }
-    local.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    let (proj, global, local, cfg) = load_context_memories(&store, &detected, &pid, limit > 0)?;
     let mut budget = max_chars.unwrap_or(cfg.context_max_chars);
     if code && max_chars.is_none() {
         budget = budget.min(3600);
@@ -883,7 +894,7 @@ pub(crate) fn render_context(
     } else if is_smart {
         RenderMode::Smart
     } else {
-        match mode_name {
+        match mode_name.as_str() {
             "index" => RenderMode::Index,
             "full" => RenderMode::Full,
             "smart" => RenderMode::Smart,
@@ -1033,24 +1044,24 @@ pub(crate) fn render_context(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn render_search(
-    query: String,
-    mode_name: Option<&str>,
-    project_only: bool,
-    project: Option<String>,
-    cwd: Option<PathBuf>,
-    kind: Option<String>,
-    tag: Option<String>,
-    include_inactive: bool,
-    brief: bool,
-    full: bool,
-    limit: usize,
-    json: bool,
-) -> Result<daemon::CapturedOutput, String> {
+pub(crate) fn render_search(req: daemon::SearchRequest) -> Result<daemon::CapturedOutput, String> {
+    let daemon::SearchRequest {
+        query,
+        mode: mode_name,
+        project_only,
+        project,
+        cwd,
+        kind,
+        tag,
+        include_inactive,
+        brief,
+        full,
+        limit,
+        json,
+    } = req;
     let store = open_read_store()?;
-    let brief = brief || mode_name == Some("index");
-    let full = full || mode_name == Some("full");
+    let brief = brief || mode_name.as_deref() == Some("index");
+    let full = full || mode_name.as_deref() == Some("full");
     let pid = if let Some(p) = project {
         Some(p)
     } else if project_only {
@@ -1146,10 +1157,7 @@ pub(crate) fn render_search(
                     m.content
                 ));
             } else {
-                let mut snip: String = m.content.chars().take(260).collect();
-                if snip.chars().count() < m.content.chars().count() {
-                    snip.push('…');
-                }
+                let snip = aimem_core::text::truncate_chars(&m.content, 260);
                 out.push_str(&format!(
                     "[{}#{}] ({}){} — {}\n",
                     m.kind,
@@ -1240,14 +1248,9 @@ fn run(cmd: Commands) -> Result<(), String> {
         }
         Commands::Session { action } => {
             let proj = detect_project(None);
-            let sess_key = |opt: Option<String>| {
-                opt.filter(|s| !s.trim().is_empty())
-                    .or_else(|| std::env::var("AIMEM_SESSION_ID").ok().filter(|s| !s.is_empty()))
-                    .unwrap_or_else(|| "default".into())
-            };
             match action {
                 SessionAction::Reads { session, json } => {
-                    let key = sess_key(session);
+                    let key = resolve_session_key(session, "default");
                     let map = aimem_core::telemetry::session_read_files(&key, &proj.id);
                     if json {
                         println!("{}", serde_json::json!({ "session": key, "files": map }));
@@ -1260,27 +1263,16 @@ fn run(cmd: Commands) -> Result<(), String> {
                     }
                 }
                 SessionAction::MarkRead { files, session } => {
-                    let key = sess_key(session);
+                    let key = resolve_session_key(session, "default");
                     for f in &files {
-                        let st = match std::fs::metadata(proj.root_path.join(f)) {
-                            Ok(m) => {
-                                let ns = m
-                                    .modified()
-                                    .ok()
-                                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                    .map(|d| d.as_nanos())
-                                    .unwrap_or(0);
-                                format!("{}:{ns}", m.len())
-                            }
-                            Err(_) => "-".into(),
-                        };
+                        let st = daemon::file_stamp(&proj.root_path.join(f));
                         aimem_core::telemetry::record_file_read(&key, &proj.id, f, &st)
                             .map_err(|e| e.to_string())?;
                     }
                     println!("Marked {} file(s) as read for session '{key}'.", files.len());
                 }
                 SessionAction::Reset { session } => {
-                    let key = sess_key(session);
+                    let key = resolve_session_key(session, "default");
                     let n = aimem_core::telemetry::reset_session_reads(&key, Some(&proj.id))
                         .map_err(|e| e.to_string())?;
                     println!("Cleared {n} read file record(s) for session '{key}'.");
@@ -1315,17 +1307,18 @@ fn run(cmd: Commands) -> Result<(), String> {
             cwd,
         } => {
             let abs_cwd = cwd.or_else(|| std::env::current_dir().ok());
-            if let Some(res) = daemon::try_call(daemon::DaemonOp::Task {
-                query: query.clone(),
+            let req = daemon::TaskRequest {
+                query,
                 budget,
-                base: base.clone(),
+                base,
                 tokens,
                 json,
-                cwd: abs_cwd.clone(),
-            }) {
+                cwd: abs_cwd,
+            };
+            if let Some(res) = daemon::try_call(daemon::DaemonOp::Task(req.clone())) {
                 return res;
             }
-            assistant::task(&query, budget, base.as_deref(), tokens, json, abs_cwd.as_deref())?
+            assistant::task(&req)?
         }
         Commands::Code { cwd, action } => {
             let abs_cwd = cwd.or_else(|| std::env::current_dir().ok());
@@ -1343,12 +1336,14 @@ fn run(cmd: Commands) -> Result<(), String> {
                     limit,
                     json,
                 } => {
-                    if let Some(res) = daemon::try_call(daemon::DaemonOp::CodeBrief {
-                        cwd: abs_cwd.clone(),
-                        target: target.clone(),
-                        limit: *limit,
-                        json: *json,
-                    }) {
+                    if let Some(res) = daemon::try_call(daemon::DaemonOp::CodeBrief(
+                        daemon::CodeBriefRequest {
+                            cwd: abs_cwd.clone(),
+                            target: target.clone(),
+                            limit: *limit,
+                            json: *json,
+                        },
+                    )) {
                         return res;
                     }
                 }
@@ -1379,33 +1374,8 @@ fn run(cmd: Commands) -> Result<(), String> {
             json,
         } => {
             let abs_cwd = cwd.or_else(|| std::env::current_dir().ok());
-            let mode_str = context_mode_str(mode);
-            if let Some(res) = daemon::try_call(daemon::DaemonOp::Context {
-                mode: mode_str.to_string(),
-                full,
-                smart,
-                delta,
-                session: session.clone(),
-                reset_session,
-                query: query.clone(),
-                strict,
-                no_git_hints,
-                kind: kind.clone(),
-                tag: tag.clone(),
-                code,
-                repo: repo.clone(),
-                project: project.clone(),
-                cwd: abs_cwd.clone(),
-                limit,
-                max_chars,
-                token_budget,
-                tokens,
-                json,
-            }) {
-                return res;
-            }
-            let cap = render_context(
-                mode_str,
+            let req = daemon::ContextRequest {
+                mode: context_mode_str(mode).to_string(),
                 full,
                 smart,
                 delta,
@@ -1419,14 +1389,17 @@ fn run(cmd: Commands) -> Result<(), String> {
                 code,
                 repo,
                 project,
-                abs_cwd,
+                cwd: abs_cwd,
                 limit,
                 max_chars,
                 token_budget,
                 tokens,
                 json,
-            )?;
-            emit_captured(cap);
+            };
+            if let Some(res) = daemon::try_call(daemon::DaemonOp::Context(req.clone())) {
+                return res;
+            }
+            render_context(req)?.emit();
         }
         Commands::Add(args) => add::run(args).map_err(|err| err.to_string())?,
         Commands::Search {
@@ -1444,29 +1417,12 @@ fn run(cmd: Commands) -> Result<(), String> {
             json,
         } => {
             let abs_cwd = cwd.or_else(|| std::env::current_dir().ok());
-            let mode_str = mode.map(context_mode_str);
-            if let Some(res) = daemon::try_call(daemon::DaemonOp::Search {
-                query: query.clone(),
-                mode: mode_str.map(str::to_string),
-                project_only,
-                project: project.clone(),
-                cwd: abs_cwd.clone(),
-                kind: kind.clone(),
-                tag: tag.clone(),
-                include_inactive,
-                brief,
-                full,
-                limit,
-                json,
-            }) {
-                return res;
-            }
-            let cap = render_search(
+            let req = daemon::SearchRequest {
                 query,
-                mode_str,
+                mode: mode.map(|m| context_mode_str(m).to_string()),
                 project_only,
                 project,
-                abs_cwd,
+                cwd: abs_cwd,
                 kind,
                 tag,
                 include_inactive,
@@ -1474,8 +1430,11 @@ fn run(cmd: Commands) -> Result<(), String> {
                 full,
                 limit,
                 json,
-            )?;
-            emit_captured(cap);
+            };
+            if let Some(res) = daemon::try_call(daemon::DaemonOp::Search(req.clone())) {
+                return res;
+            }
+            render_search(req)?.emit();
         }
         Commands::Show { id, json } => {
             let db = Database::open_read_only_default().map_err(|e| e.to_string())?;
@@ -1554,28 +1513,17 @@ fn run(cmd: Commands) -> Result<(), String> {
                 None => println!("Not found: {id}"),
             }
         }
-        Commands::Resolve { id } => {
+        cmd @ (Commands::Resolve { .. } | Commands::Archive { .. }) => {
+            let (id, tag, verb) = match cmd {
+                Commands::Resolve { id } => (id, "status:resolved", "Resolved"),
+                Commands::Archive { id } => (id, "status:archived", "Archived"),
+                _ => unreachable!(),
+            };
             let db = Database::open_default().map_err(|e| e.to_string())?;
-            match db
-                .append_tag_by_prefix(&id, "status:resolved")
-                .map_err(|e| e.to_string())?
-            {
+            match db.append_tag_by_prefix(&id, tag).map_err(|e| e.to_string())? {
                 Some(m) => {
                     refresh_mirror_if_configured(&db);
-                    println!("Resolved [{}#{}] (tags: {})", m.kind, short_id(&m.id), m.tags);
-                }
-                None => println!("Not found: {id}"),
-            }
-        }
-        Commands::Archive { id } => {
-            let db = Database::open_default().map_err(|e| e.to_string())?;
-            match db
-                .append_tag_by_prefix(&id, "status:archived")
-                .map_err(|e| e.to_string())?
-            {
-                Some(m) => {
-                    refresh_mirror_if_configured(&db);
-                    println!("Archived [{}#{}] (tags: {})", m.kind, short_id(&m.id), m.tags);
+                    println!("{verb} [{}#{}] (tags: {})", m.kind, short_id(&m.id), m.tags);
                 }
                 None => println!("Not found: {id}"),
             }

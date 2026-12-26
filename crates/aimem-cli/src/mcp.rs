@@ -2,61 +2,32 @@
 //! checks, cross-agent handoffs, and session read-file dedup over the same
 //! core/daemon paths as the CLI.
 
+use crate::daemon::{
+    file_stamp, memory_stamp, CodeBriefRequest, ContextRequest, DaemonOp, SearchRequest,
+    TaskRequest,
+};
 use aimem_core::{
-    db::{data_dir, Database},
     graph,
     project::{detect_project, git_head_rev},
     telemetry,
 };
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    fs,
     io::{self, BufRead, Write},
     path::{Path, PathBuf},
-    time::UNIX_EPOCH,
 };
-
-fn file_stamp(path: &Path) -> String {
-    match fs::metadata(path) {
-        Ok(m) => {
-            let ns = m
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            format!("{}:{ns}", m.len())
-        }
-        Err(_) => "-".into(),
-    }
-}
-
-fn graph_stamp(id: &str) -> String {
-    let hash = format!("{:x}", Sha256::digest(id.as_bytes()));
-    file_stamp(&data_dir().join("graphs").join(format!("{hash}.sqlite")))
-}
 
 fn state_stamp(cwd: Option<&Path>) -> String {
     let proj = detect_project(cwd);
-    let mem = file_stamp(&data_dir().join("memory.db"));
-    let wal_path = data_dir().join("memory.db-wal");
-    let wal = match fs::metadata(&wal_path) {
-        Ok(m) if m.len() == 0 => "-".into(),
-        _ => file_stamp(&wal_path),
-    };
     let head = git_head_rev(&proj.root_path).unwrap_or_default();
-    format!("{mem}|{wal}|{}|{head}", graph_stamp(&proj.id))
+    let gs = file_stamp(&graph::graph_db_path(&proj.id));
+    format!("{}|{gs}|{head}", memory_stamp())
 }
 
 fn default_session_key(args: &Value) -> String {
-    args.get("session")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_string)
-        .or_else(|| std::env::var("AIMEM_SESSION_ID").ok().filter(|s| !s.is_empty()))
-        .unwrap_or_else(|| "mcp-default".into())
+    let explicit = args.get("session").and_then(Value::as_str).map(str::to_string);
+    crate::resolve_session_key(explicit, "mcp-default")
 }
 
 fn arg_cwd(args: &Value) -> Option<PathBuf> {
@@ -293,17 +264,18 @@ fn is_dedupable_read(name: &str) -> bool {
 fn call_tool(
     name: &str,
     args: &Value,
-    dedup_cache: &mut HashMap<(String, String), (String, String)>,
+    dedup_cache: &mut HashMap<(String, String), String>,
 ) -> Result<String, String> {
     let cwd_buf = arg_cwd(args);
     let cwd = cwd_buf.as_deref();
     let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
-    let stamp = state_stamp(cwd);
-    let cache_key = (name.to_string(), canonical_args(args));
+    let dedupable = is_dedupable_read(name);
+    let stamp = dedupable.then(|| state_stamp(cwd));
+    let cache_key = dedupable.then(|| (name.to_string(), canonical_args(args)));
 
-    if !force && is_dedupable_read(name) {
-        if let Some((prev_stamp, _)) = dedup_cache.get(&cache_key) {
-            if *prev_stamp == stamp {
+    if !force {
+        if let (Some(ref key), Some(ref cur_stamp)) = (&cache_key, &stamp) {
+            if dedup_cache.get(key) == Some(cur_stamp) {
                 return Ok("[dedup: unchanged since earlier call in this session; pass force=true to re-emit]".into());
             }
         }
@@ -317,14 +289,14 @@ fn call_tool(
             let session = args.get("session").and_then(Value::as_str).map(str::to_string);
             let token_budget = args.get("token_budget").and_then(Value::as_u64).map(|v| v as usize);
             let mode = if smart { "smart" } else { "compact" }.to_string();
-            let op = crate::daemon::DaemonOp::Context {
-                mode: mode.clone(),
+            let req = ContextRequest {
+                mode,
                 full: false,
                 smart,
                 delta,
-                session: session.clone(),
+                session,
                 reset_session: false,
-                query: query.clone(),
+                query,
                 strict: false,
                 no_git_hints: false,
                 kind: None,
@@ -333,39 +305,17 @@ fn call_tool(
                 repo: None,
                 project: None,
                 cwd: cwd_buf.clone(),
-                limit: Some(0),
-                max_chars: Some(0),
+                limit: None,
+                max_chars: None,
                 token_budget,
                 tokens: false,
                 json: false,
             };
-            let cap = match crate::daemon::try_call_raw(&op) {
+            let op = DaemonOp::Context(req.clone());
+            match crate::daemon::try_call_raw(&op) {
                 Some(Ok(s)) => Ok(s),
-                _ => crate::render_context(
-                    &mode,
-                    false,
-                    smart,
-                    delta,
-                    session,
-                    false,
-                    query,
-                    false,
-                    false,
-                    None,
-                    None,
-                    false,
-                    None,
-                    None,
-                    cwd_buf.clone(),
-                    Some(0),
-                    Some(0),
-                    token_budget,
-                    false,
-                    false,
-                )
-                .map(|c| c.stdout),
-            }?;
-            cap
+                _ => crate::render_context(req).map(|c| c.stdout),
+            }?
         }
         "aimem_task" => {
             let query = args
@@ -375,27 +325,18 @@ fn call_tool(
                 .to_string();
             let budget = args.get("budget").and_then(Value::as_u64).unwrap_or(250) as usize;
             let base = args.get("base").and_then(Value::as_str).map(str::to_string);
-            let op = crate::daemon::DaemonOp::Task {
-                query: query.clone(),
+            let req = TaskRequest {
+                query,
                 budget,
-                base: base.clone(),
+                base,
                 tokens: false,
                 json: false,
                 cwd: cwd_buf.clone(),
             };
+            let op = DaemonOp::Task(req.clone());
             match crate::daemon::try_call_raw(&op) {
                 Some(Ok(s)) => s,
-                _ => crate::assistant::render_task(
-                    &query,
-                    budget,
-                    base.as_deref(),
-                    false,
-                    false,
-                    cwd,
-                    false,
-                    None,
-                )?
-                .stdout,
+                _ => crate::assistant::render_task(&req, false, None)?.stdout,
             }
         }
         "aimem_search" => {
@@ -407,13 +348,13 @@ fn call_tool(
             let project_only = args.get("project_only").and_then(Value::as_bool).unwrap_or(false);
             let kind = args.get("kind").and_then(Value::as_str).map(str::to_string);
             let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize;
-            let op = crate::daemon::DaemonOp::Search {
-                query: query.clone(),
+            let req = SearchRequest {
+                query,
                 mode: None,
                 project_only,
                 project: None,
                 cwd: cwd_buf.clone(),
-                kind: kind.clone(),
+                kind,
                 tag: None,
                 include_inactive: false,
                 brief: false,
@@ -421,23 +362,10 @@ fn call_tool(
                 limit,
                 json: false,
             };
+            let op = DaemonOp::Search(req.clone());
             match crate::daemon::try_call_raw(&op) {
                 Some(Ok(s)) => s,
-                _ => crate::render_search(
-                    query,
-                    None,
-                    project_only,
-                    None,
-                    cwd_buf.clone(),
-                    kind,
-                    None,
-                    false,
-                    false,
-                    false,
-                    limit,
-                    false,
-                )?
-                .stdout,
+                _ => crate::render_search(req)?.stdout,
             }
         }
         "aimem_add" => {
@@ -460,41 +388,27 @@ fn call_tool(
                 .unwrap_or_default();
             let agent = args.get("agent").and_then(Value::as_str).unwrap_or("mcp");
             let proj = detect_project(cwd);
-            let pid = if global { "global" } else { proj.id.as_str() };
-            let pname = if global { "Global" } else { proj.name.as_str() };
-            let db = Database::open_default().map_err(|e| e.to_string())?;
-            db.ensure_project(pid, pname, proj.git_remote.as_deref())
-                .map_err(|e| e.to_string())?;
-            let ts = std::time::SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let gen_id = format!(
-                "{:x}",
-                Sha256::new()
-                    .chain_update(ts.to_le_bytes())
-                    .chain_update(std::process::id().to_le_bytes())
-                    .chain_update(content.as_bytes())
-                    .finalize()
-            );
-            let entry = aimem_core::inbox::InboxEntry {
-                id: gen_id[..32].to_string(),
-                project_id: pid.to_string(),
-                kind: kind.to_string(),
-                content: content.to_string(),
-                tags: tags.to_string(),
-                source_agent: agent.to_string(),
+            let (pid, pname, remote) = if global {
+                ("global".to_string(), "Global Preferences".to_string(), None)
+            } else {
+                (proj.id, proj.name, proj.git_remote)
             };
-            let (mem, inserted, _) = db
-                .add_entry_with_supersedes(&entry, &supersedes)
-                .map_err(|e| e.to_string())?;
-            crate::refresh_mirror_if_configured(&db);
+            let entry = aimem_core::inbox::InboxEntry::new(
+                pid.clone(),
+                kind.to_string(),
+                content.to_string(),
+                tags.to_string(),
+                agent.to_string(),
+            );
+            let (_, mem, inserted, _) =
+                crate::add::save_memory_direct(&entry, &pname, remote.as_deref(), &supersedes)
+                    .map_err(|e| e.to_string())?;
             dedup_cache.clear();
-            let sid = mem.id.get(..8).unwrap_or(&mem.id);
             format!(
-                "{} [{}#{sid}] -> {pid}",
+                "{} [{}#{}] -> {pid}",
                 if inserted { "Saved" } else { "Already exists" },
-                mem.kind
+                mem.kind,
+                aimem_core::text::short_id(&mem.id)
             )
         }
         "aimem_code_brief" => {
@@ -516,12 +430,12 @@ fn call_tool(
             } else {
                 ""
             };
-            let op = crate::daemon::DaemonOp::CodeBrief {
+            let op = DaemonOp::CodeBrief(CodeBriefRequest {
                 cwd: cwd_buf.clone(),
                 target: target.clone(),
                 limit,
                 json: false,
-            };
+            });
             let body = match crate::daemon::try_call_raw(&op) {
                 Some(Ok(s)) => s,
                 _ => crate::code::render_brief(cwd, &target, limit, false, false)
@@ -574,7 +488,7 @@ fn call_tool(
                 .get(file)
                 .is_some_and(|prev| *prev == cur_stamp && cur_stamp != "-");
             graph::ensure_indexed(&proj.root_path, &proj.id).map_err(|e| e.to_string())?;
-            let db = Database::open_read_only_default().ok();
+            let db = aimem_core::db::Database::open_read_only_default().ok();
             let rep = graph::explain_file(&proj.root_path, &proj.id, file, db.as_ref())
                 .map_err(|e| e.to_string())?;
             if cur_stamp != "-" {
@@ -715,8 +629,8 @@ fn call_tool(
         _ => return Err(format!("Unknown tool: {name}")),
     };
 
-    if is_dedupable_read(name) {
-        dedup_cache.insert(cache_key, (stamp, output.clone()));
+    if let (Some(key), Some(cur_stamp)) = (cache_key, stamp) {
+        dedup_cache.insert(key, cur_stamp);
     }
     Ok(output)
 }
@@ -730,7 +644,7 @@ fn write_msg(out: &mut impl Write, value: &Value) -> io::Result<()> {
 pub fn serve() -> Result<(), String> {
     let stdin = io::stdin();
     let mut stdout = io::stdout();
-    let mut dedup_cache: HashMap<(String, String), (String, String)> = HashMap::new();
+    let mut dedup_cache: HashMap<(String, String), String> = HashMap::new();
 
     for line in stdin.lock().lines() {
         let line = match line {

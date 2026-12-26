@@ -39,7 +39,12 @@ fn clean_doc_line(raw: &str) -> Option<String> {
     Some(flat)
 }
 
-fn push_line(out: &mut String, seen: &mut HashSet<String>, line: &str) -> bool {
+fn push_line(
+    out: &mut String,
+    out_chars: &mut usize,
+    seen: &mut HashSet<String>,
+    line: &str,
+) -> bool {
     let Some(clean) = clean_doc_line(line) else {
         return true;
     };
@@ -47,14 +52,16 @@ fn push_line(out: &mut String, seen: &mut HashSet<String>, line: &str) -> bool {
     if !seen.insert(key) {
         return true;
     }
-    let needed = clean.chars().count() + usize::from(!out.is_empty());
-    if out.chars().count() + needed > MAX_DOC_CHARS {
+    let sep = usize::from(*out_chars > 0);
+    let added = clean.chars().count() + sep;
+    if *out_chars + added > MAX_DOC_CHARS {
         return false;
     }
-    if !out.is_empty() {
+    if sep > 0 {
         out.push(' ');
     }
     out.push_str(&clean);
+    *out_chars += added;
     true
 }
 
@@ -69,6 +76,7 @@ pub(super) fn extract_docs(path: &str, source: &str) -> String {
     let py_docstrings = ext == "py";
 
     let mut out = String::new();
+    let mut out_chars = 0usize;
     let mut seen = HashSet::new();
     let mut in_block = false;
     let mut py_quote: Option<&str> = None;
@@ -77,22 +85,22 @@ pub(super) fn extract_docs(path: &str, source: &str) -> String {
         let trimmed = raw.trim();
         if let Some(q) = py_quote {
             if let Some(end) = trimmed.find(q) {
-                if !push_line(&mut out, &mut seen, &trimmed[..end]) {
+                if !push_line(&mut out, &mut out_chars, &mut seen, &trimmed[..end]) {
                     break;
                 }
                 py_quote = None;
-            } else if !push_line(&mut out, &mut seen, trimmed) {
+            } else if !push_line(&mut out, &mut out_chars, &mut seen, trimmed) {
                 break;
             }
             continue;
         }
         if in_block {
             if let Some(end) = trimmed.find("*/") {
-                if !push_line(&mut out, &mut seen, &trimmed[..end]) {
+                if !push_line(&mut out, &mut out_chars, &mut seen, &trimmed[..end]) {
                     break;
                 }
                 in_block = false;
-            } else if !push_line(&mut out, &mut seen, trimmed) {
+            } else if !push_line(&mut out, &mut out_chars, &mut seen, trimmed) {
                 break;
             }
             continue;
@@ -104,11 +112,11 @@ pub(super) fn extract_docs(path: &str, source: &str) -> String {
             for q in ["\"\"\"", "'''"] {
                 if let Some(rest) = trimmed.strip_prefix(q) {
                     if let Some(end) = rest.find(q) {
-                        if !push_line(&mut out, &mut seen, &rest[..end]) {
+                        if !push_line(&mut out, &mut out_chars, &mut seen, &rest[..end]) {
                             return out;
                         }
                     } else {
-                        if !push_line(&mut out, &mut seen, rest) {
+                        if !push_line(&mut out, &mut out_chars, &mut seen, rest) {
                             return out;
                         }
                         py_quote = Some(q);
@@ -121,13 +129,13 @@ pub(super) fn extract_docs(path: &str, source: &str) -> String {
             }
         }
         if hash_comments && trimmed.starts_with('#') {
-            if !push_line(&mut out, &mut seen, trimmed) {
+            if !push_line(&mut out, &mut out_chars, &mut seen, trimmed) {
                 break;
             }
             continue;
         }
         if trimmed.starts_with("//") {
-            if !push_line(&mut out, &mut seen, trimmed) {
+            if !push_line(&mut out, &mut out_chars, &mut seen, trimmed) {
                 break;
             }
             continue;
@@ -135,11 +143,11 @@ pub(super) fn extract_docs(path: &str, source: &str) -> String {
         if let Some(pos) = trimmed.find("/*") {
             let after = &trimmed[pos + 2..];
             if let Some(end) = after.find("*/") {
-                if !push_line(&mut out, &mut seen, &after[..end]) {
+                if !push_line(&mut out, &mut out_chars, &mut seen, &after[..end]) {
                     break;
                 }
             } else {
-                if !push_line(&mut out, &mut seen, after) {
+                if !push_line(&mut out, &mut out_chars, &mut seen, after) {
                     break;
                 }
                 in_block = true;

@@ -369,7 +369,7 @@ fn build_files_fts_scores(
 
     let run_query = |q: &str, bonus: i32, map: &mut HashMap<i64, i32>| {
         if let Ok(mut stmt) = c.prepare_cached(sql) {
-            if let Ok(rows) = stmt.query_map([q], |r| Ok(r.get::<_, i64>(0)?)) {
+            if let Ok(rows) = stmt.query_map([q], |r| r.get::<_, i64>(0)) {
                 for (rank, fid) in rows.flatten().enumerate() {
                     let rrf = ((bonus as f32) * 35.0 / (25.0 + rank as f32)).round() as i32;
                     let slot = map.entry(fid).or_default();
@@ -495,6 +495,8 @@ fn compute_path_scores(file: &str, concepts: &[Concept]) -> Vec<i32> {
         .collect()
 }
 
+type PreindexedVecs = (HashMap<i64, f32>, HashMap<i64, f32>);
+
 #[allow(clippy::too_many_arguments)]
 fn score_node(
     file_id: i64,
@@ -510,7 +512,7 @@ fn score_node(
     literal: &str,
     ambiguous: &HashSet<String>,
     file_count: usize,
-    preindexed: Option<&(HashMap<i64, f32>, HashMap<i64, f32>)>,
+    preindexed: Option<&PreindexedVecs>,
     semantic: Option<&mut crate::semantic::Query>,
     file_similarity: &mut HashMap<String, (f32, Vec<f32>)>,
 ) -> (i32, bool) {
@@ -653,8 +655,10 @@ fn candidates(
             });
         }
     } else {
-        let mut scores = HashMap::new();
-        let mut next_line = HashMap::new();
+        let mut current_file = String::new();
+        let mut current_next_line = u32::MAX;
+        let mut current_path_scores: Vec<i32> = Vec::new();
+        let mut current_is_test = false;
         let mut stmt = c.prepare(
             "SELECT f.id, f.path, n.rowid, n.name, n.line
              FROM nodes n JOIN files f ON n.file = f.id
@@ -671,21 +675,25 @@ fn candidates(
         })?;
         for row in rows {
             let (file_id, file, node_rowid, name, line) = row?;
-            // The index stores starts only. Stop at the next definition in this file.
-            let end = next_line.insert(file.clone(), line).unwrap_or(u32::MAX);
-            let path_scores = scores
-                .entry(file.clone())
-                .or_insert_with(|| compute_path_scores(&file, concepts));
+            // The query is ORDER BY f.path, n.line DESC; track current file instead of cloning into HashMaps.
+            if file != current_file {
+                current_path_scores = compute_path_scores(&file, concepts);
+                current_is_test = query::is_test_path(&file);
+                current_next_line = u32::MAX;
+                current_file = file;
+            }
+            let end = current_next_line;
+            current_next_line = line;
             let lower = name.to_lowercase();
             let (score, cov_cand) = score_node(
                 file_id,
-                &file,
+                &current_file,
                 node_rowid,
                 &name,
                 &lower,
                 line,
                 end,
-                path_scores,
+                &current_path_scores,
                 concepts,
                 fts_scores,
                 literal,
@@ -698,13 +706,12 @@ fn candidates(
             if cov_cand {
                 cov_candidates.push(hits.len());
             }
-            let test = query::is_test_path(&file);
             hits.push(Hit {
                 score,
-                file,
+                file: current_file.clone(),
                 name,
                 line,
-                test,
+                test: current_is_test,
             });
         }
     }
@@ -992,7 +999,7 @@ pub fn related_code(root: &Path, id: &str, query: &str) -> Result<RelatedCode> {
     }
 
     // Mild 1-hop same-language coherence bonus for neighbors that already match the query.
-    let coherence = dependency_coherence_neighbors(&c, &hits, &ambiguous);
+    let coherence = dependency_coherence_neighbors(&c, &hits, ambiguous);
     if !coherence.is_empty() {
         for hit in &mut hits {
             if !hit.test
@@ -1021,7 +1028,7 @@ pub fn related_code(root: &Path, id: &str, query: &str) -> Result<RelatedCode> {
             .push(format!("{}:{} {}", hit.file, hit.line, hit.name));
         related.paths.push(hit.file.clone());
         if related.definitions.len() <= 4 {
-            links(&c, hit, &ambiguous, &mut related, &mut tests)?
+            links(&c, hit, ambiguous, &mut related, &mut tests)?
         }
         if related.definitions.len() >= 5 {
             break;
@@ -1040,7 +1047,7 @@ pub fn related_code(root: &Path, id: &str, query: &str) -> Result<RelatedCode> {
                 .push(format!("{}:{} {}", hit.file, hit.line, hit.name));
             related.paths.push(hit.file.clone());
             if related.definitions.len() <= 4 {
-                links(&c, hit, &ambiguous, &mut related, &mut tests)?
+                links(&c, hit, ambiguous, &mut related, &mut tests)?
             }
             if related.definitions.len() >= 6 {
                 break;

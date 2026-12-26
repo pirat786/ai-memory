@@ -171,18 +171,11 @@ fn load_feedback_votes(project_id: Option<&str>) -> (u64, u64) {
             .collect()
     };
     for path in files {
-        let Ok(content) = fs::read_to_string(path) else {
-            continue;
-        };
-        for line in content.lines() {
-            if let Ok((_id, _agent, is_helpful)) =
-                serde_json::from_str::<(String, String, bool)>(line)
-            {
-                if is_helpful {
-                    helpful += 1;
-                } else {
-                    unhelpful += 1;
-                }
+        for (_id, _agent, is_helpful) in crate::assistant::load_feedback_records(&path) {
+            if is_helpful {
+                helpful += 1;
+            } else {
+                unhelpful += 1;
             }
         }
     }

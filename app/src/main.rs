@@ -14,40 +14,65 @@ use aimem_core::sync::{
     authenticate_google, default_device_name, resolve_client_creds, sync_with_drive, SyncReport,
 };
 use serde::Serialize;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, WindowEvent};
 
+pub(crate) async fn run_blocking<T, E>(
+    task: impl FnOnce() -> Result<T, E> + Send + 'static,
+) -> Result<T, String>
+where
+    T: Send + 'static,
+    E: std::fmt::Display + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(task)
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+fn run_drive_sync(
+    db: &mut Database,
+    cfg: &mut aimem_core::db::AppConfig,
+) -> Result<SyncReport, String> {
+    match sync_with_drive(db, cfg) {
+        Ok(report) => {
+            set_last_sync_error(None);
+            Ok(report)
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            set_last_sync_error(Some(msg.clone()));
+            Err(msg)
+        }
+    }
+}
+
 static LAST_SYNC_ERROR: Mutex<Option<String>> = Mutex::new(None);
-static AVAILABLE_UPDATE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
-static LAST_UPDATE_CHECK: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+static AVAILABLE_UPDATE: Mutex<Option<String>> = Mutex::new(None);
+static LAST_UPDATE_CHECK: Mutex<Option<Instant>> = Mutex::new(None);
 
 fn get_available_update() -> Option<String> {
-    AVAILABLE_UPDATE
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .ok()
-        .and_then(|g| g.clone())
+    AVAILABLE_UPDATE.lock().ok().and_then(|g| g.clone())
 }
 
 fn set_available_update(version: Option<String>) {
-    if let Ok(mut g) = AVAILABLE_UPDATE.get_or_init(|| Mutex::new(None)).lock() {
+    if let Ok(mut g) = AVAILABLE_UPDATE.lock() {
         *g = version;
     }
 }
 
 fn should_recheck_updates(min_interval_secs: u64) -> bool {
-    let lock = LAST_UPDATE_CHECK.get_or_init(|| Mutex::new(None));
-    match lock.lock() {
+    match LAST_UPDATE_CHECK.lock() {
         Ok(g) => g.is_none_or(|t| t.elapsed() >= Duration::from_secs(min_interval_secs)),
         Err(_) => false,
     }
 }
 
 fn mark_update_checked() {
-    if let Ok(mut g) = LAST_UPDATE_CHECK.get_or_init(|| Mutex::new(None)).lock() {
+    if let Ok(mut g) = LAST_UPDATE_CHECK.lock() {
         *g = Some(Instant::now());
     }
 }
@@ -241,9 +266,11 @@ fn run_doctor() -> Result<Vec<DoctorCheckDto>, String> {
 
     let home = home_dir();
     let rule_targets = [
-        ("Antigravity", home.join(".gemini/GEMINI.md")),
+        ("Antigravity AGENTS", home.join(".gemini/antigravity/AGENTS.md")),
+        ("Gemini", home.join(".gemini/GEMINI.md")),
         ("Claude Code", home.join(".claude/CLAUDE.md")),
         ("Codex", home.join(".codex/AGENTS.md")),
+        ("Cursor", home.join(".cursor/rules/aimem.mdc")),
     ];
     let mut rules_ok = 0usize;
     for (_, path) in &rule_targets {
@@ -308,7 +335,7 @@ fn run_doctor() -> Result<Vec<DoctorCheckDto>, String> {
 
 #[tauri::command]
 async fn compact_db() -> Result<CompactReport, String> {
-    tauri::async_runtime::spawn_blocking(|| {
+    run_blocking(|| -> Result<CompactReport, String> {
         let db_path = data_dir().join("memory.db");
         let mut db = Database::open_default().map_err(|e| e.to_string())?;
         let report = db.compact(&db_path, None).map_err(|e| e.to_string())?;
@@ -318,7 +345,6 @@ async fn compact_db() -> Result<CompactReport, String> {
         Ok(report)
     })
     .await
-    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -368,7 +394,7 @@ fn list_memories(
             items.retain(|m| m.source_agent == a);
         }
         if sort.as_deref() == Some("largest") {
-            items.sort_by(|a, b| b.content.len().cmp(&a.content.len()));
+            items.sort_by_key(|a| std::cmp::Reverse(a.content.len()));
         } else if sort.as_deref() == Some("oldest") {
             items.sort_by(|a, b| a.updated_at.cmp(&b.updated_at));
         }
@@ -477,33 +503,21 @@ fn save_settings(
 
 #[tauri::command]
 async fn auth_google() -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(|| {
+    run_blocking(|| {
         let mut cfg = load_config();
-        authenticate_google(&mut cfg).map_err(|e| e.to_string())
+        authenticate_google(&mut cfg)
     })
     .await
-    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 async fn sync_now() -> Result<SyncReport, String> {
-    tauri::async_runtime::spawn_blocking(|| {
+    run_blocking(|| -> Result<SyncReport, String> {
         let mut db = Database::open_default().map_err(|e| e.to_string())?;
         let mut cfg = load_config();
-        match sync_with_drive(&mut db, &mut cfg) {
-            Ok(report) => {
-                set_last_sync_error(None);
-                Ok(report)
-            }
-            Err(e) => {
-                let msg = e.to_string();
-                set_last_sync_error(Some(msg.clone()));
-                Err(msg)
-            }
-        }
+        run_drive_sync(&mut db, &mut cfg)
     })
     .await
-    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -514,7 +528,7 @@ fn install_rules() -> Result<Vec<String>, String> {
 
 #[tauri::command]
 async fn import_memories(projects_dir: Option<String>) -> Result<ImportReport, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    run_blocking(move || -> Result<ImportReport, String> {
         let db = Database::open_default().map_err(|e| e.to_string())?;
         let p = projects_dir
             .filter(|s| !s.trim().is_empty())
@@ -522,7 +536,6 @@ async fn import_memories(projects_dir: Option<String>) -> Result<ImportReport, S
         import_all(&db, p.as_deref())
     })
     .await
-    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -654,9 +667,8 @@ fn main() {
                         std::thread::spawn(move || {
                             if let Ok(mut db) = Database::open_default() {
                                 let mut cfg = load_config();
-                                if sync_with_drive(&mut db, &mut cfg).is_ok() {
-                                    let _ = handle.emit("memory-synced", ());
-                                }
+                                let _ = run_drive_sync(&mut db, &mut cfg);
+                                let _ = handle.emit("memory-synced", ());
                             }
                         });
                     }
@@ -720,7 +732,7 @@ fn main() {
 
                 let mut tick: u64 = 0;
                 loop {
-                    if tick % 6 == 0 {
+                    if tick.is_multiple_of(6) {
                         let upd_handle = handle.clone();
                         tauri::async_runtime::spawn(async move {
                             let _ = perform_update_check(upd_handle).await;
@@ -728,34 +740,25 @@ fn main() {
                     }
                     tick = tick.wrapping_add(1);
                     let mut cfg = load_config();
-                    if let Err(e) = Database::open_default().and_then(|db| {
-                        db.backup("daily")?;
-                        db.backup("weekly")
-                    }) {
-                        eprintln!("Automatic backup failed: {e}");
-                    }
-                    if cfg.google_refresh_token.is_some() && cfg.auto_sync {
-                        match Database::open_default() {
-                            Ok(mut db) => match sync_with_drive(&mut db, &mut cfg) {
-                                Ok(_) => {
-                                    set_last_sync_error(None);
-                                    let _ = handle.emit("memory-synced", ());
-                                }
-                                Err(err) => {
-                                    set_last_sync_error(Some(err.to_string()));
-                                    let _ = handle.emit("memory-synced", ());
-                                }
-                            },
-                            Err(err) => {
-                                set_last_sync_error(Some(err.to_string()));
+                    match Database::open_default() {
+                        Ok(mut db) => {
+                            if let Err(e) = db.backup("daily").and_then(|_| db.backup("weekly")) {
+                                eprintln!("Automatic backup failed: {e}");
                             }
-                        }
-                    }
-                    if should_auto_compact(&cfg) {
-                        if let Ok(mut db) = Database::open_default() {
-                            if db.compact(&data_dir().join("memory.db"), None).is_ok() {
+                            if cfg.google_refresh_token.is_some() && cfg.auto_sync {
+                                let _ = run_drive_sync(&mut db, &mut cfg);
+                                let _ = handle.emit("memory-synced", ());
+                            }
+                            if should_auto_compact(&cfg)
+                                && db.compact(&data_dir().join("memory.db"), None).is_ok()
+                            {
                                 mark_compacted(&mut cfg);
                                 let _ = save_config(&mut cfg);
+                            }
+                        }
+                        Err(err) => {
+                            if cfg.google_refresh_token.is_some() && cfg.auto_sync {
+                                set_last_sync_error(Some(err.to_string()));
                             }
                         }
                     }

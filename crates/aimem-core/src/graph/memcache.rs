@@ -97,22 +97,21 @@ pub(super) fn get_or_load(id: &str, c: &Connection) -> Option<Arc<ProjectMemCach
             r.get(0)
         })
         .unwrap_or_default();
-    let mut file_vecs = Vec::new();
-    if let Ok(mut stmt) = c.prepare("SELECT file, vec FROM file_vecs") {
-        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))) {
-            for row in rows.flatten() {
-                file_vecs.push(row);
+    let load_vec_table = |sql: &str| -> Vec<(i64, Vec<u8>)> {
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = c.prepare(sql) {
+            if let Ok(rows) =
+                stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))
+            {
+                for row in rows.flatten() {
+                    out.push(row);
+                }
             }
         }
-    }
-    let mut node_vecs = Vec::new();
-    if let Ok(mut stmt) = c.prepare("SELECT node_rowid, vec FROM node_vecs") {
-        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))) {
-            for row in rows.flatten() {
-                node_vecs.push(row);
-            }
-        }
-    }
+        out
+    };
+    let file_vecs = load_vec_table("SELECT file, vec FROM file_vecs");
+    let node_vecs = load_vec_table("SELECT node_rowid, vec FROM node_vecs");
     let has_fts_body = c
         .query_row(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name='files_fts'",
@@ -121,6 +120,7 @@ pub(super) fn get_or_load(id: &str, c: &Connection) -> Option<Arc<ProjectMemCach
         )
         .is_ok_and(|sql| sql.contains("body"));
     let mut files: Vec<String> = Vec::new();
+    let mut file_is_test: Vec<bool> = Vec::new();
     let mut file_index: HashMap<i64, usize> = HashMap::new();
     let mut nodes: Vec<CachedNode> = Vec::new();
     if let Ok(mut stmt) = c.prepare(
@@ -143,12 +143,14 @@ pub(super) fn get_or_load(id: &str, c: &Connection) -> Option<Arc<ProjectMemCach
                     Some(&idx) => idx,
                     None => {
                         let idx = files.len();
+                        let is_test = query::is_test_path(&path);
                         files.push(path);
+                        file_is_test.push(is_test);
                         file_index.insert(file_id, idx);
                         idx
                     }
                 };
-                let is_test = query::is_test_path(&files[file_idx]);
+                let is_test = file_is_test[file_idx];
                 let lower_name = name.to_lowercase();
                 nodes.push(CachedNode {
                     file_id,

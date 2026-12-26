@@ -201,64 +201,120 @@ fn open_db(path: &Path) -> Result<Connection, rusqlite::Error> {
     }
     let conn = Connection::open(path)?;
     conn.busy_timeout(StdDuration::from_secs(2))?;
-    conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;
-         CREATE TABLE IF NOT EXISTS command_runs (
-             id INTEGER PRIMARY KEY AUTOINCREMENT,
-             ts TEXT NOT NULL,
-             command TEXT NOT NULL,
-             project_id TEXT NOT NULL DEFAULT '',
-             duration_ms INTEGER NOT NULL,
-             input_bytes INTEGER NOT NULL DEFAULT 0,
-             output_bytes INTEGER NOT NULL DEFAULT 0,
-             input_tokens INTEGER NOT NULL DEFAULT 0,
-             output_tokens INTEGER NOT NULL DEFAULT 0,
-             tokens_exact INTEGER NOT NULL DEFAULT 0,
-             cache_hits INTEGER NOT NULL DEFAULT 0,
-             cache_misses INTEGER NOT NULL DEFAULT 0,
-             cache_detail TEXT NOT NULL DEFAULT '{}',
-             result_count INTEGER,
-             exit_code INTEGER NOT NULL DEFAULT 0,
-             model_mode TEXT NOT NULL DEFAULT 'unknown',
-             version TEXT NOT NULL DEFAULT ''
-         );
-         CREATE INDEX IF NOT EXISTS idx_command_runs_ts ON command_runs(ts);
-         CREATE INDEX IF NOT EXISTS idx_command_runs_project_ts ON command_runs(project_id, ts);
-         CREATE TABLE IF NOT EXISTS session_seen (
-             session_key TEXT NOT NULL,
-             project_id TEXT NOT NULL,
-             memory_id TEXT NOT NULL,
-             updated_at TEXT NOT NULL,
-             delivered_at TEXT NOT NULL,
-             PRIMARY KEY (session_key, project_id, memory_id)
-         );
-         CREATE INDEX IF NOT EXISTS idx_session_seen_delivered ON session_seen(delivered_at);
-         CREATE TABLE IF NOT EXISTS handoffs (
-             id TEXT PRIMARY KEY,
-             project_id TEXT NOT NULL,
-             title TEXT NOT NULL,
-             summary TEXT NOT NULL,
-             next_steps TEXT NOT NULL DEFAULT '',
-             files_json TEXT NOT NULL DEFAULT '[]',
-             status TEXT NOT NULL DEFAULT 'open',
-             from_agent TEXT NOT NULL DEFAULT '',
-             claimed_by TEXT NOT NULL DEFAULT '',
-             created_at TEXT NOT NULL,
-             updated_at TEXT NOT NULL
-         );
-         CREATE INDEX IF NOT EXISTS idx_handoffs_project_status ON handoffs(project_id, status, updated_at);
-         CREATE TABLE IF NOT EXISTS session_reads (
-             session_key TEXT NOT NULL,
-             project_id TEXT NOT NULL,
-             file_path TEXT NOT NULL,
-             file_stamp TEXT NOT NULL,
-             read_at TEXT NOT NULL,
-             PRIMARY KEY (session_key, project_id, file_path)
-         );
-         CREATE INDEX IF NOT EXISTS idx_session_reads_at ON session_reads(read_at);",
-    )?;
+    let user_version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap_or(0);
+    if user_version < 1 {
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             CREATE TABLE IF NOT EXISTS command_runs (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 ts TEXT NOT NULL,
+                 command TEXT NOT NULL,
+                 project_id TEXT NOT NULL DEFAULT '',
+                 duration_ms INTEGER NOT NULL,
+                 input_bytes INTEGER NOT NULL DEFAULT 0,
+                 output_bytes INTEGER NOT NULL DEFAULT 0,
+                 input_tokens INTEGER NOT NULL DEFAULT 0,
+                 output_tokens INTEGER NOT NULL DEFAULT 0,
+                 tokens_exact INTEGER NOT NULL DEFAULT 0,
+                 cache_hits INTEGER NOT NULL DEFAULT 0,
+                 cache_misses INTEGER NOT NULL DEFAULT 0,
+                 cache_detail TEXT NOT NULL DEFAULT '{}',
+                 result_count INTEGER,
+                 exit_code INTEGER NOT NULL DEFAULT 0,
+                 model_mode TEXT NOT NULL DEFAULT 'unknown',
+                 version TEXT NOT NULL DEFAULT ''
+             );
+             CREATE INDEX IF NOT EXISTS idx_command_runs_ts ON command_runs(ts);
+             CREATE INDEX IF NOT EXISTS idx_command_runs_project_ts ON command_runs(project_id, ts);
+             CREATE TABLE IF NOT EXISTS session_seen (
+                 session_key TEXT NOT NULL,
+                 project_id TEXT NOT NULL,
+                 memory_id TEXT NOT NULL,
+                 updated_at TEXT NOT NULL,
+                 delivered_at TEXT NOT NULL,
+                 PRIMARY KEY (session_key, project_id, memory_id)
+             );
+             CREATE INDEX IF NOT EXISTS idx_session_seen_delivered ON session_seen(delivered_at);
+             CREATE TABLE IF NOT EXISTS handoffs (
+                 id TEXT PRIMARY KEY,
+                 project_id TEXT NOT NULL,
+                 title TEXT NOT NULL,
+                 summary TEXT NOT NULL,
+                 next_steps TEXT NOT NULL DEFAULT '',
+                 files_json TEXT NOT NULL DEFAULT '[]',
+                 status TEXT NOT NULL DEFAULT 'open',
+                 from_agent TEXT NOT NULL DEFAULT '',
+                 claimed_by TEXT NOT NULL DEFAULT '',
+                 created_at TEXT NOT NULL,
+                 updated_at TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_handoffs_project_status ON handoffs(project_id, status, updated_at);
+             CREATE TABLE IF NOT EXISTS session_reads (
+                 session_key TEXT NOT NULL,
+                 project_id TEXT NOT NULL,
+                 file_path TEXT NOT NULL,
+                 file_stamp TEXT NOT NULL,
+                 read_at TEXT NOT NULL,
+                 PRIMARY KEY (session_key, project_id, file_path)
+             );
+             CREATE INDEX IF NOT EXISTS idx_session_reads_at ON session_reads(read_at);
+             PRAGMA user_version = 1;",
+        )?;
+    } else {
+        conn.execute_batch("PRAGMA synchronous = NORMAL;")?;
+    }
     Ok(conn)
+}
+
+fn open_db_ro(path: &Path) -> Option<Connection> {
+    if !path.exists() {
+        return None;
+    }
+    let conn = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let _ = conn.busy_timeout(StdDuration::from_secs(2));
+    Some(conn)
+}
+
+fn escape_like_prefix(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 1);
+    for c in raw.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('%');
+    out
+}
+
+fn reset_session_table_at(
+    path: &Path,
+    table: &str,
+    session_key: &str,
+    project_id: Option<&str>,
+) -> Result<usize, rusqlite::Error> {
+    if !path.exists() {
+        return Ok(0);
+    }
+    let conn = open_db(path)?;
+    let deleted = match project_id {
+        Some(pid) => conn.execute(
+            &format!("DELETE FROM {table} WHERE session_key = ?1 AND project_id = ?2"),
+            params![session_key, pid],
+        )?,
+        None => conn.execute(
+            &format!("DELETE FROM {table} WHERE session_key = ?1"),
+            params![session_key],
+        )?,
+    };
+    Ok(deleted)
 }
 
 pub fn record_run(run: &CommandRun) -> Result<(), rusqlite::Error> {
@@ -530,16 +586,9 @@ pub fn session_seen_map_at(
     project_id: &str,
 ) -> std::collections::HashMap<String, String> {
     let mut out = std::collections::HashMap::new();
-    if !path.exists() {
-        return out;
-    }
-    let Ok(conn) = Connection::open_with_flags(
-        path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ) else {
+    let Some(conn) = open_db_ro(path) else {
         return out;
     };
-    let _ = conn.busy_timeout(StdDuration::from_secs(2));
     let cutoff = (Utc::now() - Duration::hours(12)).to_rfc3339();
     let Ok(mut stmt) = conn.prepare(
         "SELECT memory_id, updated_at FROM session_seen
@@ -603,21 +652,7 @@ pub fn reset_session_at(
     session_key: &str,
     project_id: Option<&str>,
 ) -> Result<usize, rusqlite::Error> {
-    if !path.exists() {
-        return Ok(0);
-    }
-    let conn = open_db(path)?;
-    let deleted = match project_id {
-        Some(pid) => conn.execute(
-            "DELETE FROM session_seen WHERE session_key = ?1 AND project_id = ?2",
-            params![session_key, pid],
-        )?,
-        None => conn.execute(
-            "DELETE FROM session_seen WHERE session_key = ?1",
-            params![session_key],
-        )?,
-    };
-    Ok(deleted)
+    reset_session_table_at(path, "session_seen", session_key, project_id)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -698,10 +733,9 @@ pub fn list_handoffs_at(
     project_id: &str,
     include_done: bool,
 ) -> Result<Vec<Handoff>, rusqlite::Error> {
-    if !path.exists() {
+    let Some(conn) = open_db_ro(path) else {
         return Ok(Vec::new());
-    }
-    let conn = open_db(path)?;
+    };
     let sql = if include_done {
         "SELECT id, project_id, title, summary, next_steps, files_json, status, from_agent, claimed_by, created_at, updated_at
          FROM handoffs WHERE project_id = ?1 ORDER BY updated_at DESC LIMIT 50"
@@ -740,9 +774,10 @@ pub fn claim_handoff_at(path: &Path, id_or_prefix: &str, agent: &str) -> Result<
     }
     let conn = open_db(path)?;
     let now = Utc::now().to_rfc3339();
+    let pattern = escape_like_prefix(id_or_prefix);
     let updated = conn.execute(
-        "UPDATE handoffs SET status='claimed', claimed_by=?1, updated_at=?2 WHERE id LIKE (?3 || '%')",
-        params![agent, now, id_or_prefix],
+        "UPDATE handoffs SET status='claimed', claimed_by=?1, updated_at=?2 WHERE id LIKE ?3 ESCAPE '\\'",
+        params![agent, now, pattern],
     )?;
     Ok(updated > 0)
 }
@@ -757,9 +792,10 @@ pub fn complete_handoff_at(path: &Path, id_or_prefix: &str) -> Result<bool, rusq
     }
     let conn = open_db(path)?;
     let now = Utc::now().to_rfc3339();
+    let pattern = escape_like_prefix(id_or_prefix);
     let updated = conn.execute(
-        "UPDATE handoffs SET status='done', updated_at=?1 WHERE id LIKE (?2 || '%')",
-        params![now, id_or_prefix],
+        "UPDATE handoffs SET status='done', updated_at=?1 WHERE id LIKE ?2 ESCAPE '\\'",
+        params![now, pattern],
     )?;
     Ok(updated > 0)
 }
@@ -805,10 +841,7 @@ pub fn session_read_files_at(
     project_id: &str,
 ) -> std::collections::HashMap<String, String> {
     let mut map = std::collections::HashMap::new();
-    if !path.exists() {
-        return map;
-    }
-    let Ok(conn) = open_db(path) else {
+    let Some(conn) = open_db_ro(path) else {
         return map;
     };
     let cutoff = (Utc::now() - Duration::hours(12)).to_rfc3339();
@@ -836,21 +869,7 @@ pub fn reset_session_reads_at(
     session_key: &str,
     project_id: Option<&str>,
 ) -> Result<usize, rusqlite::Error> {
-    if !path.exists() {
-        return Ok(0);
-    }
-    let conn = open_db(path)?;
-    let deleted = match project_id {
-        Some(pid) => conn.execute(
-            "DELETE FROM session_reads WHERE session_key = ?1 AND project_id = ?2",
-            params![session_key, pid],
-        )?,
-        None => conn.execute(
-            "DELETE FROM session_reads WHERE session_key = ?1",
-            params![session_key],
-        )?,
-    };
-    Ok(deleted)
+    reset_session_table_at(path, "session_reads", session_key, project_id)
 }
 
 #[cfg(test)]
@@ -863,6 +882,7 @@ mod tests {
         dir
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn sample(ts: &str, cmd: &str, pid: &str, ms: u64, hits: u64, misses: u64, res: Option<u64>, exit: i32) -> CommandRun {
         let mut detail = BTreeMap::new();
         if hits > 0 || misses > 0 {

@@ -109,14 +109,20 @@ pub(crate) fn append_event(path: &Path, value: &impl Serialize) -> Result<(), St
     writeln!(file, "{line}").map_err(|e| e.to_string())
 }
 
-fn fingerprint(root: &Path) -> Result<String, String> {
+fn fingerprint(root: &Path) -> Result<(String, Vec<String>), String> {
+    let paths = changed_since(root, None, false).map_err(|e| e.to_string())?;
+    let fp = fingerprint_paths(root, &paths)?;
+    Ok((fp, paths))
+}
+
+fn fingerprint_paths(root: &Path, paths: &[String]) -> Result<String, String> {
     let mut hash = Sha256::new();
     hash.update(git_head_rev(root).ok_or("Checks require a Git commit")?);
-    let paths = changed_since(root, None, false).map_err(|e| e.to_string())?;
+    let mut buffer = vec![0u8; 65_536];
     for path in paths {
         hash.update((path.len() as u64).to_le_bytes());
         hash.update(path.as_bytes());
-        let target = root.join(&path);
+        let target = root.join(path);
         if !target.try_exists().map_err(|e| e.to_string())? {
             hash.update([0]);
             continue;
@@ -133,7 +139,6 @@ fn fingerprint(root: &Path) -> Result<String, String> {
                 .len()
                 .to_le_bytes(),
         );
-        let mut buffer = vec![0; 65536];
         loop {
             let count = file.read(&mut buffer).map_err(|e| e.to_string())?;
             if count == 0 {
@@ -143,6 +148,27 @@ fn fingerprint(root: &Path) -> Result<String, String> {
         }
     }
     Ok(format!("{:x}", hash.finalize()))
+}
+
+fn venv_tool(root: &Path, name: &str) -> Option<PathBuf> {
+    let rel = if cfg!(windows) {
+        format!(".venv/Scripts/{name}.exe")
+    } else {
+        format!(".venv/bin/{name}")
+    };
+    let p = root.join(rel);
+    p.is_file().then_some(p)
+}
+
+fn redact_and_clip_line(line: &str) -> Option<String> {
+    let lower = line.to_ascii_lowercase();
+    if ["token", "password", "secret", "authorization", "api_key"]
+        .iter()
+        .any(|key| lower.contains(key))
+    {
+        return None;
+    }
+    Some(aimem_core::text::truncate_chars(line, 240))
 }
 
 fn suites(root: &Path, changed: Option<&[String]>) -> Result<Vec<Suite>, String> {
@@ -250,24 +276,16 @@ fn suites(root: &Path, changed: Option<&[String]>) -> Result<Vec<Suite>, String>
             add("uv", &["lock", "--check", "--offline"]);
         }
         if pyproject.contains("[tool.ruff") || here.join("ruff.toml").exists() {
-            let ruff = root.join(if cfg!(windows) {
-                ".venv/Scripts/ruff.exe"
-            } else {
-                ".venv/bin/ruff"
-            });
+            let ruff = venv_tool(root, "ruff");
             add(
-                ruff.to_str().filter(|_| ruff.is_file()).unwrap_or("ruff"),
+                ruff.as_deref().and_then(|p| p.to_str()).unwrap_or("ruff"),
                 &["check", "."],
             );
         }
         if pyproject.contains("[tool.mypy") || here.join("mypy.ini").exists() {
-            let mypy = root.join(if cfg!(windows) {
-                ".venv/Scripts/mypy.exe"
-            } else {
-                ".venv/bin/mypy"
-            });
+            let mypy = venv_tool(root, "mypy");
             add(
-                mypy.to_str().filter(|_| mypy.is_file()).unwrap_or("mypy"),
+                mypy.as_deref().and_then(|p| p.to_str()).unwrap_or("mypy"),
                 &["."],
             );
         }
@@ -275,15 +293,10 @@ fn suites(root: &Path, changed: Option<&[String]>) -> Result<Vec<Suite>, String>
             || pyproject.contains("[tool.pytest")
             || here.join("tests").is_dir() && here.join("pyproject.toml").exists()
         {
-            let python = root.join(if cfg!(windows) {
-                ".venv/Scripts/python.exe"
-            } else {
-                ".venv/bin/python"
-            });
-            let program = if python.is_file() {
-                python.to_str().ok_or("Invalid venv path")?
-            } else {
-                "python"
+            let python = venv_tool(root, "python");
+            let program = match python {
+                Some(ref p) => p.to_str().ok_or("Invalid venv path")?,
+                None => "python",
             };
             add(program, &["-m", "pytest", "-q"])
         }
@@ -345,14 +358,9 @@ fn execute(root: &Path, suite: &Suite) -> Outcome {
                     || s.contains("Error:")
                     || s.contains("error TS")
             }) {
-                let lower = line.to_lowercase();
-                if ["token", "password", "secret", "authorization", "api_key"]
-                    .iter()
-                    .any(|key| lower.contains(key))
-                {
+                let Some(summary) = redact_and_clip_line(line) else {
                     continue;
-                }
-                let summary: String = line.chars().take(240).collect();
+                };
                 if !errors.contains(&summary) {
                     errors.push(summary)
                 }
@@ -442,14 +450,7 @@ fn extract_file_locs(text: &str) -> Vec<String> {
 }
 
 fn module_of_path(path: &str) -> String {
-    let parts: Vec<&str> = path.split('/').collect();
-    if parts.len() >= 2 && matches!(parts[0], "crates" | "packages" | "apps" | "services") {
-        format!("{}/{}", parts[0], parts[1])
-    } else if parts.len() >= 2 {
-        parts[0].to_string()
-    } else {
-        "(root)".to_string()
-    }
+    aimem_core::graph::module_key(path)
 }
 
 fn run_diagnose(root: &Path, id: &str, log_path: Option<&Path>, json: bool) -> Result<(), String> {
@@ -461,14 +462,8 @@ fn run_diagnose(root: &Path, id: &str, log_path: Option<&Path>, json: bool) -> R
                 let l = s.to_ascii_lowercase();
                 l.contains("error") || l.contains("failed") || l.contains("panicked") || l.contains("exception") || l.contains("traceback")
             })
-            .filter(|s| {
-                let l = s.to_ascii_lowercase();
-                !["token", "password", "secret", "authorization", "api_key"]
-                    .iter()
-                    .any(|k| l.contains(k))
-            })
+            .filter_map(redact_and_clip_line)
             .take(25)
-            .map(|s| s.chars().take(240).collect())
             .collect()
     } else {
         let hist = history(id)?;
@@ -505,9 +500,9 @@ fn run_diagnose(root: &Path, id: &str, log_path: Option<&Path>, json: bool) -> R
             ) {
                 for m in res.memories {
                     known_causes.push(serde_json::json!({
-                        "id": m.id.get(..8).unwrap_or(&m.id),
+                        "id": aimem_core::text::short_id(&m.id),
                         "kind": m.kind,
-                        "content": m.content.chars().take(180).collect::<String>(),
+                        "content": aimem_core::text::truncate_chars(&m.content, 180),
                     }));
                 }
             }
@@ -633,7 +628,7 @@ pub fn run(action: Action) -> Result<(), String> {
             jobs,
         } => {
             let head = git_head_rev(&root).ok_or("No HEAD")?;
-            let before = fingerprint(&root)?;
+            let (before, _) = fingerprint(&root)?;
             let changed = if affected {
                 let mut paths =
                     changed_since(&root, base.as_deref(), true).map_err(|e| e.to_string())?;
@@ -654,19 +649,28 @@ pub fn run(action: Action) -> Result<(), String> {
                 None
             };
             let plans = suites(&root, changed.as_deref())?;
-            let mut results = vec![];
-            for chunk in plans.chunks(jobs.clamp(1, 8)) {
-                std::thread::scope(|scope| {
-                    let handles: Vec<_> = chunk
-                        .iter()
-                        .map(|plan| scope.spawn(|| execute(&root, plan)))
-                        .collect();
-                    for handle in handles {
-                        results.push(handle.join().expect("check worker failed"))
-                    }
-                });
-            }
-            let stable = before == fingerprint(&root)?;
+            let worker_count = jobs.clamp(1, 8).min(plans.len());
+            let queue = std::sync::Mutex::new(std::collections::VecDeque::from(plans));
+            let outcomes = std::sync::Mutex::new(Vec::new());
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..worker_count)
+                    .map(|_| {
+                        scope.spawn(|| loop {
+                            let next = queue.lock().ok().and_then(|mut q| q.pop_front());
+                            let Some(plan) = next else { break };
+                            let outcome = execute(&root, &plan);
+                            if let Ok(mut out) = outcomes.lock() {
+                                out.push(outcome);
+                            }
+                        })
+                    })
+                    .collect();
+                for handle in handles {
+                    handle.join().expect("check worker failed");
+                }
+            });
+            let results = outcomes.into_inner().unwrap_or_default();
+            let stable = before == fingerprint(&root)?.0;
             let report = Run {
                 date: chrono::Utc::now().to_rfc3339(),
                 head,
@@ -694,11 +698,9 @@ pub fn readiness(Release::Readiness { base, advisory }: Release) -> Result<(), S
         .root_path
         .canonicalize()
         .map_err(|e| e.to_string())?;
-    let state = fingerprint(root)?;
+    let (state, dirty_paths) = fingerprint(root)?;
     let history = history(id)?;
-    let dirty = !changed_since(root, None, false)
-        .map_err(|e| e.to_string())?
-        .is_empty();
+    let dirty = !dirty_paths.is_empty();
     let relevant: Vec<_> = history.iter().filter(|r| r.fingerprint == state).collect();
     let passed = relevant
         .iter()
@@ -738,9 +740,9 @@ pub fn readiness(Release::Readiness { base, advisory }: Release) -> Result<(), S
         .filter(|(m, _)| m.kind == "bug")
         .map(|(m, via)| {
             serde_json::json!({
-                "id": m.id.get(..8).unwrap_or(&m.id),
+                "id": aimem_core::text::short_id(&m.id),
                 "via": via,
-                "content": m.content.chars().take(160).collect::<String>(),
+                "content": aimem_core::text::truncate_chars(&m.content, 160),
             })
         })
         .collect();

@@ -7,7 +7,7 @@ use aimem_core::{
 };
 use clap::Subcommand;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     path::Path,
     process::Command,
@@ -124,15 +124,16 @@ fn relevant_memories(query: &str, id: &str) -> (Vec<String>, Vec<String>) {
 }
 
 pub(crate) fn render_task(
-    query: &str,
-    budget: usize,
-    base: Option<&str>,
-    stats: bool,
-    json: bool,
-    cwd: Option<&Path>,
+    req: &crate::daemon::TaskRequest,
     skip_verify: bool,
     prefetched_changes: Option<Vec<String>>,
 ) -> Result<crate::daemon::CapturedOutput, String> {
+    let query = req.query.as_str();
+    let budget = req.budget;
+    let base = req.base.as_deref();
+    let stats = req.tokens;
+    let json = req.json;
+    let cwd = req.cwd.as_deref();
     if budget == 0 || query.trim().is_empty() {
         return Err("Expected a query and a positive budget".into());
     }
@@ -252,25 +253,9 @@ pub(crate) fn render_task(
     })
 }
 
-pub fn task(
-    query: &str,
-    budget: usize,
-    base: Option<&str>,
-    stats: bool,
-    json: bool,
-    cwd: Option<&Path>,
-) -> Result<(), String> {
-    let cap = render_task(query, budget, base, stats, json, cwd, false, None)?;
-    if let Some(ref pid) = cap.project_id {
-        crate::stats::set_project(pid);
-    }
-    if let Some(count) = cap.result_count {
-        crate::stats::record_results(count);
-    }
-    if !cap.stderr.is_empty() {
-        eprint!("{}", cap.stderr);
-    }
-    crate::stats::emit_stdout(&cap.stdout);
+pub fn task(req: &crate::daemon::TaskRequest) -> Result<(), String> {
+    let cap = render_task(req, false, None)?;
+    cap.emit();
     Ok(())
 }
 
@@ -353,53 +338,41 @@ fn renames(root: &Path) -> BTreeMap<String, String> {
     moves
 }
 
-fn token_set(content: &str) -> BTreeSet<String> {
-    content
-        .to_lowercase()
-        .split(|c: char| !c.is_alphanumeric() && c != '_')
-        .filter(|w| w.chars().count() >= 3 && !aimem_core::text::is_noise_token(w))
-        .map(str::to_string)
+pub(crate) fn load_feedback_records(path: &Path) -> Vec<(String, String, bool)> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .filter_map(|line| serde_json::from_str::<(String, String, bool)>(line).ok())
         .collect()
 }
 
-fn jaccard(a: &BTreeSet<String>, b: &BTreeSet<String>) -> f32 {
-    if a.is_empty() || b.is_empty() {
-        return 0.0;
-    }
-    let inter = a.intersection(b).count() as f32;
-    let union = a.union(b).count() as f32;
-    if union == 0.0 {
-        0.0
-    } else {
-        inter / union
-    }
-}
-
 fn load_feedback_totals(pid: &str) -> BTreeMap<String, (u64, u64)> {
-    let path = local_dir(pid).join("feedback.jsonl");
     let mut out = BTreeMap::<String, (u64, u64)>::new();
-    if let Ok(raw) = fs::read_to_string(path) {
-        for line in raw.lines() {
-            if let Ok((id, _agent, helpful)) = serde_json::from_str::<(String, String, bool)>(line) {
-                let slot = out.entry(id).or_default();
-                if helpful {
-                    slot.0 += 1;
-                } else {
-                    slot.1 += 1;
-                }
-            }
+    for (id, _agent, helpful) in load_feedback_records(&local_dir(pid).join("feedback.jsonl")) {
+        let slot = out.entry(id).or_default();
+        if helpful {
+            slot.0 += 1;
+        } else {
+            slot.1 += 1;
         }
     }
     out
 }
 
-fn git_commit_exists(root: &Path, sha: &str) -> bool {
+fn git_commit_exists_cached(root: &Path, sha: &str, cache: &mut HashMap<String, bool>) -> bool {
+    if let Some(&ok) = cache.get(sha) {
+        return ok;
+    }
     let mut cmd = Command::new("git");
     aimem_core::project::no_window(&mut cmd);
-    cmd.current_dir(root)
+    let ok = cmd
+        .current_dir(root)
         .args(["rev-parse", "--verify", "--quiet", &format!("{sha}^{{commit}}")])
         .output()
-        .is_ok_and(|o| o.status.success())
+        .is_ok_and(|o| o.status.success());
+    cache.insert(sha.to_string(), ok);
+    ok
 }
 
 fn memory_confidence(
@@ -407,11 +380,12 @@ fn memory_confidence(
     stale_ids: &BTreeSet<String>,
     root: &Path,
     votes: (u64, u64),
+    now: chrono::DateTime<chrono::Utc>,
+    commit_cache: &mut HashMap<String, bool>,
 ) -> (f32, String, Vec<String>) {
     let pinned = aimem_core::context::tags(m).any(|t| t == "pinned");
     let mut score: f32 = if pinned { 0.90 } else { 0.75 };
     let mut reasons = Vec::new();
-    let now = chrono::Utc::now();
     let mut aging = false;
     if !pinned {
         if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&m.updated_at) {
@@ -438,7 +412,7 @@ fn memory_confidence(
     for tag in aimem_core::context::tags(m) {
         if let Some(sha) = tag.strip_prefix("commit:") {
             if !sha.is_empty() {
-                if git_commit_exists(root, sha) {
+                if git_commit_exists_cached(root, sha, commit_cache) {
                     score += 0.05;
                     reasons.push(format!("commit_ok:{sha}"));
                 } else {
@@ -470,25 +444,29 @@ fn memory_confidence(
 }
 
 fn find_conflicts_detailed(memories: &[Memory]) -> Vec<serde_json::Value> {
-    let active: Vec<&Memory> = memories.iter().filter(|m| !inactive(m)).collect();
+    let active: Vec<(&Memory, bool, BTreeSet<String>, HashSet<String>)> = memories
+        .iter()
+        .filter(|m| !inactive(m))
+        .map(|m| {
+            let (neg, terms) = polarity(&m.content);
+            let toks = aimem_core::db::content_tokens(&m.content);
+            (m, neg, terms, toks)
+        })
+        .filter(|(_, _, terms, _)| !terms.is_empty())
+        .collect();
     let mut found = Vec::new();
     let mut seen = BTreeSet::new();
-    for (i, a) in active.iter().enumerate() {
-        let (neg_a, terms_a) = polarity(&a.content);
-        if terms_a.is_empty() {
-            continue;
-        }
-        let tok_a = token_set(&a.content);
-        for b in active.iter().skip(i + 1) {
-            let (neg_b, terms_b) = polarity(&b.content);
-            if terms_b.is_empty() {
+    for i in 0..active.len() {
+        let (a, neg_a, terms_a, tok_a) = &active[i];
+        for (b, neg_b, terms_b, tok_b) in active.iter().skip(i + 1) {
+            if neg_a == neg_b {
                 continue;
             }
-            let exact = neg_a != neg_b && terms_a == terms_b;
-            let overlap = if neg_a != neg_b {
-                jaccard(&tok_a, &token_set(&b.content))
+            let exact = terms_a == terms_b;
+            let overlap = if exact {
+                1.0
             } else {
-                0.0
+                aimem_core::db::jaccard_similarity(tok_a, tok_b) as f32
             };
             if exact || overlap >= 0.55 {
                 let key = (a.id.clone(), b.id.clone());
@@ -514,11 +492,14 @@ fn find_conflicts_detailed(memories: &[Memory]) -> Vec<serde_json::Value> {
 }
 
 fn duplicate_clusters(memories: &[Memory], threshold: f32) -> Vec<Vec<usize>> {
-    let active: Vec<(usize, &Memory, BTreeSet<String>)> = memories
+    let active: Vec<(usize, &Memory, HashSet<String>, bool)> = memories
         .iter()
         .enumerate()
         .filter(|(_, m)| !inactive(m))
-        .map(|(idx, m)| (idx, m, token_set(&m.content)))
+        .map(|(idx, m)| {
+            let (neg, _) = polarity(&m.content);
+            (idx, m, aimem_core::db::content_tokens(&m.content), neg)
+        })
         .collect();
     let n = active.len();
     let mut visited = vec![false; n];
@@ -533,15 +514,10 @@ fn duplicate_clusters(memories: &[Memory], threshold: f32) -> Vec<Vec<usize>> {
         let mut group = vec![active[i].0];
         visited[i] = true;
         for j in (i + 1)..n {
-            if visited[j] || !compat(&active[i].1.kind, &active[j].1.kind) {
+            if visited[j] || !compat(&active[i].1.kind, &active[j].1.kind) || active[i].3 != active[j].3 {
                 continue;
             }
-            let (neg_i, _) = polarity(&active[i].1.content);
-            let (neg_j, _) = polarity(&active[j].1.content);
-            if neg_i != neg_j {
-                continue;
-            }
-            if jaccard(&active[i].2, &active[j].2) >= threshold {
+            if aimem_core::db::jaccard_similarity(&active[i].2, &active[j].2) >= threshold as f64 {
                 visited[j] = true;
                 group.push(active[j].0);
             }
@@ -611,9 +587,11 @@ fn audit(db: &Database, root: &Path, id: &str, days: u32) -> Result<(), String> 
     let mut low_confidence = Vec::new();
     let mut conf_sum = 0.0f32;
     let mut active_count = 0usize;
+    let mut commit_cache = HashMap::new();
     for m in records.iter().filter(|m| !inactive(m)) {
         let v = votes.get(&m.id).copied().unwrap_or((0, 0));
-        let (conf, status, reasons) = memory_confidence(m, &stale_ids, root, v);
+        let (conf, status, reasons) =
+            memory_confidence(m, &stale_ids, root, v, now, &mut commit_cache);
         conf_sum += conf;
         active_count += 1;
         if status == "low_confidence" || status == "stale" {
@@ -655,10 +633,13 @@ fn verify_memories(db: &Database, root: &Path, id: &str, json: bool) -> Result<(
     let stale = db.stale_links(Some(id)).map_err(|e| e.to_string())?;
     let stale_ids: BTreeSet<String> = stale.iter().map(|l| l.memory_id.clone()).collect();
     let votes = load_feedback_totals(id);
+    let now = chrono::Utc::now();
+    let mut commit_cache = HashMap::new();
     let mut items = Vec::new();
     for m in records.iter().filter(|m| !inactive(m)) {
         let v = votes.get(&m.id).copied().unwrap_or((0, 0));
-        let (conf, status, reasons) = memory_confidence(m, &stale_ids, root, v);
+        let (conf, status, reasons) =
+            memory_confidence(m, &stale_ids, root, v, now, &mut commit_cache);
         items.push(serde_json::json!({
             "id": short_id(&m.id),
             "full_id": m.id,
@@ -699,12 +680,23 @@ fn consolidate(
         .collect();
     let votes = load_feedback_totals(id);
     let clusters = duplicate_clusters(&records, threshold.clamp(0.4, 0.99));
+    let now = chrono::Utc::now();
+    let mut commit_cache = HashMap::new();
     let mut actions = Vec::new();
     for mut cluster in clusters {
+        let scores: HashMap<usize, f32> = cluster
+            .iter()
+            .map(|&idx| {
+                let v = votes.get(&records[idx].id).copied().unwrap_or((0, 0));
+                let conf =
+                    memory_confidence(&records[idx], &stale_ids, root, v, now, &mut commit_cache)
+                        .0;
+                (idx, conf)
+            })
+            .collect();
         cluster.sort_by(|&a, &b| {
-            let ca = memory_confidence(&records[a], &stale_ids, root, votes.get(&records[a].id).copied().unwrap_or((0, 0))).0;
-            let cb = memory_confidence(&records[b], &stale_ids, root, votes.get(&records[b].id).copied().unwrap_or((0, 0))).0;
-            cb.partial_cmp(&ca)
+            scores[&b]
+                .partial_cmp(&scores[&a])
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| records[b].updated_at.cmp(&records[a].updated_at))
         });
@@ -833,15 +825,17 @@ fn memory_history(db: &Database, id: &str, prefix: &str, json: bool) -> Result<(
 fn suggest_memories(db: &Database, root: &Path, id: &str, base: Option<&str>, json: bool) -> Result<(), String> {
     let changed = aimem_core::project::changed_since(root, base, true).map_err(|e| e.to_string())?;
     let existing = db.list_memories(Some(id), i64::MAX as usize).unwrap_or_default();
-    let existing_tokens: Vec<BTreeSet<String>> = existing
+    let existing_tokens: Vec<HashSet<String>> = existing
         .iter()
         .filter(|m| !inactive(m))
-        .map(|m| token_set(&m.content))
+        .map(|m| aimem_core::db::content_tokens(&m.content))
         .collect();
     let mut suggestions = Vec::new();
     let covered = |text: &str| {
-        let t = token_set(text);
-        existing_tokens.iter().any(|e| jaccard(&t, e) >= 0.50)
+        let t = aimem_core::db::content_tokens(text);
+        existing_tokens
+            .iter()
+            .any(|e| aimem_core::db::jaccard_similarity(&t, e) >= 0.50)
     };
     if !changed.is_empty() {
         let _ = graph::ensure_indexed(root, id);
@@ -886,12 +880,8 @@ pub fn memory(action: Action) -> Result<(), String> {
     let path = dir.join("feedback.jsonl");
     if matches!(action, Action::Stats) {
         let mut totals = BTreeMap::<String, BTreeMap<String, [u64; 2]>>::new();
-        if path.exists() {
-            for line in fs::read_to_string(path).map_err(|e| e.to_string())?.lines() {
-                let (id, agent, helpful): (String, String, bool) =
-                    serde_json::from_str(line).map_err(|e| e.to_string())?;
-                totals.entry(id).or_default().entry(agent).or_default()[usize::from(!helpful)] += 1;
-            }
+        for (id, agent, helpful) in load_feedback_records(&path) {
+            totals.entry(id).or_default().entry(agent).or_default()[usize::from(!helpful)] += 1;
         }
         println!(
             "{}",
@@ -943,7 +933,7 @@ pub fn memory(action: Action) -> Result<(), String> {
                 None => None,
             };
             if let Some(sha) = target_commit {
-                if !git_commit_exists(&project.root_path, &sha) {
+                if !git_commit_exists_cached(&project.root_path, &sha, &mut HashMap::new()) {
                     return Err(format!("Git commit not found: {sha}"));
                 }
                 let tag = format!("commit:{sha}");

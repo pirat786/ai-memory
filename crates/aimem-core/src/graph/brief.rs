@@ -46,7 +46,7 @@ fn compact_text(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn fetch_memories(
+pub(super) fn fetch_memories(
     db: Option<&Database>,
     project_id: &str,
     symbol: &str,
@@ -60,7 +60,7 @@ fn fetch_memories(
         .unwrap_or_default()
         .into_iter()
         .map(|(m, via)| BriefMemory {
-            id: m.id.get(..8).unwrap_or(&m.id).to_string(),
+            id: crate::text::short_id(&m.id).to_string(),
             kind: m.kind,
             via,
             content: compact_text(&m.content, 160),
@@ -75,23 +75,13 @@ fn resolve_indexed_file(c: &Connection, target: &str) -> Option<String> {
     }
     let lower = norm.to_ascii_lowercase();
     let looks_like_file = norm.contains('/')
-        || [
-            ".rs", ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".vue", ".svelte", ".go",
-            ".c", ".h", ".cpp", ".cc", ".hpp", ".java", ".cs", ".rb", ".php",
-        ]
-        .iter()
-        .any(|ext| lower.ends_with(ext));
+        || engine::SOURCE_EXTENSIONS
+            .iter()
+            .any(|ext| lower.ends_with(ext) && lower.as_bytes().get(lower.len().saturating_sub(ext.len() + 1)) == Some(&b'.'));
     if !looks_like_file {
         return None;
     }
-    c.query_row(
-        "SELECT path FROM files
-         WHERE lower(path) = lower(?1) OR lower(path) LIKE ('%/' || lower(?1))
-         ORDER BY length(path) ASC LIMIT 1",
-        [&norm],
-        |r| r.get(0),
-    )
-    .ok()
+    resolve_file_path(c, &norm).ok().flatten()
 }
 
 fn external_callers_for(
@@ -163,18 +153,20 @@ pub fn brief(id: &str, target: &str, db: Option<&Database>, limit: usize) -> Res
         let exclude: HashSet<String> = std::iter::once(resolved_file.clone()).collect();
         let callers = external_callers_for(&tx, &non_generic, &exclude, n);
 
+        let aliases = crate::db::load_config().aliases;
         let mut tests = Vec::new();
         let mut seen_tests = HashSet::new();
         for sym in non_generic.iter().take(5) {
             if tests.len() >= 8 {
                 break;
             }
-            tests.extend(query::unique_impact(
+            tests.extend(query::unique_impact_with_aliases(
                 &tx,
                 sym,
                 true,
                 (8 - tests.len()).min(6),
                 &mut seen_tests,
+                &aliases,
             )?);
         }
 
@@ -184,7 +176,7 @@ pub fn brief(id: &str, target: &str, db: Option<&Database>, limit: usize) -> Res
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("");
-        let memories = fetch_memories(db, id, stem, &[resolved_file.clone()], 6);
+        let memories = fetch_memories(db, id, stem, std::slice::from_ref(&resolved_file), 6);
 
         return Ok(Brief {
             target: target.to_string(),
@@ -397,16 +389,18 @@ pub fn diff_from(
             .cloned(),
     );
     tests.truncate(n);
+    let aliases = crate::db::load_config().aliases;
     for sym in &query_names {
         if tests.len() >= n {
             break;
         }
-        tests.extend(query::unique_impact(
+        tests.extend(query::unique_impact_with_aliases(
             &tx,
             sym,
             true,
             (n - tests.len()).min(5),
             &mut seen_tests,
+            &aliases,
         )?);
     }
 

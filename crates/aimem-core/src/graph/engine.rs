@@ -7,11 +7,7 @@ use std::{
 
 fn capture(mut cmd: Command, input: Option<Vec<u8>>) -> Option<String> {
     let timeout = if input.is_some() { 30 } else { 10 };
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
+    crate::project::no_window(&mut cmd);
     let mut child = cmd
         .stdin(if input.is_some() {
             Stdio::piped()
@@ -144,6 +140,8 @@ pub(super) struct Parsed {
     pub file: String,
     pub nodes: Vec<(String, String, String, u32)>,
     pub edges: Vec<(String, String, String, u32)>,
+    #[serde(skip)]
+    pub source: Option<String>,
 }
 
 pub(super) fn parse(root: &Path, files: &[String]) -> Result<Vec<Parsed>> {
@@ -177,28 +175,31 @@ pub(super) fn parse(root: &Path, files: &[String]) -> Result<Vec<Parsed>> {
     Ok(out)
 }
 
+pub(super) const SOURCE_EXTENSIONS: &[&str] = &[
+    "rs", "py", "ts", "tsx", "js", "go", "c", "cpp", "h", "java", "cs", "vue", "swift", "kt",
+    "jsx", "mjs", "cjs", "hpp", "cc", "rb", "php", "dart", "scala", "lua", "svelte",
+];
+
+const IGNORED_DIRS: &[&str] = &[
+    "secrets",
+    "node_modules",
+    "target",
+    "vendor",
+    ".venv",
+    "dist",
+    "build",
+    "coverage",
+    "__pycache__",
+];
+
 pub(super) fn eligible(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     !path.chars().any(char::is_control)
         && !path.contains('\\')
         && !path.contains(':')
-        && !lower.split('/').any(|p| {
-            matches!(
-                p,
-                "" | ".."
-                    | "."
-                    | "secrets"
-                    | "node_modules"
-                    | ".git"
-                    | "target"
-                    | "vendor"
-                    | ".venv"
-                    | "dist"
-                    | "build"
-                    | "coverage"
-                    | "__pycache__"
-            )
-        })
+        && !lower
+            .split('/')
+            .any(|p| matches!(p, "" | ".." | "." | ".git") || IGNORED_DIRS.contains(&p))
         && ![
             ".min.js",
             ".min.mjs",
@@ -208,35 +209,10 @@ pub(super) fn eligible(path: &str) -> bool {
         ]
         .iter()
         .any(|suffix| lower.ends_with(suffix))
-        && matches!(
-            lower.rsplit('.').next(),
-            Some(
-                "rs" | "py"
-                    | "ts"
-                    | "tsx"
-                    | "js"
-                    | "go"
-                    | "c"
-                    | "cpp"
-                    | "h"
-                    | "java"
-                    | "cs"
-                    | "vue"
-                    | "swift"
-                    | "kt"
-                    | "jsx"
-                    | "mjs"
-                    | "cjs"
-                    | "hpp"
-                    | "cc"
-                    | "rb"
-                    | "php"
-                    | "dart"
-                    | "scala"
-                    | "lua"
-                    | "svelte"
-            )
-        )
+        && lower
+            .rsplit('.')
+            .next()
+            .is_some_and(|ext| SOURCE_EXTENSIONS.contains(&ext))
 }
 
 fn walk_sources(root: &Path) -> Vec<String> {
@@ -262,20 +238,7 @@ fn walk_sources(root: &Path) -> Vec<String> {
             let full = entry.path();
             if ft.is_dir() {
                 let lower = name_str.to_ascii_lowercase();
-                if lower.starts_with('.')
-                    || matches!(
-                        lower.as_str(),
-                        "node_modules"
-                            | "target"
-                            | "vendor"
-                            | ".venv"
-                            | "dist"
-                            | "build"
-                            | "coverage"
-                            | "__pycache__"
-                            | "secrets"
-                    )
-                {
+                if lower.starts_with('.') || IGNORED_DIRS.contains(&lower.as_str()) {
                     continue;
                 }
                 stack.push(full);
@@ -349,33 +312,11 @@ pub(super) fn matching_any(root: &Path, queries: &[&str]) -> Vec<String> {
         for query in queries {
             git.args(["-e", query]);
         }
+        git.arg("--");
+        for ext in SOURCE_EXTENSIONS {
+            git.arg(format!("*.{ext}"));
+        }
         git.args([
-            "--",
-            "*.rs",
-            "*.py",
-            "*.ts",
-            "*.tsx",
-            "*.js",
-            "*.go",
-            "*.c",
-            "*.cpp",
-            "*.h",
-            "*.java",
-            "*.cs",
-            "*.vue",
-            "*.swift",
-            "*.kt",
-            "*.jsx",
-            "*.mjs",
-            "*.cjs",
-            "*.hpp",
-            "*.cc",
-            "*.rb",
-            "*.php",
-            "*.dart",
-            "*.scala",
-            "*.lua",
-            "*.svelte",
             ":(exclude)*.min.js",
             ":(exclude)*.bundle.js",
             ":(exclude)**/secrets/**",

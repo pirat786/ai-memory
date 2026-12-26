@@ -686,13 +686,7 @@ fn synthetic_fallback_suite() -> BenchmarkSuite {
 }
 
 fn is_test_path(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    lower.contains("/test")
-        || lower.contains("/spec")
-        || lower.starts_with("test")
-        || lower.contains("_test.")
-        || lower.contains(".test.")
-        || lower.contains(".spec.")
+    aimem_core::graph::is_test_path(path)
 }
 
 fn is_trivial_subject(subject: &str) -> bool {
@@ -801,13 +795,15 @@ fn git_history_cases(repo_root: &Path, repo_id: &str, max_count: usize) -> Vec<B
     cases
 }
 
+type GraphCaseSample = (Vec<BenchmarkCase>, Vec<SeedMemory>, Vec<BenchmarkCase>);
+
 fn sample_graph_cases(
     repo_root: &Path,
     repo_id: &str,
     code_quota: usize,
     test_quota: usize,
     mem_quota: usize,
-) -> Result<(Vec<BenchmarkCase>, Vec<SeedMemory>, Vec<BenchmarkCase>), String> {
+) -> Result<GraphCaseSample, String> {
     let tmp = TempDirGuard::new("aimem-bench-gen")?;
     let prev_data = std::env::var_os("AIMEM_DATA_DIR");
     // Indexing inside a single-threaded generator run uses an isolated temp directory.

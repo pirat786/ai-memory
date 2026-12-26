@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
-const START_MARKER: &str = "<!-- AI-MEMORY-START -->";
-const END_MARKER: &str = "<!-- AI-MEMORY-END -->";
+pub(crate) const START_MARKER: &str = "<!-- AI-MEMORY-START -->";
+pub(crate) const END_MARKER: &str = "<!-- AI-MEMORY-END -->";
 const CURSOR_FRONTMATTER: &str =
     "---\ndescription: Unified cross-agent AI memory (aimem)\nalwaysApply: true\n---";
 
@@ -137,49 +137,59 @@ fn ensure_hook_command(hooks_obj: &mut serde_json::Map<String, serde_json::Value
     }
 }
 
-pub fn upsert_claude_settings(path: &Path) -> std::io::Result<()> {
+fn upsert_json_file(
+    path: &Path,
+    default_root: serde_json::Value,
+    root_err: &str,
+    mutate: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-
     let mut root: serde_json::Value = match std::fs::read_to_string(path) {
         Ok(raw) if !raw.trim().is_empty() => serde_json::from_str(&raw)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?,
-        _ => serde_json::json!({}),
+        _ => default_root,
     };
-
-    let obj = root.as_object_mut().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "settings.json root must be an object",
-        )
-    })?;
-
-    // 1. permissions.allow += "Bash(aimem *)" (migrate deprecated "Bash(aimem:*)" if present)
-    let perms = obj
-        .entry("permissions")
-        .or_insert_with(|| serde_json::json!({}));
-    if let Some(perms_obj) = perms.as_object_mut() {
-        let allow = perms_obj
-            .entry("allow")
-            .or_insert_with(|| serde_json::json!([]));
-        if let Some(arr) = allow.as_array_mut() {
-            let modern = "Bash(aimem *)";
-            arr.retain(|v| v.as_str() != Some("Bash(aimem:*)"));
-            if !arr.iter().any(|v| v.as_str() == Some(modern)) {
-                arr.push(serde_json::Value::String(modern.to_string()));
-            }
-        }
-    }
-
-    // 2. hooks.SessionStart & hooks.UserPromptSubmit -> "aimem hook claude"
-    let hooks = obj.entry("hooks").or_insert_with(|| serde_json::json!({}));
-    if let Some(hooks_obj) = hooks.as_object_mut() {
-        ensure_hook_command(hooks_obj, "SessionStart", "aimem hook claude");
-        ensure_hook_command(hooks_obj, "UserPromptSubmit", "aimem hook claude");
-    }
-
+    let obj = root
+        .as_object_mut()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, root_err))?;
+    mutate(obj)?;
     write_json_atomic(path, &root)
+}
+
+pub fn upsert_claude_settings(path: &Path) -> std::io::Result<()> {
+    upsert_json_file(
+        path,
+        serde_json::json!({}),
+        "settings.json root must be an object",
+        |obj| {
+            // 1. permissions.allow += "Bash(aimem *)" (migrate deprecated "Bash(aimem:*)" if present)
+            let perms = obj
+                .entry("permissions")
+                .or_insert_with(|| serde_json::json!({}));
+            if let Some(perms_obj) = perms.as_object_mut() {
+                let allow = perms_obj
+                    .entry("allow")
+                    .or_insert_with(|| serde_json::json!([]));
+                if let Some(arr) = allow.as_array_mut() {
+                    let modern = "Bash(aimem *)";
+                    arr.retain(|v| v.as_str() != Some("Bash(aimem:*)"));
+                    if !arr.iter().any(|v| v.as_str() == Some(modern)) {
+                        arr.push(serde_json::Value::String(modern.to_string()));
+                    }
+                }
+            }
+
+            // 2. hooks.SessionStart & hooks.UserPromptSubmit -> "aimem hook claude"
+            let hooks = obj.entry("hooks").or_insert_with(|| serde_json::json!({}));
+            if let Some(hooks_obj) = hooks.as_object_mut() {
+                ensure_hook_command(hooks_obj, "SessionStart", "aimem hook claude");
+                ensure_hook_command(hooks_obj, "UserPromptSubmit", "aimem hook claude");
+            }
+            Ok(())
+        },
+    )
 }
 
 pub fn install_gemini_hooks() -> std::io::Result<PathBuf> {
@@ -189,32 +199,25 @@ pub fn install_gemini_hooks() -> std::io::Result<PathBuf> {
 }
 
 pub fn upsert_gemini_settings(path: &Path) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut root: serde_json::Value = match std::fs::read_to_string(path) {
-        Ok(raw) if !raw.trim().is_empty() => serde_json::from_str(&raw)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?,
-        _ => serde_json::json!({}),
-    };
-    let obj = root.as_object_mut().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "gemini settings.json root must be an object",
-        )
-    })?;
-    let cfg = obj
-        .entry("hooksConfig")
-        .or_insert_with(|| serde_json::json!({}));
-    if let Some(cfg_obj) = cfg.as_object_mut() {
-        cfg_obj.insert("enabled".to_string(), serde_json::Value::Bool(true));
-    }
-    let hooks = obj.entry("hooks").or_insert_with(|| serde_json::json!({}));
-    if let Some(hooks_obj) = hooks.as_object_mut() {
-        ensure_hook_command(hooks_obj, "SessionStart", "aimem hook gemini");
-        ensure_hook_command(hooks_obj, "BeforeAgent", "aimem hook gemini");
-    }
-    write_json_atomic(path, &root)
+    upsert_json_file(
+        path,
+        serde_json::json!({}),
+        "gemini settings.json root must be an object",
+        |obj| {
+            let cfg = obj
+                .entry("hooksConfig")
+                .or_insert_with(|| serde_json::json!({}));
+            if let Some(cfg_obj) = cfg.as_object_mut() {
+                cfg_obj.insert("enabled".to_string(), serde_json::Value::Bool(true));
+            }
+            let hooks = obj.entry("hooks").or_insert_with(|| serde_json::json!({}));
+            if let Some(hooks_obj) = hooks.as_object_mut() {
+                ensure_hook_command(hooks_obj, "SessionStart", "aimem hook gemini");
+                ensure_hook_command(hooks_obj, "BeforeAgent", "aimem hook gemini");
+            }
+            Ok(())
+        },
+    )
 }
 
 pub fn install_cursor_hooks() -> std::io::Result<PathBuf> {
@@ -224,36 +227,29 @@ pub fn install_cursor_hooks() -> std::io::Result<PathBuf> {
 }
 
 pub fn upsert_cursor_hooks(path: &Path) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut root: serde_json::Value = match std::fs::read_to_string(path) {
-        Ok(raw) if !raw.trim().is_empty() => serde_json::from_str(&raw)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?,
-        _ => serde_json::json!({ "version": 1 }),
-    };
-    let obj = root.as_object_mut().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "cursor hooks.json root must be an object",
-        )
-    })?;
-    obj.entry("version").or_insert_with(|| serde_json::json!(1));
-    let hooks = obj.entry("hooks").or_insert_with(|| serde_json::json!({}));
-    if let Some(hooks_obj) = hooks.as_object_mut() {
-        let arr_val = hooks_obj
-            .entry("sessionStart")
-            .or_insert_with(|| serde_json::json!([]));
-        if let Some(arr) = arr_val.as_array_mut() {
-            let has_cmd = arr
-                .iter()
-                .any(|item| item.get("command").and_then(|c| c.as_str()) == Some("aimem hook cursor"));
-            if !has_cmd {
-                arr.push(serde_json::json!({ "command": "aimem hook cursor" }));
+    upsert_json_file(
+        path,
+        serde_json::json!({ "version": 1 }),
+        "cursor hooks.json root must be an object",
+        |obj| {
+            obj.entry("version").or_insert_with(|| serde_json::json!(1));
+            let hooks = obj.entry("hooks").or_insert_with(|| serde_json::json!({}));
+            if let Some(hooks_obj) = hooks.as_object_mut() {
+                let arr_val = hooks_obj
+                    .entry("sessionStart")
+                    .or_insert_with(|| serde_json::json!([]));
+                if let Some(arr) = arr_val.as_array_mut() {
+                    let has_cmd = arr.iter().any(|item| {
+                        item.get("command").and_then(|c| c.as_str()) == Some("aimem hook cursor")
+                    });
+                    if !has_cmd {
+                        arr.push(serde_json::json!({ "command": "aimem hook cursor" }));
+                    }
+                }
             }
-        }
-    }
-    write_json_atomic(path, &root)
+            Ok(())
+        },
+    )
 }
 
 pub fn install_codex_rules() -> std::io::Result<PathBuf> {
@@ -276,33 +272,26 @@ pub fn install_codex_rules() -> std::io::Result<PathBuf> {
 }
 
 pub fn upsert_mcp_json(path: &Path) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut root: serde_json::Value = match std::fs::read_to_string(path) {
-        Ok(raw) if !raw.trim().is_empty() => serde_json::from_str(&raw)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?,
-        _ => serde_json::json!({}),
-    };
-    let obj = root.as_object_mut().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "MCP config root must be a JSON object",
-        )
-    })?;
-    let servers = obj
-        .entry("mcpServers")
-        .or_insert_with(|| serde_json::json!({}));
-    let servers_obj = servers.as_object_mut().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "mcpServers must be a JSON object",
-        )
-    })?;
-    servers_obj
-        .entry("aimem")
-        .or_insert_with(|| serde_json::json!({ "command": "aimem", "args": ["mcp"] }));
-    write_json_atomic(path, &root)
+    upsert_json_file(
+        path,
+        serde_json::json!({}),
+        "MCP config root must be a JSON object",
+        |obj| {
+            let servers = obj
+                .entry("mcpServers")
+                .or_insert_with(|| serde_json::json!({}));
+            let servers_obj = servers.as_object_mut().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "mcpServers must be a JSON object",
+                )
+            })?;
+            servers_obj
+                .entry("aimem")
+                .or_insert_with(|| serde_json::json!({ "command": "aimem", "args": ["mcp"] }));
+            Ok(())
+        },
+    )
 }
 
 pub fn upsert_codex_mcp_toml(path: &Path) -> std::io::Result<()> {
@@ -349,12 +338,13 @@ pub fn install_mcp_configs_selective(include_all: bool) -> std::io::Result<Vec<P
 }
 
 fn write_json_atomic(path: &Path, root: &serde_json::Value) -> std::io::Result<()> {
-    let formatted = serde_json::to_string_pretty(root)
+    let mut formatted = serde_json::to_string_pretty(root)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    std::fs::write(&tmp, format!("{formatted}\n"))?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    formatted.push('\n');
+    crate::inbox::write_atomic(path, formatted.as_bytes()).map_err(|e| match e {
+        crate::db::DbError::Io(io) => io,
+        other => std::io::Error::other(other.to_string()),
+    })
 }
 
 pub fn install_local_rules(project_root: &Path) -> std::io::Result<Vec<PathBuf>> {

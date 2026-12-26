@@ -1,5 +1,4 @@
 use aimem_core::context::{render_with_options, RenderMode, RenderOptions};
-use aimem_core::db::{load_config, Project};
 use aimem_core::project::{detect_project, git_context_hints};
 use clap::ValueEnum;
 use std::io::Read;
@@ -65,26 +64,7 @@ fn run_inner(platform: HookPlatform, cwd_override: Option<&std::path::Path>) -> 
     let pid = &detected.id;
     crate::stats::set_project(pid);
     crate::stats::record_input(&prompt);
-    let proj = store.get_project(pid)?.unwrap_or_else(|| Project {
-        id: pid.clone(),
-        name: detected.name.clone(),
-        git_remote: detected.git_remote.clone(),
-        summary: String::new(),
-        created_at: String::new(),
-        updated_at: String::new(),
-    });
-
-    let global = store.list_memories(Some("global"), i64::MAX as usize)?;
-    let mut local = if pid == "global" {
-        Vec::new()
-    } else {
-        store.list_memories(Some(pid), i64::MAX as usize)?
-    };
-    let cfg = load_config();
-    for source in cfg.sources_for(pid) {
-        local.extend(store.list_memories(Some(&source), i64::MAX as usize)?);
-    }
-    local.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    let (proj, global, local, _cfg) = crate::load_context_memories(&store, &detected, pid, true)?;
 
     let (branch, hints) = git_context_hints(&detected.root_path);
     let is_prompt_hook = !prompt.is_empty();
@@ -143,17 +123,11 @@ fn run_inner(platform: HookPlatform, cwd_override: Option<&std::path::Path>) -> 
                             let mut mem_lines = vec!["## Linked Memories".to_string()];
                             for (m, via) in linked {
                                 let flat = m.content.split_whitespace().collect::<Vec<_>>().join(" ");
-                                let short: String = if flat.chars().count() > 140 {
-                                    let mut s: String = flat.chars().take(139).collect();
-                                    s.push('…');
-                                    s
-                                } else {
-                                    flat
-                                };
+                                let short = aimem_core::text::truncate_chars(&flat, 140);
                                 mem_lines.push(format!(
                                     "- [{}#{}] ({via}) {short}",
                                     m.kind,
-                                    m.id.get(..8).unwrap_or(&m.id)
+                                    aimem_core::text::short_id(&m.id)
                                 ));
                             }
                             parts.push(mem_lines.join("\n"));
@@ -209,7 +183,10 @@ fn run_inner(platform: HookPlatform, cwd_override: Option<&std::path::Path>) -> 
                     out.push('\n');
                 }
             }
-        } else if pid != "global"
+        }
+        // Trigger background indexing when no code graph exists yet for this project.
+        if !graph_ready
+            && pid != "global"
             && detected.root_path.is_dir()
             && (detected.root_path.join(".git").exists()
                 || (detected.root_path != aimem_core::rules::home_dir()
@@ -222,11 +199,7 @@ fn run_inner(platform: HookPlatform, cwd_override: Option<&std::path::Path>) -> 
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null());
-                #[cfg(windows)]
-                {
-                    use std::os::windows::process::CommandExt;
-                    cmd.creation_flags(0x08000000);
-                }
+                aimem_core::project::no_window(&mut cmd);
                 let _ = cmd.spawn();
             }
         }

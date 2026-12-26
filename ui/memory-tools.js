@@ -6,16 +6,16 @@ async function openHealth() {
       `<div><strong>${report[key]}</strong>${escapeHtml(t('health_' + key))}</div>`
     ).join('');
     const pairs = rows => rows.map(([a, b]) => escapeHtml(a + ' → ' + b)).join('\n') || '—';
-    document.getElementById('toolModalTitle').textContent = t('health');
-    document.getElementById('toolModalCopyBtn').style.display = 'none';
-    document.getElementById('toolModalBody').innerHTML = `
-      <div class="health-grid">${cards}</div>
-      <h3>${escapeHtml(t('healthPairs'))}</h3>
-      <pre class="health-links">${pairs(report.candidates)}</pre>
-      <h3>${escapeHtml(t('healthLinks'))}</h3>
-      <pre class="health-links">${pairs(Object.entries(report.links))}</pre>
-      <p>${escapeHtml(t('policyHelp'))}</p>`;
-    document.getElementById('toolModal').classList.add('open');
+    openToolModal({
+      title: t('health'),
+      bodyHtml: `
+        <div class="health-grid">${cards}</div>
+        <h3>${escapeHtml(t('healthPairs'))}</h3>
+        <pre class="health-links">${pairs(report.candidates)}</pre>
+        <h3>${escapeHtml(t('healthLinks'))}</h3>
+        <pre class="health-links">${pairs(Object.entries(report.links))}</pre>
+        <p>${escapeHtml(t('policyHelp'))}</p>`,
+    });
   } catch (e) { toast(String(e)); }
 }
 
@@ -25,26 +25,17 @@ async function openContextPreview() {
       query: document.getElementById('searchInput').value.trim(),
       projectId: currentProjectId === 'all' ? null : currentProjectId,
     });
-    toolModalCopyPayload = res.rendered;
-    document.getElementById('toolModalTitle').textContent = t('previewContextBtn');
-    document.getElementById('toolModalCopyBtn').style.display = 'inline-flex';
-    const pct = ((res.used_chars / Math.max(1, res.limit_chars)) * 100).toFixed(1);
-    const itemsHtml = res.entries
-      .filter((e) => e.truncated || e.omitted)
-      .map((e) => `
-        <div class="preview-item-row ${e.omitted ? 'omitted' : 'truncated'}">
-          <strong>[${escapeHtml(e.kind)}] ${escapeHtml(e.project_id)}</strong> · ${e.omitted ? escapeHtml(t(e.reason) || t('previewOmitted')) : escapeHtml(t('previewTruncated'))} (${e.chars} ${escapeHtml(t('charsShort'))})
-          <div style="color:var(--muted);margin-top:3px;">${escapeHtml(e.snippet.slice(0, 180))}</div>
+    openToolModal({
+      title: t('previewContextBtn'),
+      copyPayload: res.rendered,
+      bodyHtml: `
+        <div class="status-line" style="font-size:12px;">
+          <span>${escapeHtml(t('previewSummary'))}: <strong>${res.used_chars.toLocaleString()} / ${res.limit_chars.toLocaleString()}</strong> ${escapeHtml(t('charsShort'))} (${pct}%) · Global: ${res.global_used_chars} · Project: ${res.project_used_chars} · ${escapeHtml(t('previewTruncated'))}: ${res.truncated_count} · ${escapeHtml(t('previewOmitted'))}: ${res.omitted_count}</span>
         </div>
-      `).join('');
-    document.getElementById('toolModalBody').innerHTML = `
-      <div class="status-line" style="font-size:12px;">
-        <span>${escapeHtml(t('previewSummary'))}: <strong>${res.used_chars.toLocaleString()} / ${res.limit_chars.toLocaleString()}</strong> ${escapeHtml(t('charsShort'))} (${pct}%) · Global: ${res.global_used_chars} · Project: ${res.project_used_chars} · ${escapeHtml(t('previewTruncated'))}: ${res.truncated_count} · ${escapeHtml(t('previewOmitted'))}: ${res.omitted_count}</span>
-      </div>
-      <pre class="context-pre">${escapeHtml(res.rendered)}</pre>
-      ${itemsHtml}
-    `;
-    document.getElementById('toolModal').classList.add('open');
+        <pre class="context-pre">${escapeHtml(res.rendered)}</pre>
+        ${itemsHtml}
+      `,
+    });
   } catch (e) {
     toast(String(e));
   }

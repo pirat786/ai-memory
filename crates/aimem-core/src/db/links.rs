@@ -250,20 +250,24 @@ impl Database {
         let mut ok_count = 0usize;
         let mut stale_count = 0usize;
 
+        let mut ins_stmt = tx.prepare_cached(
+            "INSERT OR REPLACE INTO memory_links
+             (memory_id, project_id, target_kind, target_key, resolved_file, resolved_line, status, verified_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'ok', ?7)",
+        )?;
+        let mut fresh_keys: HashSet<(String, String, String)> = HashSet::new();
         for (mem_id, refs) in per_mem {
             for pair in refs {
                 if let Some(Some((file, line))) = resolved_map.get(&pair) {
-                    tx.execute(
-                        "INSERT OR REPLACE INTO memory_links
-                         (memory_id, project_id, target_kind, target_key, resolved_file, resolved_line, status, verified_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'ok', ?7)",
-                        params![mem_id, project_id, pair.0, pair.1, file, line, now],
-                    )?;
+                    ins_stmt.execute(params![mem_id, project_id, pair.0, pair.1, file, line, now])?;
+                    fresh_keys.insert((mem_id.clone(), pair.0, pair.1));
+                    ok_count += 1;
                 }
             }
         }
+        drop(ins_stmt);
 
-        // Re-verify all persisted links for active memories in this project
+        // Re-verify persisted links that were not just inserted as fresh 'ok' rows above.
         let mut check_stmt = tx.prepare(
             "SELECT memory_id, target_kind, target_key FROM memory_links WHERE project_id = ?1",
         )?;
@@ -272,26 +276,31 @@ impl Database {
             .collect::<rusqlite::Result<_>>()?;
         drop(check_stmt);
 
+        let mut upd_ok = tx.prepare_cached(
+            "UPDATE memory_links SET resolved_file = ?1, resolved_line = ?2, status = 'ok', verified_at = ?3
+             WHERE memory_id = ?4 AND target_kind = ?5 AND target_key = ?6",
+        )?;
+        let mut upd_stale = tx.prepare_cached(
+            "UPDATE memory_links SET status = 'stale', verified_at = ?1
+             WHERE memory_id = ?2 AND target_kind = ?3 AND target_key = ?4",
+        )?;
         for (mem_id, kind, key) in all_links {
+            if fresh_keys.contains(&(mem_id.clone(), kind.clone(), key.clone())) {
+                continue;
+            }
             match resolved_map.get(&(kind.clone(), key.clone())).and_then(|v| v.as_ref()) {
                 Some((file, line)) => {
-                    tx.execute(
-                        "UPDATE memory_links SET resolved_file = ?1, resolved_line = ?2, status = 'ok', verified_at = ?3
-                         WHERE memory_id = ?4 AND target_kind = ?5 AND target_key = ?6",
-                        params![file, line, now, mem_id, kind, key],
-                    )?;
+                    upd_ok.execute(params![file, line, now, mem_id, kind, key])?;
                     ok_count += 1;
                 }
                 None => {
-                    tx.execute(
-                        "UPDATE memory_links SET status = 'stale', verified_at = ?1
-                         WHERE memory_id = ?2 AND target_kind = ?3 AND target_key = ?4",
-                        params![now, mem_id, kind, key],
-                    )?;
+                    upd_stale.execute(params![now, mem_id, kind, key])?;
                     stale_count += 1;
                 }
             }
         }
+        drop(upd_ok);
+        drop(upd_stale);
 
         tx.commit()?;
         Ok(LinkSyncReport {
@@ -393,18 +402,7 @@ impl Database {
         let mut out = Vec::new();
         for row in rows {
             let (link, tags) = row?;
-            let dummy = Memory {
-                id: link.memory_id.clone(),
-                project_id: link.project_id.clone(),
-                kind: String::new(),
-                content: String::new(),
-                tags,
-                source_agent: String::new(),
-                created_at: String::new(),
-                updated_at: String::new(),
-                deleted_at: None,
-            };
-            if !crate::context::inactive(&dummy) {
+            if !crate::context::is_inactive_tags(&tags) {
                 out.push(link);
             }
         }

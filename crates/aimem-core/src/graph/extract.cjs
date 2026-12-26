@@ -25,27 +25,6 @@ function candidates(files) {
   return selected;
 }
 
-// The Python extractor omits module initializers such as HOST = detect_host_env().
-function pythonInitializers(source, edges) {
-  const tree = grammars.getParser('python')?.parse(source);
-  if (!tree) return;
-  try {
-    const stack = [tree.rootNode];
-    while (stack.length) {
-      const node = stack.pop();
-      if (['function_definition', 'class_definition', 'lambda'].includes(node.type)) continue;
-      if (node.type === 'call') {
-        const name = node.childForFieldName('function');
-        const target = name?.type === 'attribute' ? name.childForFieldName('attribute') : name;
-        if (target?.type === 'identifier') {
-          edges.push(['<module>', '<module>', target.text, node.startPosition.row + 1]);
-        }
-      }
-      stack.push(...node.namedChildren);
-    }
-  } finally { tree.delete(); }
-}
-
 // Index identifiers and line numbers only. Do not retain source, literals or docstrings.
 function label(value) {
   return typeof value === 'string' && value.length <= 240 && !/[\x00-\x1f\x60'"]/.test(value);
@@ -73,7 +52,6 @@ async function analyze(files) {
         if (!target || !/^[\p{L}\p{N}_$]+$/u.test(target)) continue;
         edges.push([from.name, label(from.qualifiedName) ? from.qualifiedName : from.name, target, ref.line]);
       }
-      if (lang === 'python') pythonInitializers(source, edges);
       results.push({file, nodes, edges});
     } catch { /* Missing files are reported as skipped and retried on refresh. */ }
   }

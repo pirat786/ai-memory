@@ -43,8 +43,16 @@ function resetGraphTree(projectId) {
   graphTreeState.allExpanded = false;
 }
 
+let treeFilterTimer = null;
+
+function sortFolderTree(node) {
+  node.sortedDirs = [...node.dirs.values()].sort((a, b) => a.name.localeCompare(b.name));
+  node.files.sort((a, b) => a.name.localeCompare(b.name));
+  for (const child of node.sortedDirs) sortFolderTree(child);
+}
+
 function buildFolderTree(files) {
-  const root = { name: '', path: '', dirs: new Map(), files: [], fileCount: 0, symbolCount: 0, callCount: 0 };
+  const root = { name: '', path: '', dirs: new Map(), sortedDirs: [], files: [], fileCount: 0, symbolCount: 0, callCount: 0 };
   for (const f of files || []) {
     const parts = f.path.split('/').filter(Boolean);
     const fileName = parts.pop() || f.path;
@@ -57,7 +65,7 @@ function buildFolderTree(files) {
       acc = acc ? `${acc}/${seg}` : seg;
       let child = node.dirs.get(seg);
       if (!child) {
-        child = { name: seg, path: acc, dirs: new Map(), files: [], fileCount: 0, symbolCount: 0, callCount: 0 };
+        child = { name: seg, path: acc, dirs: new Map(), sortedDirs: [], files: [], fileCount: 0, symbolCount: 0, callCount: 0 };
         node.dirs.set(seg, child);
       }
       child.fileCount++;
@@ -67,6 +75,7 @@ function buildFolderTree(files) {
     }
     node.files.push({ ...f, name: fileName });
   }
+  sortFolderTree(root);
   return root;
 }
 
@@ -118,11 +127,9 @@ function renderTreeFileSymbols(filePath, depth) {
 }
 
 function renderTreeNode(node, depth, filter) {
-  const dirs = [...node.dirs.values()].sort((a, b) => a.name.localeCompare(b.name));
-  const files = [...node.files].sort((a, b) => a.name.localeCompare(b.name));
   let html = '';
 
-  for (const d of dirs) {
+  for (const d of node.sortedDirs) {
     const inner = renderTreeNode(d, depth + 1, filter);
     if (filter && !inner && !d.path.toLowerCase().includes(filter)) continue;
     const expanded = filter ? true : graphTreeState.expandedDirs.has(d.path);
@@ -136,7 +143,7 @@ function renderTreeNode(node, depth, filter) {
     </div>`;
   }
 
-  for (const f of files) {
+  for (const f of node.files) {
     if (filter && !f.path.toLowerCase().includes(filter)) continue;
     const expanded = graphTreeState.expandedFiles.has(f.path);
     const active = graphTreeState.activeFile === f.path ? ' active' : '';
@@ -152,13 +159,18 @@ function renderTreeNode(node, depth, filter) {
   return html;
 }
 
+function renderTreeScroll() {
+  const scroll = graphEl('graphTreePane')?.querySelector('.tree-scroll');
+  if (!scroll || !graphTreeState.root) return;
+  const filter = graphTreeState.filter.trim().toLowerCase();
+  scroll.innerHTML = renderTreeNode(graphTreeState.root, 0, filter) ||
+    `<div class="tree-empty">${t('gEmpty')}</div>`;
+}
+
 function renderGlobalTreePane() {
   const pane = graphEl('graphTreePane');
   if (!pane || !graphTreeState.data || !graphTreeState.root) return;
   const filter = graphTreeState.filter.trim().toLowerCase();
-  const prevInput = graphEl('treeFilter');
-  const hadFocus = prevInput && document.activeElement === prevInput;
-  const caretPos = hadFocus ? prevInput.selectionStart : null;
 
   const hubs = (graphTreeState.data.hubs || []).slice(0, 8);
   const hubsHtml = hubs.length ? `<details class="tree-hubs" open>
@@ -189,12 +201,9 @@ function renderGlobalTreePane() {
   if (input) {
     input.oninput = e => {
       graphTreeState.filter = e.target.value;
-      renderGlobalTreePane();
+      clearTimeout(treeFilterTimer);
+      treeFilterTimer = setTimeout(renderTreeScroll, 120);
     };
-    if (hadFocus) {
-      input.focus();
-      if (caretPos != null) input.setSelectionRange(caretPos, caretPos);
-    }
   }
 }
 
@@ -221,6 +230,31 @@ function collectOverviewModules(files) {
     m.calls += f.call_count;
   }
   return [...map.values()].sort((a, b) => b.calls - a.calls || b.symbols - a.symbols || a.key.localeCompare(b.key));
+}
+
+function renderSymbolCard(item, filePath, metaText) {
+  const km = kindMeta(item.kind);
+  return `<button type="button" class="hub-card" data-symbol="${escapeHtml(item.name)}" data-sym-file="${escapeHtml(filePath)}">
+    <div class="hub-top">
+      <span class="kind-badge ${km.cls}">${km.short}</span>
+      <b>${escapeHtml(item.label)}</b>
+    </div>
+    <small>${escapeHtml(metaText)}</small>
+    <div class="hub-stats">
+      <span class="in-pill">← ${item.incoming} ${t('gInShort')}</span>
+      <span class="out-pill">→ ${item.outgoing} ${t('gOutShort')}</span>
+    </div>
+  </button>`;
+}
+
+function expandAncestorDirs(path, includeLeaf) {
+  const parts = String(path || '').split('/');
+  if (!includeLeaf) parts.pop();
+  let acc = '';
+  for (const p of parts) {
+    acc = acc ? `${acc}/${p}` : p;
+    graphTreeState.expandedDirs.add(acc);
+  }
 }
 
 function renderProjectOverview(target) {
@@ -271,20 +305,9 @@ function renderProjectOverview(target) {
 
     ${hubs.length ? `<section class="overview-section">
       <h3>${t('gCoreSymbols')}</h3>
-      <div class="overview-hubs">${hubs.map(h => {
-        const km = kindMeta(h.kind);
-        return `<button type="button" class="hub-card" data-symbol="${escapeHtml(h.name)}" data-sym-file="${escapeHtml(h.file)}">
-          <div class="hub-top">
-            <span class="kind-badge ${km.cls}">${km.short}</span>
-            <b>${escapeHtml(h.label)}</b>
-          </div>
-          <small>${escapeHtml(h.file)}:${h.line}</small>
-          <div class="hub-stats">
-            <span class="in-pill">← ${h.incoming} ${t('gInShort')}</span>
-            <span class="out-pill">→ ${h.outgoing} ${t('gOutShort')}</span>
-          </div>
-        </button>`;
-      }).join('')}</div>
+      <div class="overview-hubs">${hubs.map(h =>
+        renderSymbolCard(h, h.file, `${h.file}:${h.line}`)
+      ).join('')}</div>
     </section>` : ''}
   </div>`;
 }
@@ -299,20 +322,9 @@ function renderFileOverview(target, filePath, symbols) {
       <div><small>${t('gFileSymbols')} · ${list.length}</small><b class="file-title">${escapeHtml(filePath)}</b></div>
       <button type="button" class="btn-sm" data-overview="1">← ${t('gOverview')}</button>
     </div>
-    ${list.length ? `<div class="overview-hubs">${list.map(s => {
-      const km = kindMeta(s.kind);
-      return `<button type="button" class="hub-card" data-symbol="${escapeHtml(s.name)}" data-sym-file="${escapeHtml(filePath)}">
-        <div class="hub-top">
-          <span class="kind-badge ${km.cls}">${km.short}</span>
-          <b>${escapeHtml(s.label)}</b>
-        </div>
-        <small>${escapeHtml(s.kind)} · :${s.line}</small>
-        <div class="hub-stats">
-          <span class="in-pill">← ${s.incoming} ${t('gInShort')}</span>
-          <span class="out-pill">→ ${s.outgoing} ${t('gOutShort')}</span>
-        </div>
-      </button>`;
-    }).join('')}</div>` : `<p>${t('gNoSymbolsInFile')}</p>`}
+    ${list.length ? `<div class="overview-hubs">${list.map(s =>
+      renderSymbolCard(s, filePath, `${s.kind} · :${s.line}`)
+    ).join('')}</div>` : `<p>${t('gNoSymbolsInFile')}</p>`}
   </div>`;
 }
 
@@ -374,12 +386,7 @@ function handleTreeToggleAll() {
 
 function focusDirInTree(dirPath) {
   if (!dirPath || dirPath === '(root)') return;
-  const parts = dirPath.split('/');
-  let acc = '';
-  for (const p of parts) {
-    acc = acc ? `${acc}/${p}` : p;
-    graphTreeState.expandedDirs.add(acc);
-  }
+  expandAncestorDirs(dirPath, true);
   renderGlobalTreePane();
   const btn = document.querySelector(`.tree-dir[data-dir="${CSS.escape(dirPath)}"]`);
   if (btn) btn.scrollIntoView({ block: 'nearest' });
@@ -387,13 +394,7 @@ function focusDirInTree(dirPath) {
 
 function revealSymbolInTree(filePath, symbolName) {
   if (filePath) {
-    const parts = filePath.split('/');
-    parts.pop();
-    let acc = '';
-    for (const p of parts) {
-      acc = acc ? `${acc}/${p}` : p;
-      graphTreeState.expandedDirs.add(acc);
-    }
+    expandAncestorDirs(filePath, false);
     graphTreeState.activeFile = filePath;
   }
   if (symbolName) graphTreeState.activeSymbol = symbolName;

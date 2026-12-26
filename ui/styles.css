@@ -310,11 +310,6 @@ button.danger { color: var(--red); }
 
 .toast.show { display: block; }
 
-.inbox-settings { border-top: 1px solid var(--border); padding-top: 8px; }
-.inbox-settings summary { cursor: pointer; font-size: 13px; }
-.inbox-settings p { margin: 9px 0; font-size: 12px; color: var(--muted); }
-.inbox-settings .field, .inbox-settings button { margin-top: 8px; }
-
 /* Density & Accent Presets */
 body.density-compact { font-size: 12px; }
 body.density-compact .content { padding: 14px 18px; gap: 12px; }

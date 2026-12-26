@@ -101,10 +101,7 @@ pub fn data_dir() -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
         return PathBuf::from(xdg).join("ai-memory");
     }
-    let home = std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
-        .unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".ai-memory")
+    crate::rules::home_dir().join(".ai-memory")
 }
 
 pub fn config_path() -> PathBuf {
@@ -156,12 +153,7 @@ pub(super) fn save_at(cfg: &mut AppConfig, target: &Path) -> Result<()> {
         ));
     }
     let json = serde_json::to_vec_pretty(cfg)?;
-    let tmp = target.with_extension(format!("tmp.{}", uuid::Uuid::new_v4()));
-    std::fs::write(&tmp, &json)?;
-    if let Err(e) = std::fs::rename(&tmp, target) {
-        let _ = std::fs::remove_file(tmp);
-        return Err(e.into());
-    }
+    crate::inbox::write_atomic(target, &json)?;
     cfg.loaded_hash = Some(config_hash(&json));
     Ok(())
 }

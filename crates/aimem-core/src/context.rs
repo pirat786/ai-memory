@@ -30,17 +30,24 @@ pub fn tags(m: &Memory) -> impl Iterator<Item = &str> {
     m.tags.split([',', ' ']).filter(|t| !t.is_empty())
 }
 
+pub(crate) fn is_inactive_tags(raw_tags: &str) -> bool {
+    raw_tags
+        .split([',', ' '])
+        .filter(|t| !t.is_empty())
+        .any(|tag| {
+            matches!(
+                tag,
+                "status:resolved" | "status:archived" | "status:obsolete"
+            ) || tag.starts_with("superseded_by:")
+                || tag
+                    .strip_prefix("expires:")
+                    .and_then(|d| d.parse::<NaiveDate>().ok())
+                    .is_some_and(|date| date < Utc::now().date_naive())
+        })
+}
+
 pub fn inactive(m: &Memory) -> bool {
-    tags(m).any(|tag| {
-        matches!(
-            tag,
-            "status:resolved" | "status:archived" | "status:obsolete"
-        ) || tag.starts_with("superseded_by:")
-            || tag
-                .strip_prefix("expires:")
-                .and_then(|d| d.parse::<NaiveDate>().ok())
-                .is_some_and(|date| date < Utc::now().date_naive())
-    })
+    is_inactive_tags(&m.tags)
 }
 
 /// Only explicitly configured translations are shared between queries.
@@ -167,7 +174,7 @@ fn recency_bonus(updated_at: &str) -> i32 {
     }
 }
 
-fn is_stale_unpinned_bug(m: &Memory) -> bool {
+pub(crate) fn is_stale_unpinned_bug(m: &Memory) -> bool {
     if m.kind != "bug" || tags(m).any(|t| t == "pinned") {
         return false;
     }
@@ -323,8 +330,7 @@ pub fn rank(items: &mut [Memory], query: &str) {
 fn clean_display_tags(raw: &str) -> String {
     raw.split(',')
         .map(|part| {
-            part.trim()
-                .split_whitespace()
+            part.split_whitespace()
                 .filter(|t| {
                     !matches!(*t, "status:active" | "importance:3" | "imported")
                 })
@@ -337,7 +343,7 @@ fn clean_display_tags(raw: &str) -> String {
 }
 
 fn short_id(id: &str) -> &str {
-    id.get(..8).unwrap_or(id)
+    crate::text::short_id(id)
 }
 
 pub fn render(
@@ -481,6 +487,30 @@ pub fn render_with_options(
     } else {
         None
     };
+    let mut local_hits = HashMap::with_capacity(local.len());
+    for m in &local {
+        let (_, q_hits) = score_memory_with_aliases(
+            m,
+            query,
+            &tokens,
+            &opts.git_hints,
+            opts.current_branch.as_deref(),
+            &custom_aliases,
+        );
+        local_hits.insert(m.id.clone(), q_hits);
+    }
+    let mut global_hits = HashMap::with_capacity(global.len());
+    for m in &global {
+        let (_, q_hits) = score_memory_with_aliases(
+            m,
+            query,
+            &tokens,
+            &opts.git_hints,
+            opts.current_branch.as_deref(),
+            &custom_aliases,
+        );
+        global_hits.insert(m.id.clone(), q_hits);
+    }
     rank_with_hints_shared(
         &mut local,
         query,
@@ -506,12 +536,13 @@ pub fn render_with_options(
             proj,
             global,
             local,
+            &local_hits,
+            &global_hits,
             query,
             limit,
             cap,
             opts,
             &tokens,
-            &custom_aliases,
             semantic.as_mut(),
             out,
         );
@@ -538,9 +569,9 @@ pub fn render_with_options(
     let mut seen_token_sets: Vec<HashSet<String>> = Vec::new();
     let use_sem_dedup = opts.deduplicate_semantic || opts.mode == RenderMode::Compact;
 
-    for (is_global, items, header) in [
-        (true, &mut global, "\n## Global Preferences & Rules\n"),
-        (false, &mut local, "\n## Project Memory\n"),
+    for (is_global, items, hits_map, header) in [
+        (true, &mut global, &global_hits, "\n## Global Preferences & Rules\n"),
+        (false, &mut local, &local_hits, "\n## Project Memory\n"),
     ] {
         let mut included = 0;
         let mut section_seen = HashSet::new();
@@ -548,35 +579,109 @@ pub fn render_with_options(
             if !matches_kind_and_tag(m, opts) {
                 continue;
             }
-
-            let (_, q_hits) = score_memory_with_aliases(
-                m,
-                query,
-                &tokens,
-                &opts.git_hints,
-                opts.current_branch.as_deref(),
-                &custom_aliases,
-            );
+            let q_hits = *hits_map.get(&m.id).unwrap_or(&0);
             let is_pinned = tags(m).any(|t| t == "pinned");
+            let is_inactive = inactive(m);
+            let already_seen = opts
+                .exclude_seen
+                .get(&m.id)
+                .is_some_and(|prev_ts| prev_ts == &m.updated_at);
+
+            // Fast-path omission before formatting snippets, tags, and token sets.
+            let early_reason = if is_inactive {
+                "inactive"
+            } else if already_seen {
+                "seen"
+            } else if opts.strict_query
+                && q_non_empty
+                && q_hits == 0
+                && !is_pinned
+                && !semantic
+                    .as_mut()
+                    .is_some_and(|model| model.memory_score(m) > 0)
+            {
+                "irrelevant"
+            } else {
+                ""
+            };
+            if already_seen && opts.mode != RenderMode::Full {
+                seen_exact.insert(crate::text::normalize_ws_lower(&m.content));
+                if use_sem_dedup && !is_pinned {
+                    let toks = crate::db::content_tokens(&m.content);
+                    if toks.len() >= 4 {
+                        seen_token_sets.push(toks);
+                    }
+                }
+            }
 
             let is_index_headline = opts.mode == RenderMode::Index && !is_pinned && m.kind != "pref";
             let cap_len = if is_index_headline { 90 } else { 700 };
-            let source_text: String = if is_index_headline {
-                m.content
+            let (snippet, truncated) = if !early_reason.is_empty() {
+                (m.content.chars().take(cap_len).collect::<String>(), m.content.chars().count() > cap_len)
+            } else if is_index_headline {
+                let first_line = m
+                    .content
                     .lines()
                     .find(|l| !l.trim().is_empty())
                     .unwrap_or(&m.content)
-                    .trim()
-                    .chars()
-                    .take(cap_len)
-                    .collect()
+                    .trim();
+                let mut s: String = first_line.chars().take(cap_len).collect();
+                let trunc = first_line.chars().count() > cap_len
+                    || s.chars().count() < m.content.chars().count();
+                if trunc {
+                    s.push('…');
+                }
+                (s, trunc)
             } else {
-                m.content.chars().take(cap_len).collect()
+                let s: String = m.content.chars().take(cap_len).collect();
+                let trunc = s.chars().count() < m.content.chars().count();
+                let mut out_s = s;
+                if trunc {
+                    out_s.push('…');
+                }
+                (out_s, trunc)
             };
-            let truncated = source_text.chars().count() < m.content.chars().count();
-            let mut snippet = source_text;
-            if truncated {
-                snippet.push('…');
+
+            if !early_reason.is_empty() {
+                out.omitted_count += 1;
+                out.entries.push(ContextPreviewEntry {
+                    id: m.id.clone(),
+                    project_id: m.project_id.clone(),
+                    kind: m.kind.clone(),
+                    chars: 0,
+                    truncated,
+                    omitted: true,
+                    snippet,
+                    reason: early_reason.into(),
+                });
+                continue;
+            }
+
+            let identity = (&m.project_id, &m.kind, &m.tags, &m.content);
+            let norm_content = crate::text::normalize_ws_lower(&m.content);
+            let content_toks = if use_sem_dedup && !is_pinned {
+                crate::db::content_tokens(&m.content)
+            } else {
+                HashSet::new()
+            };
+            let is_dup = opts.mode != RenderMode::Full
+                && (section_seen.contains(&identity)
+                    || (!is_pinned && seen_exact.contains(&norm_content))
+                    || (use_sem_dedup && !is_pinned && is_semantic_dup(&content_toks, &seen_token_sets)));
+
+            if is_dup || included >= limit {
+                out.omitted_count += 1;
+                out.entries.push(ContextPreviewEntry {
+                    id: m.id.clone(),
+                    project_id: m.project_id.clone(),
+                    kind: m.kind.clone(),
+                    chars: 0,
+                    truncated,
+                    omitted: true,
+                    snippet,
+                    reason: if is_dup { "duplicate" } else { "limit" }.into(),
+                });
+                continue;
             }
 
             let display_tags = if opts.mode == RenderMode::Full {
@@ -616,45 +721,7 @@ pub fn render_with_options(
             };
             let chars = line.chars().count();
             let header_len = if included == 0 { header.len() } else { 0 };
-            let identity = (&m.project_id, &m.kind, &m.tags, &m.content);
-            let norm_content = m.content.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
-            let content_toks = if use_sem_dedup && !is_pinned {
-                crate::db::content_tokens(&m.content)
-            } else {
-                HashSet::new()
-            };
-            let already_seen = opts
-                .exclude_seen
-                .get(&m.id)
-                .is_some_and(|prev_ts| prev_ts == &m.updated_at);
-            if already_seen && opts.mode != RenderMode::Full {
-                seen_exact.insert(norm_content.clone());
-                if use_sem_dedup && content_toks.len() >= 4 {
-                    seen_token_sets.push(content_toks.clone());
-                }
-            }
-            let is_dup = opts.mode != RenderMode::Full
-                && (section_seen.contains(&identity)
-                    || (!is_pinned && seen_exact.contains(&norm_content))
-                    || (use_sem_dedup && !is_pinned && is_semantic_dup(&content_toks, &seen_token_sets)));
-            let reason = if inactive(m) {
-                "inactive"
-            } else if already_seen {
-                "seen"
-            } else if opts.strict_query
-                && q_non_empty
-                && q_hits == 0
-                && !is_pinned
-                && !semantic
-                    .as_mut()
-                    .is_some_and(|model| model.memory_score(m) > 0)
-            {
-                "irrelevant"
-            } else if is_dup {
-                "duplicate"
-            } else if included >= limit {
-                "limit"
-            } else if reserved + full_chars + header_len > cap {
+            let reason = if reserved + full_chars + header_len > cap {
                 "budget"
             } else if is_global && project_need > 0 && global_reserved + full_chars > global_budget
             {
@@ -724,12 +791,13 @@ fn render_smart(
     proj: &Project,
     global: Vec<Memory>,
     local: Vec<Memory>,
+    local_hits: &HashMap<String, usize>,
+    global_hits: &HashMap<String, usize>,
     query: &str,
     limit: usize,
     cap: usize,
     opts: &RenderOptions,
     tokens: &[String],
-    custom_aliases: &HashMap<String, String>,
     mut semantic: Option<&mut crate::semantic::Query>,
     mut out: ContextPreview,
 ) -> ContextPreview {
@@ -737,52 +805,27 @@ fn render_smart(
     let mut core_items: Vec<(bool, Memory, usize, bool)> = Vec::new();
     let mut extra_items: Vec<(bool, Memory, usize, bool)> = Vec::new();
 
-    let mut local_core = 0usize;
-    for m in local {
-        if !matches_kind_and_tag(&m, opts) {
-            continue;
-        }
-        let (_, q_hits) = score_memory_with_aliases(
-            &m,
-            query,
-            tokens,
-            &opts.git_hints,
-            opts.current_branch.as_deref(),
-            custom_aliases,
-        );
-        let is_pinned = tags(&m).any(|t| t == "pinned");
-        if inactive(&m) {
-            out.omitted_count += 1;
-            continue;
-        }
-        if is_pinned || q_hits > 0 || local_core < 5 {
-            local_core += 1;
-            core_items.push((false, m, q_hits, is_pinned));
-        } else {
-            extra_items.push((false, m, q_hits, is_pinned));
-        }
-    }
-    for m in global {
-        if !matches_kind_and_tag(&m, opts) {
-            continue;
-        }
-        let (_, q_hits) = score_memory_with_aliases(
-            &m,
-            query,
-            tokens,
-            &opts.git_hints,
-            opts.current_branch.as_deref(),
-            custom_aliases,
-        );
-        let is_pinned = tags(&m).any(|t| t == "pinned");
-        if inactive(&m) {
-            out.omitted_count += 1;
-            continue;
-        }
-        if is_pinned || q_hits > 0 {
-            core_items.push((true, m, q_hits, is_pinned));
-        } else {
-            extra_items.push((true, m, q_hits, is_pinned));
+    for (is_global, items, hits_map) in [(false, local, local_hits), (true, global, global_hits)] {
+        let mut local_core = 0usize;
+        for m in items {
+            if !matches_kind_and_tag(&m, opts) {
+                continue;
+            }
+            let q_hits = *hits_map.get(&m.id).unwrap_or(&0);
+            let is_pinned = tags(&m).any(|t| t == "pinned");
+            if inactive(&m) {
+                out.omitted_count += 1;
+                continue;
+            }
+            let to_core = is_pinned || q_hits > 0 || (!is_global && local_core < 5);
+            if to_core {
+                if !is_global {
+                    local_core += 1;
+                }
+                core_items.push((is_global, m, q_hits, is_pinned));
+            } else {
+                extra_items.push((is_global, m, q_hits, is_pinned));
+            }
         }
     }
 
@@ -797,26 +840,30 @@ fn render_smart(
     ] {
         let mut included = 0usize;
         for (is_global, m, q_hits, is_pinned) in items {
-            let norm_content = m
-                .content
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .to_lowercase();
-            let content_toks = crate::db::content_tokens(&m.content);
             let already_seen = opts
                 .exclude_seen
                 .get(&m.id)
                 .is_some_and(|prev_ts| prev_ts == &m.updated_at);
             if already_seen {
-                seen_exact.insert(norm_content.clone());
+                let norm_content = crate::text::normalize_ws_lower(&m.content);
+                seen_exact.insert(norm_content);
+                let content_toks = crate::db::content_tokens(&m.content);
                 if content_toks.len() >= 4 {
-                    seen_token_sets.push(content_toks.clone());
+                    seen_token_sets.push(content_toks);
                 }
+                out.omitted_count += 1;
+                out.entries.push(ContextPreviewEntry {
+                    id: m.id,
+                    project_id: m.project_id,
+                    kind: m.kind,
+                    chars: 0,
+                    truncated: false,
+                    omitted: true,
+                    snippet: String::new(),
+                    reason: "seen".into(),
+                });
+                continue;
             }
-            let is_dup = !is_pinned
-                && (seen_exact.contains(&norm_content)
-                    || is_semantic_dup(&content_toks, &seen_token_sets));
             let irrelevant = opts.strict_query
                 && q_non_empty
                 && q_hits == 0
@@ -824,6 +871,39 @@ fn render_smart(
                 && !semantic
                     .as_mut()
                     .is_some_and(|model| model.memory_score(&m) > 0);
+            if irrelevant || included >= limit {
+                out.omitted_count += 1;
+                out.entries.push(ContextPreviewEntry {
+                    id: m.id,
+                    project_id: m.project_id,
+                    kind: m.kind,
+                    chars: 0,
+                    truncated: false,
+                    omitted: true,
+                    snippet: String::new(),
+                    reason: if irrelevant { "irrelevant" } else { "limit" }.into(),
+                });
+                continue;
+            }
+            let norm_content = crate::text::normalize_ws_lower(&m.content);
+            let content_toks = crate::db::content_tokens(&m.content);
+            let is_dup = !is_pinned
+                && (seen_exact.contains(&norm_content)
+                    || is_semantic_dup(&content_toks, &seen_token_sets));
+            if is_dup {
+                out.omitted_count += 1;
+                out.entries.push(ContextPreviewEntry {
+                    id: m.id,
+                    project_id: m.project_id,
+                    kind: m.kind,
+                    chars: 0,
+                    truncated: false,
+                    omitted: true,
+                    snippet: String::new(),
+                    reason: "duplicate".into(),
+                });
+                continue;
+            }
             let cap_len = if is_core {
                 if is_pinned && m.content.chars().count() <= 300 {
                     300
@@ -842,15 +922,7 @@ fn render_smart(
             let line = format!("- [{}#{}] {}{}\n", m.kind, short_id(&m.id), snippet, origin);
             let chars = line.chars().count();
             let header_len = if included == 0 { header.len() } else { 0 };
-            let reason = if already_seen {
-                "seen"
-            } else if irrelevant {
-                "irrelevant"
-            } else if is_dup {
-                "duplicate"
-            } else if included >= limit {
-                "limit"
-            } else if reserved + chars + header_len > cap {
+            let reason = if reserved + chars + header_len > cap {
                 "budget"
             } else {
                 ""

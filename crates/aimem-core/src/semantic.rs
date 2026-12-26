@@ -317,11 +317,7 @@ impl Encoder {
     pub(crate) fn encode_quantized(&mut self, text: &str) -> Option<Vec<u8>> {
         let mut sum = vec![0.0f32; self.model.dim];
         for word in words(text) {
-            if read_word_vector(self.model, &mut self.file, &mut self.cache, &word, 65_536)
-                .is_none()
-            {
-                return None;
-            }
+            read_word_vector(self.model, &mut self.file, &mut self.cache, &word, 65_536)?;
             if let Some((vec, _)) = self.cache.get(&word) {
                 for (dst, src) in sum.iter_mut().zip(vec) {
                     *dst += *src;
@@ -449,19 +445,23 @@ impl Query {
             if self.similarities.len() >= 32_768 {
                 self.similarities.clear();
             }
+            if let Some(scores) = self.similarities.get(&word) {
+                for (hit, similarity) in best.iter_mut().zip(scores) {
+                    *hit = hit.max(*similarity);
+                }
+                continue;
+            }
             let Some((vector, _)) = self.cache.get(&word) else {
                 continue;
             };
-            let vector = vector.clone();
-            let scores = self.similarities.entry(word).or_insert_with(|| {
-                let Some(v) = normalize(vector) else {
-                    return Vec::new();
-                };
-                self.terms.iter().map(|term| dot(term, &v)).collect()
-            });
-            for (hit, similarity) in best.iter_mut().zip(scores) {
+            let scores: Vec<f32> = match normalize(vector.clone()) {
+                Some(v) => self.terms.iter().map(|term| dot(term, &v)).collect(),
+                None => Vec::new(),
+            };
+            for (hit, similarity) in best.iter_mut().zip(&scores) {
                 *hit = hit.max(*similarity);
             }
+            self.similarities.insert(word, scores);
         }
         best
     }
@@ -479,7 +479,6 @@ impl Query {
         if !m.tags.trim().is_empty() {
             best_chunk_sim = best_chunk_sim.max(self.similarity(&m.tags) * 0.9);
         }
-        self.ensure_words_cached(&m.content);
         let cov = self.coverage(&m.content, Vec::new());
         let strong_terms = cov.iter().filter(|&&v| v >= 0.38).count();
         let eff = doc_sim.max(best_chunk_sim * 0.96);
@@ -518,8 +517,10 @@ impl Query {
         if result.memories.len() >= limit || self.confidence < 0.35 {
             return;
         }
+        let existing_ids: std::collections::HashSet<&str> =
+            result.memories.iter().map(|hit| hit.id.as_str()).collect();
         let mut ranked: Vec<_> = items
-            .filter(|m| !result.memories.iter().any(|hit| hit.id == m.id))
+            .filter(|m| !existing_ids.contains(m.id.as_str()))
             .filter_map(|m| {
                 let (eff, strong) = self.memory_similarity(m);
                 (eff > 0.0).then_some(((eff * 1000.0) as i32 + strong as i32 * 20, m))

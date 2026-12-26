@@ -59,7 +59,31 @@ impl Database {
             v
         };
 
-        let preview = self.build_context_preview(pid.unwrap_or("global"), limit_chars)?;
+        let target_pid = pid.unwrap_or("global");
+        let proj = self.get_project(target_pid)?.unwrap_or(Project {
+            id: target_pid.into(),
+            name: target_pid.into(),
+            git_remote: None,
+            summary: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        });
+        let sources = load_config().sources_for(target_pid);
+        let global: Vec<Memory> = all
+            .iter()
+            .filter(|m| m.project_id == "global")
+            .cloned()
+            .collect();
+        let mut local: Vec<Memory> = if target_pid == "global" || target_pid == "all" {
+            Vec::new()
+        } else {
+            all.iter()
+                .filter(|m| m.project_id == target_pid || sources.iter().any(|s| s == &m.project_id))
+                .cloned()
+                .collect()
+        };
+        local.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        let preview = crate::context::render(&proj, global, local, "", 30, limit_chars, false);
         let global_context_chars = preview.global_used_chars;
         let project_context_chars = preview.project_used_chars;
         let context_omitted = preview.omitted_count;

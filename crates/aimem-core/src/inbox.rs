@@ -376,26 +376,7 @@ impl MemoryMirror {
         opts: &crate::db::SearchOptions,
     ) -> crate::db::SearchResult {
         let trimmed = query.trim();
-        let filter_meta = |m: &Memory| -> bool {
-            if !opts.include_inactive && crate::context::inactive(m) {
-                return false;
-            }
-            if let Some(ref k) = opts.kind {
-                if !k.trim().is_empty() && !m.kind.eq_ignore_ascii_case(k.trim()) {
-                    return false;
-                }
-            }
-            if let Some(ref t) = opts.tag {
-                let tf = t.trim().to_lowercase();
-                if !tf.is_empty()
-                    && !crate::context::tags(m)
-                        .any(|tag| tag.to_lowercase() == tf || tag.to_lowercase().contains(&tf))
-                {
-                    return false;
-                }
-            }
-            true
-        };
+        let filter_meta = |m: &Memory| crate::db::search::matches_filters(m, opts);
 
         if trimmed.is_empty() {
             let mut items: Vec<Memory> = self
@@ -427,22 +408,22 @@ impl MemoryMirror {
             .collect();
 
         let mut result = (|| {
-            let matches_tok = |m: &Memory, tok: &str| -> bool {
-                let hay_content = m.content.to_lowercase();
-                let hay_tags = m.tags.to_lowercase();
-                let hay_kind = m.kind.to_lowercase();
-                let has = |v: &str| {
-                    hay_content.contains(v) || hay_tags.contains(v) || hay_kind.contains(v)
-                };
-                has(tok)
-                    || crate::context::expand_aliases(tok, &custom)
-                        .iter()
-                        .any(|v| has(v))
-            };
-
             let mut strict: Vec<Memory> = candidates
                 .iter()
-                .filter(|m| tokens.iter().all(|tok| matches_tok(m, tok)))
+                .filter(|m| {
+                    let hay_content = m.content.to_lowercase();
+                    let hay_tags = m.tags.to_lowercase();
+                    let hay_kind = m.kind.to_lowercase();
+                    let has = |v: &str| {
+                        hay_content.contains(v) || hay_tags.contains(v) || hay_kind.contains(v)
+                    };
+                    tokens.iter().all(|tok| {
+                        has(tok)
+                            || crate::context::expand_aliases(tok, &custom)
+                                .iter()
+                                .any(|v| has(v))
+                    })
+                })
                 .map(|m| (*m).clone())
                 .collect();
             if !strict.is_empty() {
@@ -486,7 +467,7 @@ impl MemoryMirror {
                     })
                     .collect();
                 if !relaxed.is_empty() {
-                    relaxed.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+                    relaxed.sort_by_key(|a| std::cmp::Reverse((a.0, a.1)));
                     let max_hits = relaxed[0].0;
                     let memories = relaxed.into_iter().take(limit).map(|(_, _, m)| m).collect();
                     return crate::db::SearchResult {

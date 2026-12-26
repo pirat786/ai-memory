@@ -4,26 +4,23 @@
 /// Produce a secondary stem/prefix for inflected word forms without project/domain dictionaries.
 pub(crate) fn stem_prefix(word: &str) -> Option<String> {
     let lower = word.to_lowercase();
-    let chars: Vec<char> = lower.chars().collect();
-    let len = chars.len();
-    if len < 5 {
+    if lower.len() < 5 {
         return None;
     }
     if !lower.is_ascii() {
-        let keep = (len * 3 / 4).max(4);
-        if keep < len {
-            return Some(chars[..keep].iter().collect());
+        let chars: Vec<char> = lower.chars().collect();
+        let len = chars.len();
+        if len < 5 {
+            return None;
         }
-        return None;
+        let keep = (len * 3 / 4).max(4);
+        return (keep < len).then(|| chars[..keep].iter().collect());
     }
     for suffix in [
         "ation", "ings", "ment", "tion", "ies", "ied", "ing", "ed", "es", "ly", "er", "or", "s",
     ] {
         if let Some(stem) = lower.strip_suffix(suffix) {
             if stem.len() >= 4 {
-                if matches!(suffix, "ies" | "ied") {
-                    return Some(stem.to_string());
-                }
                 return Some(stem.to_string());
             }
         }
@@ -86,6 +83,44 @@ pub fn is_noise_token(tok: &str) -> bool {
     trimmed.chars().all(|c| c.is_ascii_digit())
 }
 
+/// Return the canonical 8-byte display prefix of a memory/entity ID.
+pub fn short_id(id: &str) -> &str {
+    id.get(..8).unwrap_or(id)
+}
+
+/// Collapse all Unicode whitespace runs into single spaces and lowercase in one pass.
+pub fn normalize_ws_lower(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for word in raw.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        for c in word.chars().flat_map(char::to_lowercase) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Truncate to at most `max_chars` characters, appending `…` when truncated.
+/// Single-pass over UTF-8 without calling `.chars().count()` twice.
+pub fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut chars = text.char_indices();
+    let Some((cut_idx, _)) = chars.nth(max_chars - 1) else {
+        return text.to_string();
+    };
+    if chars.next().is_none() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(cut_idx + '…'.len_utf8());
+    out.push_str(&text[..cut_idx]);
+    out.push('…');
+    out
+}
+
 /// Split long text into focused clauses/sentences so semantic matching does not dilute local hits.
 pub(crate) fn split_chunks(text: &str) -> Vec<&str> {
     let mut out = Vec::new();
@@ -138,5 +173,16 @@ mod tests {
         assert!(!is_noise_token("api"));
         let chunks = split_chunks("First fact about auth. Second fact about rollback; Third note\nFourth line");
         assert_eq!(chunks.len(), 4);
+    }
+
+    #[test]
+    fn short_id_normalize_and_truncate() {
+        assert_eq!(short_id("1234567890abcdef"), "12345678");
+        assert_eq!(short_id("abc"), "abc");
+        assert_eq!(normalize_ws_lower("  Hello\t\nWORLD  Привет "), "hello world привет");
+        assert_eq!(truncate_chars("hello", 5), "hello");
+        assert_eq!(truncate_chars("hello world", 5), "hell…");
+        assert_eq!(truncate_chars("привет мир", 6), "приве…");
+        assert_eq!(truncate_chars("abc", 0), "");
     }
 }

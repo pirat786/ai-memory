@@ -222,7 +222,7 @@ fn normalize_route(raw: &str) -> Option<String> {
                 if idx == 0 {
                     "{}".to_string()
                 } else {
-                    format!("{}{{}}", &seg[..idx].to_ascii_lowercase())
+                    format!("{}{{}}", seg[..idx].to_ascii_lowercase())
                 }
             } else {
                 seg.to_ascii_lowercase()
@@ -442,8 +442,8 @@ fn extract_http_client_calls(
                 } else {
                     after_m
                 };
-                if after_gen.starts_with('(') {
-                    let arg = after_gen[1..].trim_start();
+                if let Some(after_paren) = after_gen.strip_prefix('(') {
+                    let arg = after_paren.trim_start();
                     if let Some((raw, _)) = extract_quoted_at(arg) {
                         if let Some(route) = normalize_route(&raw) {
                             if looks_like_api_route(&route) {
@@ -800,8 +800,8 @@ pub(super) fn extract_file_facts(
                 let mname = ident_prefix(after_dot);
                 if let Some(method) = parse_http_method(mname) {
                     let after_m = after_dot[mname.len()..].trim_start();
-                    if after_m.starts_with('(') {
-                        if let Some((raw, _)) = extract_quoted_at(after_m[1..].trim_start()) {
+                    if let Some(after_paren) = after_m.strip_prefix('(') {
+                        if let Some((raw, _)) = extract_quoted_at(after_paren.trim_start()) {
                             let full = join_route(&router_prefix, &raw);
                             if let Some(route) = normalize_route(&full) {
                                 let sym = symbol_at_or_after(&sorted_syms, line_no);
@@ -826,8 +826,8 @@ pub(super) fn extract_file_facts(
                     let mname = ident_prefix(after);
                     if let Some(method) = parse_http_method(mname) {
                         let rest = after[mname.len()..].trim_start();
-                        if rest.starts_with('(') {
-                            if let Some((raw, _)) = extract_quoted_at(rest[1..].trim_start()) {
+                        if let Some(after_paren) = rest.strip_prefix('(') {
+                            if let Some((raw, _)) = extract_quoted_at(after_paren.trim_start()) {
                                 if let Some(route) = normalize_route(&raw) {
                                     let sym = symbol_at_or_before(&sorted_syms, line_no);
                                     if seen_ep.insert((method.to_string(), route.clone())) {
@@ -844,12 +844,12 @@ pub(super) fn extract_file_facts(
                     }
                 }
             }
-            if trimmed.starts_with('@') {
-                let dec = ident_prefix(&trimmed[1..]);
+            if let Some(after_at) = trimmed.strip_prefix('@') {
+                let dec = ident_prefix(after_at);
                 if let Some(method) = parse_http_method(dec) {
-                    let rest = trimmed[1 + dec.len()..].trim_start();
-                    if rest.starts_with('(') {
-                        if let Some((raw, _)) = extract_quoted_at(rest[1..].trim_start()) {
+                    let rest = after_at[dec.len()..].trim_start();
+                    if let Some(after_paren) = rest.strip_prefix('(') {
+                        if let Some((raw, _)) = extract_quoted_at(after_paren.trim_start()) {
                             if let Some(route) = normalize_route(&raw) {
                                 let sym = symbol_at_or_after(&sorted_syms, line_no);
                                 if seen_ep.insert((method.to_string(), route.clone())) {
@@ -990,6 +990,7 @@ fn normalize_rel_path(path: &str) -> String {
 struct ImportGraph {
     files: HashSet<String>,
     outgoing: HashMap<String, Vec<String>>,
+    outgoing_set: HashMap<String, HashSet<String>>,
     incoming: HashMap<String, Vec<String>>,
     external: HashMap<String, Vec<String>>,
     imported_symbols: HashMap<(String, String), HashSet<String>>, // (from_file, sym_lower) -> target_files
@@ -1228,13 +1229,7 @@ fn build_import_graph(c: &Connection) -> Result<ImportGraph> {
     let mut total_count = 0usize;
     let mut resolved_count = 0usize;
 
-    let has_imports = c
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='imports')",
-            [],
-            |r| r.get::<_, bool>(0),
-        )
-        .unwrap_or(false);
+    let has_imports = table_exists(c, "imports");
     if has_imports {
         let mut stmt = c.prepare(
             "SELECT f.path, i.target, i.symbol FROM imports i JOIN files f ON f.id = i.file",
@@ -1283,12 +1278,17 @@ fn build_import_graph(c: &Connection) -> Result<ImportGraph> {
         }
     }
 
+    let outgoing_fast: HashMap<String, HashSet<String>> = outgoing_set
+        .iter()
+        .map(|(k, v)| (k.clone(), v.iter().cloned().collect()))
+        .collect();
     Ok(ImportGraph {
         files,
         outgoing: outgoing_set
             .into_iter()
             .map(|(k, v)| (k, v.into_iter().collect()))
             .collect(),
+        outgoing_set: outgoing_fast,
         incoming: incoming_set
             .into_iter()
             .map(|(k, v)| (k, v.into_iter().collect()))
@@ -1327,9 +1327,9 @@ fn classify_caller_confidence(
         return "imported";
     }
     if graph
-        .outgoing
+        .outgoing_set
         .get(caller_file)
-        .is_some_and(|list| list.iter().any(|p| p == target_file))
+        .is_some_and(|set| set.contains(target_file))
     {
         return "imported";
     }
@@ -1344,13 +1344,15 @@ fn classify_caller_confidence(
     "ambiguous"
 }
 
+type CallerSite = (String, String, String, u32, &'static str);
+
 fn scope_aware_callers(
     c: &Connection,
     graph: &ImportGraph,
     target_file: &str,
     target_name: &str,
     limit: usize,
-) -> Result<Vec<(String, String, String, u32, &'static str)>> {
+) -> Result<Vec<CallerSite>> {
     let target_fam = query::lang_family(target_file);
     let same_lang_def_count: usize = {
         let mut stmt = c.prepare_cached("SELECT path FROM nodes JOIN files ON files.id=nodes.file WHERE name=?1")?;
@@ -1409,33 +1411,54 @@ fn scope_aware_callees(
 ) -> Result<Vec<(String, String, u32, &'static str)>> {
     let caller_fam = query::lang_family(caller_file);
     let mut stmt = c.prepare_cached(
-        "SELECT DISTINCT dst, line FROM calls JOIN files ON files.id=calls.file
-         WHERE path=?1 AND src=?2 ORDER BY line LIMIT 120",
+        "SELECT c.dst, c.line, f2.path, n2.line
+         FROM calls c
+         JOIN files f1 ON f1.id = c.file
+         JOIN nodes n2 ON n2.name = c.dst
+         JOIN files f2 ON f2.id = n2.file
+         WHERE f1.path = ?1 AND c.src = ?2
+         ORDER BY c.line",
     )?;
-    let mut def_stmt = c.prepare_cached(
-        "SELECT path, line FROM nodes JOIN files ON files.id=nodes.file WHERE name=?1 LIMIT 40",
-    )?;
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
+    // Preserve original cap semantics: up to 120 distinct callees ordered by call line,
+    // up to 40 matching-language definitions per callee.
+    let mut order: Vec<String> = Vec::new();
+    let mut seen_lower: HashMap<String, usize> = HashMap::new();
+    let mut defs_by_idx: Vec<Vec<(String, u32)>> = Vec::new();
     for row in stmt.query_map(params![caller_file, caller_name], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?))
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, u32>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, u32>(3)?,
+        ))
     })? {
-        let (dst, _call_line) = row?;
-        if !seen.insert(dst.to_ascii_lowercase()) {
-            continue;
+        let (dst, _call_line, def_file, def_line) = row?;
+        let key = dst.to_ascii_lowercase();
+        let idx = match seen_lower.get(&key) {
+            Some(&i) => i,
+            None => {
+                if order.len() >= 120 {
+                    continue;
+                }
+                let i = order.len();
+                seen_lower.insert(key, i);
+                order.push(dst);
+                defs_by_idx.push(Vec::new());
+                i
+            }
+        };
+        if defs_by_idx[idx].len() < 40 && query::lang_family(&def_file) == caller_fam {
+            defs_by_idx[idx].push((def_file, def_line));
         }
-        let defs: Vec<(String, u32)> = def_stmt
-            .query_map([&dst], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?
-            .flatten()
-            .filter(|(p, _)| query::lang_family(p) == caller_fam)
-            .collect();
+    }
+    let mut out = Vec::new();
+    for (dst, defs) in order.into_iter().zip(defs_by_idx) {
         if defs.is_empty() {
             continue;
         }
         let mut best: Option<(u8, String, u32, &'static str)> = None;
         for (def_file, def_line) in &defs {
-            let conf =
-                classify_caller_confidence(graph, caller_file, def_file, &dst, defs.len());
+            let conf = classify_caller_confidence(graph, caller_file, def_file, &dst, defs.len());
             let rank = match conf {
                 "same_file" => 0,
                 "imported" => 1,
@@ -1491,21 +1514,7 @@ fn infer_role(path: &str, endpoint_count: usize, incoming: usize, outgoing: usiz
 }
 
 fn match_api_links(c: &Connection) -> Result<Vec<ApiLink>> {
-    let has_ep = c
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='endpoints')",
-            [],
-            |r| r.get::<_, bool>(0),
-        )
-        .unwrap_or(false);
-    let has_api = c
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='api_calls')",
-            [],
-            |r| r.get::<_, bool>(0),
-        )
-        .unwrap_or(false);
-    if !has_ep || !has_api {
+    if !table_exists(c, "endpoints") || !table_exists(c, "api_calls") {
         return Ok(Vec::new());
     }
     let mut servers: HashMap<String, Vec<(String, String, String)>> = HashMap::new();
@@ -1958,14 +1967,14 @@ pub fn architecture(root: &Path, id: &str, limit: usize) -> Result<ArchitectureR
             }
         })
         .collect();
-    modules.sort_by(|a, b| (b.files + b.incoming_imports).cmp(&(a.files + a.incoming_imports)));
+    modules.sort_by_key(|a| std::cmp::Reverse(a.files + a.incoming_imports));
     modules.truncate(n);
 
     let mut module_edges: Vec<query::ModuleEdge> = edge_counts
         .into_iter()
         .map(|((from, to), count)| query::ModuleEdge { from, to, count })
         .collect();
-    module_edges.sort_by(|a, b| b.count.cmp(&a.count));
+    module_edges.sort_by_key(|a| std::cmp::Reverse(a.count));
     module_edges.truncate(n);
 
     let mut api_links = match_api_links(&c)?;
@@ -2020,16 +2029,8 @@ pub fn explain_file(
 ) -> Result<FileExplain> {
     let c = read(&storage::path(id))?;
     let graph = build_import_graph(&c)?;
-    let norm = target.trim().replace('\\', "/");
-    let resolved: String = c
-        .query_row(
-            "SELECT path FROM files
-             WHERE lower(path)=lower(?1) OR lower(path) LIKE ('%/' || lower(?1))
-             ORDER BY length(path) ASC LIMIT 1",
-            [&norm],
-            |r| r.get(0),
-        )
-        .map_err(|_| fail(format!("File not found in code index: {target}")))?;
+    let resolved = resolve_file_path(&c, target)?
+        .ok_or_else(|| fail(format!("File not found in code index: {target}")))?;
 
     let docs: String = c
         .query_row(
@@ -2145,17 +2146,7 @@ pub fn explain_file(
         }
     }
 
-    let memories = db
-        .and_then(|store| store.memories_for_code(id, "", &[resolved.clone()], 5).ok())
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(m, via)| brief::BriefMemory {
-            id: m.id.get(..8).unwrap_or(&m.id).to_string(),
-            kind: m.kind,
-            via,
-            content: m.content.chars().take(160).collect(),
-        })
-        .collect();
+    let memories = brief::fetch_memories(db, id, "", std::slice::from_ref(&resolved), 5);
 
     let role = infer_role(
         &resolved,
@@ -2188,17 +2179,7 @@ pub fn dependencies(id: &str, target: &str, _depth: usize, limit: usize) -> Resu
     let c = read(&storage::path(id))?;
     let graph = build_import_graph(&c)?;
     let n = limit.clamp(1, 100);
-    let norm = target.trim().replace('\\', "/");
-
-    let resolved_file: Option<String> = c
-        .query_row(
-            "SELECT path FROM files
-             WHERE lower(path)=lower(?1) OR lower(path) LIKE ('%/' || lower(?1))
-             ORDER BY length(path) ASC LIMIT 1",
-            [&norm],
-            |r| r.get(0),
-        )
-        .ok();
+    let resolved_file = resolve_file_path(&c, target)?;
 
     let all_api = match_api_links(&c).unwrap_or_default();
 
