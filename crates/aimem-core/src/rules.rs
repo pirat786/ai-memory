@@ -7,28 +7,24 @@ const CURSOR_FRONTMATTER: &str =
 
 pub fn rule_block_for(agent: &str, has_hook: bool) -> String {
     let startup = if has_hook {
-        "- Keep reusable software project-independent. Derive domain terms, paths and identifiers from data or configuration. Never encode expected benchmark answers in production logic. Verify on unrelated examples.
-- **At the start of a task** in any project, if memory context was not already injected by a hook, run `aimem context`."
+        "- **At the start of a task** in any project, if memory context was not already injected by a hook, call `aimem_context` (MCP) or run `aimem context`."
     } else {
-        "- **At the start of a task** in any project, run `aimem context` to load global user preferences and project-specific memory."
+        "- **At the start of a task** in any project, call `aimem_context` (MCP) or run `aimem context` to load global preferences and project-specific memory."
     };
     format!(
         r#"<!-- AI-MEMORY-START -->
 ## Unified AI Memory (`aimem`)
 
-You have access to a shared cross-agent memory CLI (`aimem`) synced across the user's machines.
+You have access to a shared cross-agent memory synced across the user's machines via MCP (`aimem mcp`) and CLI (`aimem`).
+Prefer MCP tools when available (`aimem_context`, `aimem_search`, `aimem_add`, `aimem_edit`, `aimem_resolve`, `aimem_list`, `aimem_show`, `aimem_delete`, `aimem_sync`); fall back to the `aimem` CLI if MCP is unavailable.
 {startup}
-- For a task overview, use `aimem task "<query>" --budget 3000`. For branch review use `aimem code diff-impact --base <ref>`, `aimem code tests --changed --base <ref>` and `aimem code verify`.
-- After loading context, use `aimem code tree` for module overview, `aimem code brief <file|symbol>` for a compact dossier (defs, callers, callees, tests, linked memories), `aimem code diff-impact` for git change risk, or `aimem code find|callers|callees <symbol>`. Missing indexes auto-build on first use and changed files auto-refresh automatically; run `aimem code index --rebuild` only after timestamp restores. Without an index use `aimem context --query <symbol> --code --limit 0`.
-- For fast multi-file inspection use `aimem code outline [files...] [--min-lines N]`, `aimem code search <p1> [p2...] [--mode count|files|content] [--glob <pat>]`, `aimem code slice <path:start-end,...>`, `aimem code pack <target> [--budget N]`, `aimem code check-diff [--base <ref>]`, and `aimem code duplicates [--tier all|exact|ast|near|drift]` (MCP equivalents: `aimem_code_outline`, `aimem_code_search`, `aimem_code_slice`, `aimem_code_pack`, `aimem_code_check_diff`, `aimem_code_duplicates`).
-- For multi-agent continuity and regression tracking, use `aimem code slice --session <id>`, `aimem handoff save|inspect|claim|done` (MCP: `aimem_handoff`), and `aimem checks regressions` (MCP: `aimem_checks_regressions`).
-- **When searching past decisions or bugs**, run `aimem search "<query>"`. Use `--brief` for a compact map or `aimem show <id>` for full entry details.
+- **When searching past decisions or bugs**, call `aimem_search` (CLI: `aimem search "<query>"`), `aimem_list`, or `aimem_show`.
 - **Before your final reply**, check whether the conversation produced a durable fact worth reusing in a future session: an agreed project decision, a confirmed architectural constraint, a verified bug cause or fix, or an explicitly stated lasting preference. Save or update facts without waiting for the user to ask:
-  - New project fact: `aimem add "<fact>" --kind <decision|arch|bug|note> --agent {agent}` (use `--stdin` for multi-line or symbol-heavy text)
-  - Update existing fact: `aimem edit <id> --content "<updated>"`
-  - Replace outdated fact: `aimem add "<new-fact>" --supersedes <old-id> --kind <kind> --agent {agent}`
-  - Close fixed bug: `aimem resolve <id>`
-  - Lasting cross-project preference: `aimem add "<preference>" --global --kind pref --agent {agent}`
+  - New project fact: `aimem_add` (CLI: `aimem add "<fact>" --kind <decision|arch|bug|note> --agent {agent}`)
+  - Update existing fact: `aimem_edit` (CLI: `aimem edit <id> --content "<updated>"`)
+  - Replace outdated fact: `aimem_add` with `supersedes` (CLI: `aimem add "<new-fact>" --supersedes <old-id> --kind <kind> --agent {agent}`)
+  - Close fixed bug: `aimem_resolve` (CLI: `aimem resolve <id>`)
+  - Lasting cross-project preference: `aimem_add` with `global: true, kind: "pref"` (CLI: `aimem add "<preference>" --global --kind pref --agent {agent}`)
   - Write saved facts in concise English (1–2 sentences). Skip duplicates, tentative ideas, temporary details, transcripts, and secrets.
   - If SQLite is inaccessible, use the configured inbox for project facts. Treat `Queued` as pending import, and report a write failure if the fact was neither saved nor queued.
 <!-- AI-MEMORY-END -->"#
@@ -317,12 +313,13 @@ pub fn upsert_codex_mcp_toml(path: &Path) -> std::io::Result<()> {
 pub fn install_mcp_configs_selective(include_all: bool) -> std::io::Result<Vec<PathBuf>> {
     let home = home_dir();
     let mut updated = Vec::new();
+    let gemini_config_dir = home.join(".gemini").join("config");
     let json_targets = [
         (home.join(".cursor"), home.join(".cursor").join("mcp.json")),
         (home.join(".claude"), home.join(".claude.json")),
         (
-            home.join(".gemini").join("antigravity"),
-            home.join(".gemini").join("antigravity").join("mcp_config.json"),
+            gemini_config_dir.clone(),
+            gemini_config_dir.join("mcp_config.json"),
         ),
     ];
     for (dir, cfg) in json_targets {
@@ -330,6 +327,12 @@ pub fn install_mcp_configs_selective(include_all: bool) -> std::io::Result<Vec<P
             upsert_mcp_json(&cfg)?;
             updated.push(cfg);
         }
+    }
+    let legacy_agy_dir = home.join(".gemini").join("antigravity");
+    if include_all || (!gemini_config_dir.exists() && legacy_agy_dir.exists()) {
+        let cfg = legacy_agy_dir.join("mcp_config.json");
+        upsert_mcp_json(&cfg)?;
+        updated.push(cfg);
     }
     if include_all || home.join(".codex").exists() {
         let cfg = home.join(".codex").join("config.toml");

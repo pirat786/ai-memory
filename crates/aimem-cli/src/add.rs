@@ -229,6 +229,111 @@ pub fn run(args: AddArgs) -> Result<()> {
     }
 }
 
+pub(crate) struct AddParams {
+    pub content: String,
+    pub kind: String,
+    pub tags: String,
+    pub agent: String,
+    pub global: bool,
+    pub project: Option<String>,
+    pub cwd: Option<PathBuf>,
+    pub supersedes: Vec<String>,
+    pub pin: bool,
+    pub importance: Option<u8>,
+    pub expires: Option<String>,
+    pub scope: Option<String>,
+}
+
+fn format_saved_output(
+    db: &Database,
+    memory: &Memory,
+    created: bool,
+    superseded: &[String],
+) -> String {
+    let verb = if created { "Saved" } else { "Already saved" };
+    let short = short_id(&memory.id);
+    let mut lines = vec![format!(
+        "{verb} [{}#{}] -> {} ({})",
+        memory.kind, short, memory.project_id, memory.content
+    )];
+    if !superseded.is_empty() {
+        let list: Vec<&str> = superseded.iter().map(|s| short_id(s)).collect();
+        lines.push(format!("Superseded: {}", list.join(", ")));
+    }
+    if created {
+        if let Ok(conflicts) = db.detect_write_contradictions(memory) {
+            for (other, score, reason) in conflicts {
+                let oid = short_id(&other.id);
+                let snip = truncate_chars(&other.content, 100);
+                lines.push(format!(
+                    "Conflict warning: may contradict [{}#{}] ({:.0}%, {reason}): \"{snip}\" — pass --supersedes {oid} if replacing",
+                    other.kind,
+                    oid,
+                    score * 100.0
+                ));
+            }
+        }
+        if let Ok(similar) = db.find_similar_memories(
+            &memory.project_id,
+            &memory.content,
+            Some(&memory.id),
+            0.45,
+            2,
+        ) {
+            for (sim_mem, score) in similar {
+                let sid = short_id(&sim_mem.id);
+                let snip = truncate_chars(&sim_mem.content, 100);
+                lines.push(format!(
+                    "Hint: similar active memory [{}#{}] ({:.0}% overlap): \"{}\" — consider 'aimem edit {sid}' or 'aimem merge {short} {sid}'",
+                    sim_mem.kind,
+                    sid,
+                    score * 100.0,
+                    snip
+                ));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+pub(crate) fn save_memory_from_params(params: AddParams) -> Result<String> {
+    let content = params.content.trim().to_string();
+    if content.is_empty() {
+        return Err(DbError::InvalidInput("Memory content is empty.".into()));
+    }
+    let tmp = AddArgs {
+        content: Some(content.clone()),
+        stdin: false,
+        content_file: None,
+        kind: params.kind.clone(),
+        tags: params.tags,
+        agent: params.agent.clone(),
+        global: params.global,
+        project: params.project.clone(),
+        cwd: params.cwd.clone(),
+        supersedes: params.supersedes.clone(),
+        pin: params.pin,
+        importance: params.importance,
+        expires: params.expires,
+        scope: params.scope,
+        queue: false,
+        inbox: None,
+    };
+    let tags = assemble_tags(&tmp)?;
+    let detected = detect_project(params.cwd.as_deref());
+    let (id, name, remote) = if params.global {
+        ("global".into(), "Global Preferences".into(), None)
+    } else if let Some(ref project) = params.project {
+        (project.clone(), project.clone(), None)
+    } else {
+        (detected.id, detected.name, detected.git_remote)
+    };
+    let entry = InboxEntry::new(id, params.kind, content, tags, params.agent);
+    let (db, memory, created, superseded) =
+        save_memory_direct(&entry, &name, remote.as_deref(), &params.supersedes)?;
+    Ok(format_saved_output(&db, &memory, created, &superseded))
+}
+
 pub(crate) fn save_memory_direct(
     entry: &InboxEntry,
     name: &str,
@@ -245,7 +350,6 @@ pub(crate) fn save_memory_direct(
     } else {
         db.add_entry_with_supersedes(entry, supersedes)?
     };
-    let _ = db.sync_memory_links(&mem);
     crate::refresh_mirror_if_configured(&db);
     Ok((db, mem, created, sup))
 }

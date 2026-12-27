@@ -307,15 +307,13 @@ fn rank_with_hints_shared(
     current_branch: Option<&str>,
     custom: &HashMap<String, String>,
     drifted_ids: &HashSet<String>,
-    mut semantic: Option<&mut crate::semantic::Query>,
 ) {
     let tokens = tokenize_with_aliases(query, custom);
     items.sort_by_cached_key(|m| {
         let (score, hits) =
             score_memory_with_aliases(m, query, &tokens, git_hints, current_branch, custom);
-        let bonus = semantic.as_mut().map_or(0, |model| model.memory_score(m));
         let drift_penalty = if drifted_ids.contains(&m.id) { -25 } else { 0 };
-        Reverse((score + bonus + drift_penalty, hits))
+        Reverse((score + drift_penalty, hits))
     });
 }
 
@@ -327,8 +325,7 @@ pub fn rank_with_hints(
 ) {
     let custom = crate::db::load_config().aliases;
     let empty = HashSet::new();
-    let mut semantic = crate::semantic::Query::new(query);
-    rank_with_hints_shared(items, query, git_hints, current_branch, &custom, &empty, semantic.as_mut());
+    rank_with_hints_shared(items, query, git_hints, current_branch, &custom, &empty);
 }
 
 pub fn rank(items: &mut [Memory], query: &str) {
@@ -486,11 +483,6 @@ pub fn render_with_options(
     let custom_aliases = crate::db::load_config().aliases;
     let tokens = tokenize_with_aliases(query, &custom_aliases);
     let q_non_empty = !query.trim().is_empty();
-    let mut semantic = if q_non_empty {
-        crate::semantic::Query::new(query)
-    } else {
-        None
-    };
     let mut local_hits = HashMap::with_capacity(local.len());
     for m in &local {
         let (_, q_hits) = score_memory_with_aliases(
@@ -522,7 +514,6 @@ pub fn render_with_options(
         opts.current_branch.as_deref(),
         &custom_aliases,
         &opts.drifted_ids,
-        semantic.as_mut(),
     );
     rank_with_hints_shared(
         &mut global,
@@ -531,11 +522,7 @@ pub fn render_with_options(
         opts.current_branch.as_deref(),
         &custom_aliases,
         &opts.drifted_ids,
-        semantic.as_mut(),
     );
-    if !opts.strict_query {
-        semantic = None;
-    }
 
     if opts.mode == RenderMode::Smart {
         return render_smart(
@@ -549,7 +536,6 @@ pub fn render_with_options(
             cap,
             opts,
             &tokens,
-            semantic.as_mut(),
             out,
         );
     }
@@ -598,14 +584,7 @@ pub fn render_with_options(
                 "inactive"
             } else if already_seen {
                 "seen"
-            } else if opts.strict_query
-                && q_non_empty
-                && q_hits == 0
-                && !is_pinned
-                && !semantic
-                    .as_mut()
-                    .is_some_and(|model| model.memory_score(m) > 0)
-            {
+            } else if opts.strict_query && q_non_empty && q_hits == 0 && !is_pinned {
                 "irrelevant"
             } else {
                 ""
@@ -816,7 +795,6 @@ fn render_smart(
     cap: usize,
     opts: &RenderOptions,
     tokens: &[String],
-    mut semantic: Option<&mut crate::semantic::Query>,
     mut out: ContextPreview,
 ) -> ContextPreview {
     let q_non_empty = !query.trim().is_empty();
@@ -882,13 +860,7 @@ fn render_smart(
                 });
                 continue;
             }
-            let irrelevant = opts.strict_query
-                && q_non_empty
-                && q_hits == 0
-                && !is_pinned
-                && !semantic
-                    .as_mut()
-                    .is_some_and(|model| model.memory_score(&m) > 0);
+            let irrelevant = opts.strict_query && q_non_empty && q_hits == 0 && !is_pinned;
             if irrelevant || included >= limit {
                 out.omitted_count += 1;
                 out.entries.push(ContextPreviewEntry {

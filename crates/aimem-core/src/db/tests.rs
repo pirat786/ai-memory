@@ -141,8 +141,8 @@ fn read_only_dedup_and_compact() {
 }
 
 #[test]
-fn analytics_computes_counts_and_context_budget() {
-    let dir = std::env::temp_dir().join(format!("aimem_analytics_test_{}", Uuid::new_v4()));
+fn context_preview_duplicates_and_bulk_ops() {
+    let dir = std::env::temp_dir().join(format!("aimem_preview_test_{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let db_path = dir.join("memory.db");
 
@@ -155,21 +155,6 @@ fn analytics_computes_counts_and_context_budget() {
         .unwrap();
     db.add_memory("local/app", "arch", "Modular crates", "rust", "antigravity")
         .unwrap();
-
-    let all = db.get_analytics(None, &db_path, 12_000).unwrap();
-    assert_eq!(all.active_count, 3);
-    assert_eq!(all.deleted_count, 0);
-    assert!(all.db_size_bytes > 0);
-    assert_eq!(all.by_kind.len(), 3);
-    assert_eq!(all.top_projects.len(), 2);
-
-    let proj = db
-        .get_analytics(Some("local/app"), &db_path, 12_000)
-        .unwrap();
-    assert_eq!(proj.active_count, 2);
-    assert!(proj.global_context_chars > 0);
-    assert!(proj.project_context_chars > 0);
-    assert_eq!(proj.context_omitted, 0);
 
     let preview = db.build_context_preview("local/app", 12_000).unwrap();
     assert!(preview.rendered.contains("Use SQLite WAL"));

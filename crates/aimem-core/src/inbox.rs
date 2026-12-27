@@ -407,7 +407,7 @@ impl MemoryMirror {
             .filter(|m| filter_meta(m))
             .collect();
 
-        let mut result = (|| {
+        let result = (|| {
             let mut strict: Vec<Memory> = candidates
                 .iter()
                 .filter(|m| {
@@ -486,11 +486,6 @@ impl MemoryMirror {
                 total_terms,
             }
         })();
-        if result.memories.len() < limit {
-            if let Some(mut semantic) = crate::semantic::Query::new(query) {
-                semantic.supplement(&mut result, candidates.iter().copied(), limit);
-            }
-        }
         result
     }
 }

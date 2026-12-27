@@ -1,16 +1,8 @@
 mod add;
-mod assistant;
-mod benchmark;
-mod checks;
-mod code;
-mod daemon;
 mod hook;
 mod mcp;
-mod stats;
-mod tokens;
-use aimem_core::context::{render_with_options, RenderMode, RenderOptions};
-use aimem_core::graph;
 
+use aimem_core::context::{render_with_options, RenderMode, RenderOptions};
 use aimem_core::db::{data_dir, load_config, save_config, Database, Memory, Project, SearchOptions};
 use aimem_core::importer::import_all;
 use aimem_core::inbox::{
@@ -25,13 +17,16 @@ use aimem_core::sync::{authenticate_google, sync_with_drive};
 use aimem_core::text::short_id;
 use clap::{Parser, Subcommand, ValueEnum};
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+const DEFAULT_COMPACT_CHARS: usize = 4500;
+const DEFAULT_SMART_CHARS: usize = 1800;
 
 #[derive(Parser)]
 #[command(
     name = "aimem",
     version,
-    about = "Unified cross-agent AI memory without MCP"
+    about = "Unified cross-agent AI memory (MCP + CLI)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -48,75 +43,9 @@ enum ContextMode {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Count o200k_base tokens in ordinary text (stdin if omitted)
-    Tokens { text: Option<String> },
-    /// Build a compact task context with memory, code and tests
-    Task {
-        query: String,
-        /// Session for linking a briefing to checks (defaults to AIMEM_SESSION_ID)
-        #[arg(long)]
-        session: Option<String>,
-        /// Paired experiment ID. Use distinct sessions for the two arms
-        #[arg(long, conflicts_with = "code_only")]
-        trial: Option<String>,
-        /// Exclude one visible memory by unique ID prefix for the control arm
-        #[arg(long, requires = "trial")]
-        omit_memory: Option<String>,
-        /// Return definitions only, skipping memory, tests, dependencies and git changes
-        #[arg(long, conflicts_with_all = ["full", "base"])]
-        code_only: bool,
-        /// Keep all task sections even for focused lookups
-        #[arg(long)]
-        full: bool,
-        #[arg(long, default_value_t = 3000)]
-        budget: usize,
-        /// Report actual o200k_base count on stderr
-        #[arg(long)]
-        tokens: bool,
-        #[arg(long)]
-        base: Option<String>,
-        /// Emit structured JSON with sections, paths, tokens and timings
-        #[arg(long)]
-        json: bool,
-        /// Detect project from this directory instead of current working directory
-        #[arg(long)]
-        cwd: Option<PathBuf>,
-    },
-    /// Show CLI usage, latency, token and cache telemetry
-    Stats(stats::StatsArgs),
-    /// Run reproducible multi-project retrieval and latency benchmarks
-    Benchmark(Box<benchmark::BenchmarkArgs>),
-    /// Manage the local resident aimem daemon (keeps model, vectors & cache in RAM)
-    Daemon {
-        #[command(subcommand)]
-        action: daemon::Action,
-    },
-    /// Run local checks and inspect recorded outcomes
-    Checks {
-        #[command(subcommand)]
-        action: checks::Action,
-    },
-    /// Report release readiness without deploying
-    Release {
-        #[command(subcommand)]
-        action: checks::Release,
-    },
-    /// Audit facts, link regression tests, or record helpfulness
-    Memory {
-        #[command(subcommand)]
-        action: assistant::Action,
-    },
-    /// Browse local project symbols and call sites (no MCP or Docker)
-    Code {
-        /// Detect project from this directory instead of current working directory
-        #[arg(long)]
-        cwd: Option<PathBuf>,
-        #[command(subcommand)]
-        action: code::Action,
-    },
     /// Print global + current project memory context (for AI agents)
     Context {
-        /// Output mode: compact (default), index (headlines + pinned/prefs), or full (attribution)
+        /// Output mode: compact (default), index (headlines + pinned/prefs), full, or smart
         #[arg(long, value_enum, default_value_t = ContextMode::Compact)]
         mode: ContextMode,
         /// Include per-entry IDs, authors and repeated records in text output (alias for --mode full)
@@ -137,49 +66,28 @@ enum Commands {
         /// Filter by tag substring
         #[arg(long)]
         tag: Option<String>,
-        /// Analyze symbols and calls locally with the built-in Tree-sitter parser or Git
-        #[arg(long)]
-        code: bool,
-        /// Local sibling checkout name or owner/name for cross-project queries
-        #[arg(long, requires = "code")]
-        repo: Option<String>,
         #[arg(long)]
         project: Option<String>,
         /// Detect project from this directory instead of current working directory
         #[arg(long)]
         cwd: Option<PathBuf>,
-        /// Entries per section (30 normally, 5 with --code, 0 for code alone)
+        /// Entries per section (default 30)
         #[arg(long)]
         limit: Option<usize>,
         #[arg(long)]
         max_chars: Option<usize>,
-        /// Token ceiling for text (default 1300 in compact mode)
-        #[arg(long = "budget", alias = "max-tokens", conflicts_with = "json")]
-        token_budget: Option<usize>,
-        /// Report actual o200k_base count on stderr
-        #[arg(long)]
-        tokens: bool,
-        /// Use smart priority-compressed context (Core/Additional, default budget 500 tokens)
+        /// Use smart priority-compressed context (Core/Additional)
         #[arg(long, conflicts_with = "full")]
         smart: bool,
-        /// Emit only memories not yet delivered in this session
-        #[arg(long)]
-        delta: bool,
-        /// Session identifier for --delta (defaults to AIMEM_SESSION_ID or "default")
-        #[arg(long)]
-        session: Option<String>,
-        /// Clear stored --delta state for this session/project before rendering
-        #[arg(long)]
-        reset_session: bool,
         #[arg(long)]
         json: bool,
     },
     /// Add a new memory entry
     Add(add::AddArgs),
-    /// Full-text search across memories (FTS5 with OR relaxation and LIKE fallback)
+    /// Full-text search across memories (FTS5 with stemming, OR relaxation, typo tolerance, and LIKE fallback)
     Search {
         query: String,
-        #[arg(long,value_enum,conflicts_with_all=["full","brief"])]
+        #[arg(long, value_enum, conflicts_with_all = ["full", "brief"])]
         mode: Option<ContextMode>,
         #[arg(long)]
         project_only: bool,
@@ -297,19 +205,9 @@ enum Commands {
         #[arg(long)]
         rm: Option<String>,
     },
-    /// Run local stdio MCP server (shares core/daemon logic with CLI)
+    /// Run local stdio MCP server for AI memory
     Mcp,
-    /// Save, list, claim, or complete unfinished task handoffs shared across agents
-    Handoff {
-        #[command(subcommand)]
-        action: HandoffAction,
-    },
-    /// Track files already read in the current agent session
-    Session {
-        #[command(subcommand)]
-        action: SessionAction,
-    },
-    /// Headless CLI-only setup: install binary to PATH, init DB, and configure agent rules/hooks/MCP
+    /// Headless setup: install binary to PATH, init DB, and configure agent rules/hooks/MCP
     Setup {
         #[arg(long)]
         all_rules: bool,
@@ -328,7 +226,7 @@ enum Commands {
     /// Import existing memories from ~/.claude and project folders
     Import {
         #[arg(long)]
-        projects_dir: Option<std::path::PathBuf>,
+        projects_dir: Option<PathBuf>,
     },
     /// Scrub deleted payloads, retaining sync markers older than N days
     Gc {
@@ -345,9 +243,9 @@ enum Commands {
         #[command(subcommand)]
         action: InboxAction,
     },
-    /// Check binary path, DB access, inbox, rules, and agent permissions
+    /// Check binary path, DB access, inbox, rules, hooks, and MCP configs
     Doctor {
-        /// Automatically install/update global rules, hooks, permissions, and PATH
+        /// Automatically install/update global rules, hooks, permissions, MCP configs, and PATH
         #[arg(long)]
         fix: bool,
     },
@@ -384,74 +282,32 @@ enum InboxAction {
     Import,
 }
 
-#[derive(Subcommand)]
-enum HandoffAction {
-    /// Save a task with optional source evidence, decisions, attempts and test IDs
-    Save {
-        title: String,
-        #[arg(long, default_value = "")]
-        summary: String,
-        #[arg(long, default_value = "")]
-        next_steps: String,
-        #[arg(long)]
-        files: Vec<String>,
-        /// Track a function independently of unrelated edits to its file (path#symbol)
-        #[arg(long)]
-        symbols: Vec<String>,
-        #[arg(long = "fact")]
-        facts: Vec<String>,
-        #[arg(long = "decision")]
-        decisions: Vec<String>,
-        #[arg(long = "attempt")]
-        attempts: Vec<String>,
-        #[arg(long = "test")]
-        tests: Vec<String>,
-        #[arg(long, default_value = "cli")]
-        agent: String,
-    },
-    /// List open/claimed (or all) handoffs for the current project
-    List {
-        #[arg(long)]
-        all: bool,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Compare saved evidence to this working copy without claiming the task
-    Inspect { id: String },
-    /// Claim one open handoff and show source changes and conflicts
-    Claim {
-        id: String,
-        #[arg(long, default_value = "cli")]
-        agent: String,
-    },
-    /// Complete a claimed handoff with the same agent identity used to claim it
-    Done {
-        id: String,
-        #[arg(long, default_value = "cli")]
-        agent: String,
-    },
+pub(crate) struct ContextParams {
+    pub query: String,
+    pub mode: String,
+    pub kind: Option<String>,
+    pub tag: Option<String>,
+    pub max_chars: Option<usize>,
+    pub limit: Option<usize>,
+    pub project: Option<String>,
+    pub cwd: Option<PathBuf>,
+    pub strict: bool,
+    pub no_git_hints: bool,
+    pub json: bool,
 }
 
-#[derive(Subcommand)]
-enum SessionAction {
-    /// List files marked read in this session
-    Reads {
-        #[arg(long)]
-        session: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Mark files as already read in this session
-    MarkRead {
-        files: Vec<String>,
-        #[arg(long)]
-        session: Option<String>,
-    },
-    /// Clear recorded read files for this session
-    Reset {
-        #[arg(long)]
-        session: Option<String>,
-    },
+pub(crate) struct SearchParams {
+    pub query: String,
+    pub project_only: bool,
+    pub project: Option<String>,
+    pub cwd: Option<PathBuf>,
+    pub kind: Option<String>,
+    pub tag: Option<String>,
+    pub include_inactive: bool,
+    pub brief: bool,
+    pub full: bool,
+    pub limit: usize,
+    pub json: bool,
 }
 
 fn default_cli_bin_dir() -> PathBuf {
@@ -460,7 +316,11 @@ fn default_cli_bin_dir() -> PathBuf {
         if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
             return PathBuf::from(local_app_data).join("ai-memory").join("bin");
         }
-        home_dir().join("AppData").join("Local").join("ai-memory").join("bin")
+        home_dir()
+            .join("AppData")
+            .join("Local")
+            .join("ai-memory")
+            .join("bin")
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -470,7 +330,7 @@ fn default_cli_bin_dir() -> PathBuf {
 
 pub(crate) enum ReadStore {
     Db(Database),
-    Mirror(MemoryMirror, std::path::PathBuf),
+    Mirror(MemoryMirror, PathBuf),
 }
 
 impl ReadStore {
@@ -502,24 +362,16 @@ impl ReadStore {
         }
     }
 
-    pub(crate) fn list_memories(&self, project_id: Option<&str>, limit: usize) -> Result<Vec<Memory>, String> {
+    pub(crate) fn list_memories(
+        &self,
+        project_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Memory>, String> {
         match self {
             Self::Db(db) => db
                 .list_memories(project_id, limit)
                 .map_err(|e| e.to_string()),
             Self::Mirror(m, _) => Ok(m.list_memories(project_id, limit)),
-        }
-    }
-
-    pub(crate) fn drifted_memory_ids(
-        &self,
-        project_id: &str,
-    ) -> Result<std::collections::HashSet<String>, String> {
-        match self {
-            Self::Db(db) => db
-                .drifted_memory_ids(project_id)
-                .map_err(|e| e.to_string()),
-            Self::Mirror(_, _) => Ok(std::collections::HashSet::new()),
         }
     }
 
@@ -550,35 +402,12 @@ impl ReadStore {
         }
     }
 
-    fn task_memories(&self, query: &str, id: &str, limit: usize) -> Result<aimem_core::db::SearchResult, String> {
-        match self {
-            Self::Db(db) => db.task_memories(query, id, limit).map_err(|e| e.to_string()),
-            Self::Mirror(m, _) => {
-                let opts = SearchOptions { include_inactive: true, ..Default::default() };
-                let mut result = m.search_memories_with_options(query, Some(id), limit, &opts);
-                result.filter_briefing(query);
-                Ok(result)
-            }
-        }
-    }
-
     pub(crate) fn source_label(&self) -> String {
         match self {
             Self::Db(_) => data_dir().display().to_string(),
             Self::Mirror(_, dir) => format!("mirror ({})", dir.join(MIRROR_FILENAME).display()),
         }
     }
-}
-
-pub(crate) fn resolve_session_key(explicit: Option<String>, fallback: &str) -> String {
-    explicit
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            std::env::var("AIMEM_SESSION_ID")
-                .ok()
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| fallback.to_string())
 }
 
 pub(crate) fn resolve_inbox_dir(explicit: Option<PathBuf>) -> aimem_core::db::Result<Option<PathBuf>> {
@@ -635,7 +464,7 @@ pub(crate) fn load_context_memories(
     Ok((proj, global, local, cfg))
 }
 
-fn configured_inbox_dir() -> Option<std::path::PathBuf> {
+fn configured_inbox_dir() -> Option<PathBuf> {
     resolve_inbox_dir(None).ok().flatten()
 }
 
@@ -655,10 +484,6 @@ pub(crate) fn open_read_store() -> Result<ReadStore, String> {
 
     if let Some(dir) = configured_inbox_dir() {
         if let Ok(mirror) = load_mirror(&dir) {
-            aimem_core::telemetry::record_cache(
-                aimem_core::telemetry::CacheKind::MirrorFallback,
-                true,
-            );
             eprintln!("Using read-only mirror ({})", mirror.exported_at);
             return Ok(ReadStore::Mirror(mirror, dir));
         }
@@ -675,7 +500,7 @@ pub(crate) fn open_read_store() -> Result<ReadStore, String> {
 pub(crate) fn refresh_mirror_if_configured(db: &Database) {
     if let Some(dir) = configured_inbox_dir() {
         if let Err(error) = export_mirror(db, &dir) {
-            eprintln!("Mirror refresh failed: {error}")
+            eprintln!("Mirror refresh failed: {error}");
         }
     }
 }
@@ -706,7 +531,7 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-fn count_pending_inbox_files(dir: &std::path::Path) -> usize {
+fn count_pending_inbox_files(dir: &Path) -> usize {
     std::fs::read_dir(dir)
         .ok()
         .map(|entries| {
@@ -722,282 +547,61 @@ fn count_pending_inbox_files(dir: &std::path::Path) -> usize {
         .unwrap_or(0)
 }
 
-fn main() {
-    // Unoptimized clap derives exceed the default Windows main-thread stack.
-    #[cfg(all(windows, debug_assertions))]
-    std::thread::Builder::new()
-        .stack_size(8 * 1024 * 1024)
-        .spawn(run_cli)
-        .unwrap()
-        .join()
-        .unwrap();
-    #[cfg(not(all(windows, debug_assertions)))]
-    run_cli();
-}
-
-fn command_telemetry_meta(cmd: &Commands) -> (&'static str, String, Option<String>, bool) {
-    match cmd {
-        Commands::Tokens { text } => (
-            "tokens",
-            text.clone().unwrap_or_default(),
-            None,
-            true,
-        ),
-        Commands::Task { query, .. } => ("task", query.clone(), None, true),
-        Commands::Stats(_) => ("stats", String::new(), None, false),
-        Commands::Benchmark(_) => ("benchmark", String::new(), None, false),
-        Commands::Mcp => ("mcp", String::new(), None, false),
-        Commands::Handoff { .. } => ("handoff", String::new(), None, false),
-        Commands::Session { .. } => ("session", String::new(), None, false),
-        Commands::Daemon { .. } => ("daemon", String::new(), None, false),
-        Commands::Checks { action } => match action {
-            checks::Action::Detect { .. } => ("checks.detect", String::new(), None, true),
-            checks::Action::Run { .. } => ("checks.run", String::new(), None, true),
-            checks::Action::Diagnose { .. } => ("checks.diagnose", String::new(), None, true),
-            checks::Action::Diff { .. } => ("checks.diff", String::new(), None, true),
-            checks::Action::History { .. } => ("checks.history", String::new(), None, true),
-            checks::Action::Regressions { .. } => ("checks.regressions", String::new(), None, true),
-            checks::Action::Failures => ("checks.failures", String::new(), None, true),
-        },
-        Commands::Release { .. } => ("release.readiness", String::new(), None, true),
-        Commands::Memory { action } => match action {
-            assistant::Action::Audit { .. } => ("memory.audit", String::new(), None, true),
-            assistant::Action::Verify { .. } => ("memory.verify", String::new(), None, true),
-            assistant::Action::Conflicts { .. } => ("memory.conflicts", String::new(), None, true),
-            assistant::Action::Consolidate { .. } => ("memory.consolidate", String::new(), None, true),
-            assistant::Action::History { id, .. } => ("memory.history", id.clone(), None, true),
-            assistant::Action::Bind { id, .. } => ("memory.bind", id.clone(), None, true),
-            assistant::Action::Suggest { .. } => ("memory.suggest", String::new(), None, true),
-            assistant::Action::LinkTest { .. } => ("memory.link-test", String::new(), None, true),
-            assistant::Action::Feedback { .. } => ("memory.feedback", String::new(), None, true),
-            assistant::Action::Utility => ("memory.utility", String::new(), None, true),
-            assistant::Action::Stats => ("memory.stats", String::new(), None, true),
-        },
-        Commands::Code { action, .. } => {
-            let (name, input) = match action {
-                code::Action::Index { .. } => ("code.index", String::new()),
-                code::Action::Tree { .. } => ("code.tree", String::new()),
-                code::Action::Brief { target, .. } => ("code.brief", target.clone()),
-                code::Action::DiffImpact { .. } => ("code.diff-impact", String::new()),
-                code::Action::Show { symbol, .. } => ("code.show", symbol.clone()),
-                code::Action::Find(q) => ("code.find", q.symbol.clone()),
-                code::Action::Callers(q) => ("code.callers", q.symbol.clone()),
-                code::Action::Callees(q) => ("code.callees", q.symbol.clone()),
-                code::Action::Impact { symbol, .. } => ("code.impact", symbol.clone()),
-                code::Action::Trace { symbol, .. } => ("code.trace", symbol.clone()),
-                code::Action::Architecture { .. } => ("code.architecture", String::new()),
-                code::Action::Explain { file, .. } => ("code.explain", file.clone()),
-                code::Action::Dependencies { target, .. } => ("code.dependencies", target.clone()),
-                code::Action::Tests { symbol, .. } => {
-                    ("code.tests", symbol.clone().unwrap_or_default())
-                }
-                code::Action::BrokenRefs(_) => ("code.broken-refs", String::new()),
-                code::Action::Duplicates(_) => ("code.duplicates", String::new()),
-                code::Action::Hotspots(_) => ("code.hotspots", String::new()),
-                code::Action::Unused(_) => ("code.unused", String::new()),
-                code::Action::Status => ("code.status", String::new()),
-                code::Action::Verify => ("code.verify", String::new()),
-                code::Action::Storage => ("code.storage", String::new()),
-                code::Action::Outline { .. } => ("code.outline", String::new()),
-                code::Action::Search { patterns, .. } => ("code.search", patterns.join(" | ")),
-                code::Action::Slice { specs, .. } => ("code.slice", specs.join(", ")),
-                code::Action::Pack { target, .. } => ("code.pack", target.clone()),
-                code::Action::CheckDiff { .. } => ("code.check_diff", String::new()),
-                code::Action::Clear { .. } => ("code.clear", String::new()),
-            };
-            (name, input, None, true)
-        }
-        Commands::Context { query, project, .. } => {
-            ("context", query.clone(), project.clone(), true)
-        }
-        Commands::Add(args) => ("add", args.content.clone().unwrap_or_default(), args.project.clone(), true),
-        Commands::Search { query, project, .. } => {
-            ("search", query.clone(), project.clone(), true)
-        }
-        Commands::Show { id, .. } => ("show", id.clone(), None, true),
-        Commands::List { project, .. } => ("list", String::new(), project.clone(), true),
-        Commands::Edit { id, .. } => ("edit", id.clone(), None, true),
-        Commands::Resolve { id } => ("resolve", id.clone(), None, true),
-        Commands::Archive { id } => ("archive", id.clone(), None, true),
-        Commands::Rm { id } => ("rm", id.clone(), None, true),
-        Commands::Merge { target_id, .. } => ("merge", target_id.clone(), None, true),
-        Commands::Consolidate { project, .. } => {
-            ("consolidate", String::new(), project.clone(), true)
-        }
-        Commands::ProjectSummary { project, .. } => {
-            ("project-summary", String::new(), project.clone(), true)
-        }
-        Commands::Hook { platform, .. } => {
-            let name = match platform {
-                hook::HookPlatform::Claude => "hook.claude",
-                hook::HookPlatform::Gemini => "hook.gemini",
-                hook::HookPlatform::Cursor => "hook.cursor",
-                hook::HookPlatform::Codex => "hook.codex",
-            };
-            (name, String::new(), None, true)
-        }
-        Commands::Auth { .. } => ("auth", String::new(), None, false),
-        Commands::Sync => ("sync", String::new(), None, true),
-        Commands::Alias { .. } => ("alias", String::new(), None, true),
-        Commands::Setup { .. } => ("setup", String::new(), None, false),
-        Commands::InstallRules { .. } => ("install-rules", String::new(), None, false),
-        Commands::Import { .. } => ("import", String::new(), None, true),
-        Commands::Gc { .. } => ("gc", String::new(), None, true),
-        Commands::Compact { .. } => ("compact", String::new(), None, true),
-        Commands::Inbox { .. } => ("inbox", String::new(), None, true),
-        Commands::Doctor { .. } => ("doctor", String::new(), None, false),
-        Commands::Health => ("health", String::new(), None, true),
-        Commands::Backup => ("backup", String::new(), None, true),
-        Commands::Link { .. } => ("link", String::new(), None, true),
-        Commands::Unlink { .. } => ("unlink", String::new(), None, true),
-        Commands::Status { .. } => ("status", String::new(), None, true),
+fn context_mode_str(mode: ContextMode) -> &'static str {
+    match mode {
+        ContextMode::Compact => "compact",
+        ContextMode::Index => "index",
+        ContextMode::Full => "full",
+        ContextMode::Smart => "smart",
     }
 }
 
-fn run_cli() {
-    let cli = Cli::parse();
-    let (cmd_name, input_text, explicit_project, should_record) =
-        command_telemetry_meta(&cli.command);
-    aimem_core::telemetry::reset_cache_counters();
-    stats::begin_run(cmd_name, &input_text, explicit_project, should_record);
-    let started = std::time::Instant::now();
-    match run(cli.command) {
-        Ok(()) => {
-            stats::finish_run(0, started.elapsed().as_millis() as u64);
-        }
-        Err(err) => {
-            stats::finish_run(1, started.elapsed().as_millis() as u64);
-            eprintln!("Error: {err}");
-            std::process::exit(1);
-        }
-    }
-}
-
-pub(crate) fn render_context(req: daemon::ContextRequest) -> Result<daemon::CapturedOutput, String> {
-    let daemon::ContextRequest {
-        mode: mode_name,
-        full,
-        smart,
-        delta,
-        session,
-        reset_session,
-        query,
-        strict,
-        no_git_hints,
-        kind,
-        tag,
-        code,
-        repo,
-        project,
-        cwd,
-        limit,
-        max_chars,
-        token_budget,
-        tokens: show_tokens,
-        json,
-    } = req;
-    if token_budget == Some(0) {
-        return Err("Expected a positive token budget".into());
-    }
-    let is_smart = smart || mode_name == "smart";
-    let compact = mode_name == "compact" && !full && !is_smart;
-    let ceiling = token_budget.or_else(|| {
-        if is_smart && max_chars.is_none() {
-            Some(tokens::SMART_CONTEXT)
-        } else if compact && max_chars.is_none() {
-            Some(tokens::DEFAULT_CONTEXT)
-        } else {
-            None
-        }
-    });
-    let need_tok = ceiling.is_some() || show_tokens;
-    let tokenizer = (need_tok && !tokens::is_loaded())
-        .then(|| std::thread::spawn(tiktoken_rs::o200k_base_singleton));
-    let limit = limit.unwrap_or(if code { 5 } else { 30 });
+pub(crate) fn render_context_text(params: ContextParams) -> Result<String, String> {
     let store = open_read_store()?;
-    let detected = detect_project(cwd.as_deref());
-    let pid = project.unwrap_or_else(|| detected.id.clone());
-    let session_key = resolve_session_key(session, "default");
-    if reset_session {
-        let _ = aimem_core::telemetry::reset_session(&session_key, Some(&pid));
-    }
-    let exclude_seen = if delta {
-        aimem_core::telemetry::session_seen_map(&session_key, &pid)
-    } else {
-        std::collections::HashMap::new()
-    };
+    let detected = detect_project(params.cwd.as_deref());
+    let pid = params.project.unwrap_or_else(|| detected.id.clone());
+    let limit = params.limit.unwrap_or(30);
     let (proj, global, local, cfg) = load_context_memories(&store, &detected, &pid, limit > 0)?;
-    let mut budget = max_chars.unwrap_or(cfg.context_max_chars);
-    if code && max_chars.is_none() {
-        budget = budget.min(3600);
-    }
-    if budget == 0 {
-        budget = usize::MAX;
-    }
-    let mut locations = String::new();
-    if code {
-        if query.trim().is_empty() {
-            return Err("--code requires a non-empty --query".into());
-        }
-        if pid != detected.id && repo.is_none() {
-            return Err("Specify --repo when using --code outside the selected project".into());
-        }
-        locations = graph::lookup(&detected.root_path, &detected.id, repo.as_deref(), &query)?;
-        let cap = if limit == 0 {
-            budget.saturating_sub(128)
-        } else {
-            budget / 2
-        }
-        .min(2400);
-        if locations.chars().count() > cap {
-            locations = locations.chars().take(cap).collect();
-            if let Some(end) = locations.rfind('\n') {
-                locations.truncate(end + 1);
-            }
-        }
-    }
-    let (current_branch, git_hints) = if no_git_hints || local.is_empty() {
+    let render_mode = match params.mode.as_str() {
+        "index" => RenderMode::Index,
+        "full" => RenderMode::Full,
+        "smart" => RenderMode::Smart,
+        _ => RenderMode::Compact,
+    };
+    let budget = match params.max_chars {
+        Some(0) => usize::MAX,
+        Some(n) => n,
+        None => match render_mode {
+            RenderMode::Smart => DEFAULT_SMART_CHARS,
+            RenderMode::Compact => cfg.context_max_chars.min(DEFAULT_COMPACT_CHARS),
+            RenderMode::Index | RenderMode::Full => cfg.context_max_chars,
+        },
+    };
+    let (current_branch, git_hints) = if params.no_git_hints || local.is_empty() {
         (None, Vec::new())
     } else {
         git_context_hints(&detected.root_path)
     };
-    let render_mode = if full {
-        RenderMode::Full
-    } else if is_smart {
-        RenderMode::Smart
-    } else {
-        match mode_name.as_str() {
-            "index" => RenderMode::Index,
-            "full" => RenderMode::Full,
-            "smart" => RenderMode::Smart,
-            _ => RenderMode::Compact,
-        }
-    };
     let render_opts = RenderOptions {
         mode: render_mode,
-        strict_query: strict,
+        strict_query: params.strict,
         git_hints,
         current_branch,
-        kind_filter: kind,
-        tag_filter: tag,
-        exclude_seen,
-        deduplicate_semantic: !full,
-        drifted_ids: store.drifted_memory_ids(&pid).unwrap_or_default(),
+        kind_filter: params.kind,
+        tag_filter: params.tag,
+        deduplicate_semantic: render_mode != RenderMode::Full,
         conflict_ids: store.conflicting_memory_ids(&pid).unwrap_or_default(),
+        ..Default::default()
     };
-    if let Some(worker) = tokenizer {
-        worker.join().map_err(|_| "Tokenizer failed")?;
-        tokens::mark_loaded();
-    }
-    let mut stderr = String::new();
-    if json {
+
+    if params.json {
         let preview = render_with_options(
             &proj,
             global.clone(),
             local.clone(),
-            &query,
+            &params.query,
             limit,
-            budget.saturating_sub(locations.chars().count()),
+            budget,
             &render_opts,
         );
         let included_ids: std::collections::HashSet<&str> = preview
@@ -1016,8 +620,7 @@ pub(crate) fn render_context(req: daemon::ContextRequest) -> Result<daemon::Capt
             .filter(|m| included_ids.contains(m.id.as_str()))
             .map(compact_memory_json)
             .collect();
-        let rendered_count = preview.entries.iter().filter(|e| !e.omitted).count();
-        let mut out = serde_json::json!({
+        let out = serde_json::json!({
             "project": { "id": proj.id, "name": proj.name, "summary": proj.summary },
             "global": global_out,
             "memories": local_out,
@@ -1025,132 +628,47 @@ pub(crate) fn render_context(req: daemon::ContextRequest) -> Result<daemon::Capt
             "omitted_count": preview.omitted_count,
             "query_hits": preview.query_hits
         });
-        if code {
-            out["code"] = locations.into();
-        }
-        if delta && !preview.delivered_ids.is_empty() {
-            let _ = aimem_core::telemetry::record_session_delivered(
-                &session_key,
-                &pid,
-                &preview.delivered_ids,
-            );
-        }
-        let stdout = format!("{out}\n");
-        if show_tokens {
-            stderr = format!("o200k_base: {} tokens\n", tokens::count(&stdout));
-        }
-        return Ok(daemon::CapturedOutput {
-            stdout,
-            stderr,
-            result_count: Some(if query.trim().is_empty() {
-                rendered_count
-            } else {
-                preview.query_hits
-            }),
-            project_id: Some(pid),
-            tokens_exact: tokens::is_loaded(),
-        });
+        return Ok(format!("{out}\n"));
     }
+
     let preview = render_with_options(
         &proj,
         global,
         local,
-        &query,
+        &params.query,
         limit,
-        budget.saturating_sub(locations.chars().count()),
+        budget,
         &render_opts,
     );
-    let rendered_count = preview.entries.iter().filter(|e| !e.omitted).count();
-    let result_count = if query.trim().is_empty() {
-        rendered_count
-    } else {
-        preview.query_hits
-    };
-    if delta && preview.delivered_ids.is_empty() && locations.is_empty() {
-        let stdout = "[No context changes since last check in this session.]\n".to_string();
-        if show_tokens {
-            stderr = format!("o200k_base: {} tokens\n", tokens::count(&stdout));
-        }
-        return Ok(daemon::CapturedOutput {
-            stdout,
-            stderr,
-            result_count: Some(0),
-            project_id: Some(pid),
-            tokens_exact: tokens::is_loaded(),
-        });
-    }
-    let mut notice = String::new();
+    let mut out = preview.rendered;
     if preview.omitted_count > 0 || preview.truncated_count > 0 {
-        notice = format!(
+        out.push_str(&format!(
             "\n[{} omitted, {} truncated. Refine with --query.]\n",
             preview.omitted_count, preview.truncated_count
-        );
+        ));
     }
-    if !query.trim().is_empty() && preview.query_hits == 0 {
-        notice.push_str("[No direct matches. Try aimem search.]\n");
+    if !params.query.trim().is_empty() && preview.query_hits == 0 {
+        out.push_str("[No direct matches. Try aimem search.]\n");
     }
-    let stdout = match ceiling {
-        Some(limit) if is_smart => tokens::context_smart(&preview, &locations, &notice, limit),
-        Some(limit) => tokens::context(&preview, &locations, &notice, limit),
-        None => format!("{}{locations}{notice}", preview.rendered),
-    };
-    if delta && !preview.delivered_ids.is_empty() {
-        let actually_sent: Vec<(String, String)> = preview
-            .delivered_ids
-            .iter()
-            .filter(|(id, _)| {
-                let sid = short_id(id);
-                stdout.contains(&format!("#{sid}]")) || stdout.contains(&format!("id: {sid}"))
-            })
-            .cloned()
-            .collect();
-        let _ = aimem_core::telemetry::record_session_delivered(&session_key, &pid, &actually_sent);
-    }
-    if show_tokens {
-        stderr = format!("o200k_base: {} tokens\n", tokens::count(&stdout));
-    }
-    Ok(daemon::CapturedOutput {
-        stdout,
-        stderr,
-        result_count: Some(result_count),
-        project_id: Some(pid),
-        tokens_exact: tokens::is_loaded(),
-    })
+    Ok(out)
 }
 
-pub(crate) fn render_search(req: daemon::SearchRequest) -> Result<daemon::CapturedOutput, String> {
-    let daemon::SearchRequest {
-        query,
-        mode: mode_name,
-        project_only,
-        project,
-        cwd,
-        kind,
-        tag,
-        include_inactive,
-        brief,
-        full,
-        limit,
-        json,
-    } = req;
+pub(crate) fn render_search_text(params: SearchParams) -> Result<String, String> {
     let store = open_read_store()?;
-    let brief = brief || mode_name.as_deref() == Some("index");
-    let full = full || mode_name.as_deref() == Some("full");
-    let pid = if let Some(p) = project {
+    let pid = if let Some(p) = params.project {
         Some(p)
-    } else if project_only {
-        Some(detect_project(cwd.as_deref()).id)
+    } else if params.project_only {
+        Some(detect_project(params.cwd.as_deref()).id)
     } else {
         None
     };
     let opts = SearchOptions {
-        include_inactive,
-        kind: kind.clone(),
-        tag: tag.clone(),
+        include_inactive: params.include_inactive,
+        kind: params.kind.clone(),
+        tag: params.tag.clone(),
     };
-    let res = store.search_memories_with_options(&query, pid.as_deref(), limit, &opts)?;
-    let count = res.memories.len();
-    let stdout = if json {
+    let res = store.search_memories_with_options(&params.query, pid.as_deref(), params.limit, &opts)?;
+    if params.json {
         let items: Vec<_> = res.memories.iter().map(compact_memory_json).collect();
         let payload = serde_json::json!({
             "relaxed": res.relaxed,
@@ -1158,11 +676,14 @@ pub(crate) fn render_search(req: daemon::SearchRequest) -> Result<daemon::Captur
             "total_terms": res.total_terms,
             "items": items
         });
-        format!("{}\n", serde_json::to_string(&payload).unwrap())
-    } else if res.memories.is_empty() {
-        let mut out = format!("No matches for \"{query}\".\n");
+        return Ok(format!("{}\n", serde_json::to_string(&payload).unwrap()));
+    }
+    if res.memories.is_empty() {
+        let mut out = format!("No matches for \"{}\".\n", params.query);
         if pid.is_some() {
-            if let Ok(global_res) = store.search_memories_with_options(&query, None, 5, &opts) {
+            if let Ok(global_res) =
+                store.search_memories_with_options(&params.query, None, 5, &opts)
+            {
                 if !global_res.memories.is_empty() {
                     out.push_str(&format!(
                         "Hint: {} matches exist across other projects — retry without --project-only.\n",
@@ -1171,14 +692,14 @@ pub(crate) fn render_search(req: daemon::SearchRequest) -> Result<daemon::Captur
                 }
             }
         }
-        if !include_inactive {
+        if !params.include_inactive {
             let inc_opts = SearchOptions {
                 include_inactive: true,
-                kind,
-                tag,
+                kind: params.kind,
+                tag: params.tag,
             };
             if let Ok(inc_res) =
-                store.search_memories_with_options(&query, pid.as_deref(), 5, &inc_opts)
+                store.search_memories_with_options(&params.query, pid.as_deref(), 5, &inc_opts)
             {
                 if !inc_res.memories.is_empty() {
                     out.push_str(&format!(
@@ -1188,156 +709,150 @@ pub(crate) fn render_search(req: daemon::SearchRequest) -> Result<daemon::Captur
                 }
             }
         }
-        out
-    } else {
-        let mut out = String::new();
-        if res.relaxed {
-            out.push_str(&format!(
-                "[relaxed: matched {}/{} terms]\n",
-                res.matched_terms, res.total_terms
-            ));
-        }
-        for m in res.memories {
-            let tags_part = if m.tags.trim().is_empty() {
-                String::new()
-            } else {
-                format!(" [{}]", m.tags.trim())
-            };
-            if brief {
-                let first_line: String = m
-                    .content
-                    .lines()
-                    .find(|l| !l.trim().is_empty())
-                    .unwrap_or(&m.content)
-                    .trim()
-                    .chars()
-                    .take(100)
-                    .collect();
-                out.push_str(&format!(
-                    "[{}#{}] ({}){} — {}\n",
-                    m.kind,
-                    short_id(&m.id),
-                    m.project_id,
-                    tags_part,
-                    first_line
-                ));
-            } else if full {
-                out.push_str(&format!(
-                    "[{}#{}] ({}){} — {}\n",
-                    m.kind,
-                    short_id(&m.id),
-                    m.project_id,
-                    tags_part,
-                    m.content
-                ));
-            } else {
-                let snip = aimem_core::text::truncate_chars(&m.content, 260);
-                out.push_str(&format!(
-                    "[{}#{}] ({}){} — {}\n",
-                    m.kind,
-                    short_id(&m.id),
-                    m.project_id,
-                    tags_part,
-                    snip
-                ));
-            }
-        }
-        out
+        return Ok(out);
+    }
+
+    let mut out = String::new();
+    if res.relaxed {
+        out.push_str(&format!(
+            "[relaxed: matched {}/{} terms]\n",
+            res.matched_terms, res.total_terms
+        ));
+    }
+    for m in res.memories {
+        let tags_part = if m.tags.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", m.tags.trim())
+        };
+        let text = if params.brief {
+            m.content
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or(&m.content)
+                .trim()
+                .chars()
+                .take(100)
+                .collect()
+        } else if params.full {
+            m.content
+        } else {
+            aimem_core::text::truncate_chars(&m.content, 260)
+        };
+        out.push_str(&format!(
+            "[{}#{}] ({}){} — {}\n",
+            m.kind,
+            short_id(&m.id),
+            m.project_id,
+            tags_part,
+            text
+        ));
+    }
+    Ok(out)
+}
+
+pub(crate) fn render_show_text(id: &str, json: bool) -> Result<String, String> {
+    let db = Database::open_read_only_default().map_err(|e| e.to_string())?;
+    let Some(m) = db.get_memory_by_prefix(id).map_err(|e| e.to_string())? else {
+        return Err(format!("Not found: {id}"));
     };
-    Ok(daemon::CapturedOutput {
-        stdout,
-        stderr: String::new(),
-        result_count: Some(count),
-        project_id: pid,
-        tokens_exact: false,
-    })
+    if json {
+        return Ok(format!("{}\n", serde_json::to_string(&m).unwrap()));
+    }
+    Ok(format!(
+        "ID:      {}\nProject: {}\nKind:    {}\nTags:    {}\nAgent:   {}\nUpdated: {}\n\n{}\n",
+        m.id,
+        m.project_id,
+        m.kind,
+        if m.tags.is_empty() { "-" } else { &m.tags },
+        m.source_agent,
+        m.updated_at,
+        m.content
+    ))
 }
 
-fn context_mode_str(mode: ContextMode) -> &'static str {
-    match mode {
-        ContextMode::Compact => "compact",
-        ContextMode::Index => "index",
-        ContextMode::Full => "full",
-        ContextMode::Smart => "smart",
+pub(crate) fn render_list_text(
+    projects: bool,
+    project: Option<String>,
+    cwd: Option<PathBuf>,
+    limit: usize,
+) -> Result<String, String> {
+    let store = open_read_store()?;
+    let mut out = String::new();
+    if projects {
+        for (p, count) in store.list_projects_with_counts()? {
+            out.push_str(&format!("{} — {} ({count} memories)\n", p.id, p.name));
+        }
+        return Ok(out);
+    }
+    let pid = project.unwrap_or_else(|| detect_project(cwd.as_deref()).id);
+    for m in store.list_memories(Some(&pid), limit)? {
+        out.push_str(&format!("[{}#{}] — {}\n", m.kind, short_id(&m.id), m.content));
+    }
+    Ok(out)
+}
+
+pub(crate) fn run_edit_direct(
+    id: &str,
+    content: Option<&str>,
+    kind: Option<&str>,
+    tags: Option<&str>,
+) -> Result<String, String> {
+    if content.is_none() && kind.is_none() && tags.is_none() {
+        return Err(
+            "Provide at least one of --content, --stdin, --content-file, --kind, or --tags."
+                .to_string(),
+        );
+    }
+    let db = Database::open_default().map_err(|e| e.to_string())?;
+    match db
+        .update_memory_by_prefix(id, kind, content, tags)
+        .map_err(|e| e.to_string())?
+    {
+        Some(m) => {
+            refresh_mirror_if_configured(&db);
+            Ok(format!("Updated [{}] {} — {}", m.kind, short_id(&m.id), m.content))
+        }
+        None => Ok(format!("Not found: {id}")),
     }
 }
 
-fn run_handoff_cmd(action: HandoffAction) -> Result<(), String> {
-    let proj = detect_project(None);
-    match action {
-        HandoffAction::Save {
-            title, summary, next_steps, files, agent, symbols, facts, decisions, attempts, tests,
-        } => {
-            let notes = aimem_core::telemetry::HandoffNotes {
-                symbols, facts, decisions, attempts, tests,
-            };
-            let h = aimem_core::telemetry::save_verified_handoff(
-                &proj, &title, &summary, &next_steps, &files, &agent, notes,
-            )?;
-            println!("{}", serde_json::to_string(&h).unwrap());
+pub(crate) fn run_resolve_direct(id: &str, tag: &str, verb: &str) -> Result<String, String> {
+    let db = Database::open_default().map_err(|e| e.to_string())?;
+    match db.append_tag_by_prefix(id, tag).map_err(|e| e.to_string())? {
+        Some(m) => {
+            refresh_mirror_if_configured(&db);
+            Ok(format!("{verb} [{}#{}] (tags: {})", m.kind, short_id(&m.id), m.tags))
         }
-        HandoffAction::List { all, json } => {
-            let list = aimem_core::telemetry::list_handoffs(&proj.id, all)
-                .map_err(|e| e.to_string())?;
-            if json {
-                println!("{}", serde_json::to_string(&list).unwrap());
-            } else if list.is_empty() {
-                println!("No pending handoffs.");
-            } else {
-                for h in list {
-                    println!(
-                        "[{}#{}] {} (from={} claimed={})",
-                        h.status, h.id, h.title, h.from_agent, h.claimed_by
-                    );
-                }
-            }
-        }
-        HandoffAction::Inspect { id } => {
-            let report = aimem_core::telemetry::inspect_handoff(&proj, &id)?;
-            println!("{}", serde_json::to_string(&report).unwrap());
-        }
-        HandoffAction::Claim { id, agent } => {
-            let report = aimem_core::telemetry::claim_handoff(&proj, &id, &agent)?;
-            println!("{}", serde_json::to_string(&report).unwrap());
-        }
-        HandoffAction::Done { id, agent } => {
-            let h = aimem_core::telemetry::complete_handoff(&proj, &id, &agent)?;
-            println!("Completed {}", h.id);
-        }
+        None => Ok(format!("Not found: {id}")),
     }
-    Ok(())
 }
 
-fn run_session_cmd(action: SessionAction) -> Result<(), String> {
-    let proj = detect_project(None);
-    let scope = code::read_scope(&proj);
-    match action {
-        SessionAction::Reads { session, json } => {
-            let key = resolve_session_key(session, "default");
-            let map = aimem_core::telemetry::session_read_files(&key, &scope);
-            if json {
-                println!("{}", serde_json::json!({ "session": key, "files": map }));
-            } else if map.is_empty() {
-                println!("No files recorded as read for session '{key}'.");
-            } else {
-                for f in map.keys() {
-                    println!("{f}");
-                }
-            }
+pub(crate) fn run_rm_direct(id: &str) -> Result<String, String> {
+    let db = Database::open_default().map_err(|e| e.to_string())?;
+    match db
+        .soft_delete_memory_by_prefix(id)
+        .map_err(|e| e.to_string())?
+    {
+        Some(full_id) => {
+            refresh_mirror_if_configured(&db);
+            Ok(format!("Deleted {full_id}"))
         }
-        SessionAction::MarkRead { files, session } => {
-            let key = resolve_session_key(session, "default");
-            code::mark_files_read(&proj, &key, &files)?;
-            println!("Marked {} file(s) as read for session '{key}'.", files.len());
-        }
-        SessionAction::Reset { session } => {
-            let key = resolve_session_key(session, "default");
-            let n = aimem_core::telemetry::reset_session_reads(&key, Some(&scope))
-                .map_err(|e| e.to_string())?;
-            println!("Cleared {n} read file record(s) for session '{key}'.");
-        }
+        None => Ok(format!("Not found: {id}")),
     }
-    Ok(())
+}
+
+pub(crate) fn run_sync_text() -> Result<String, String> {
+    let mut db = Database::open_default().map_err(|e| e.to_string())?;
+    let mut cfg = load_config();
+    let report = sync_with_drive(&mut db, &mut cfg).map_err(|e| e.to_string())?;
+    Ok(format!(
+        "Synced at {}: +{} added, ~{} updated, {} total memories uploaded.",
+        report.synced_at,
+        report.merged.memories_added,
+        report.merged.memories_updated,
+        report.uploaded_memories
+    ))
 }
 
 fn run_inbox_cmd(action: InboxAction) -> Result<(), String> {
@@ -1387,13 +902,10 @@ fn run_inbox_cmd(action: InboxAction) -> Result<(), String> {
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| "not configured".into())
             );
-            println!(
-                "AIMEM_INBOX_DIR:    {}",
-                env_dir.as_deref().unwrap_or("not set")
-            );
+            println!("AIMEM_INBOX_DIR:    {}", env_dir.as_deref().unwrap_or("not set"));
             println!("Allow all projects: {}", settings.allow_all_projects);
             println!("Allowed projects:   {}", settings.projects.len());
-            let active_dir = env_dir.map(std::path::PathBuf::from).or(settings.directory);
+            let active_dir = env_dir.map(PathBuf::from).or(settings.directory);
             let pending = active_dir
                 .as_deref()
                 .map(count_pending_inbox_files)
@@ -1462,12 +974,19 @@ fn run_setup_cmd(all_rules: bool, no_mcp: bool) -> Result<(), String> {
     if !no_mcp {
         let mcps = install_mcp_configs_selective(all_rules).map_err(|e| e.to_string())?;
         println!("Configured {} MCP server config files.", mcps.len());
+        for p in mcps {
+            println!("  - {}", p.display());
+        }
     }
     println!("Done. Open a new shell and run `aimem doctor` or `aimem status`.");
     Ok(())
 }
 
-fn run_consolidate_cmd(project: Option<String>, cwd: Option<PathBuf>, json: bool) -> Result<(), String> {
+fn run_consolidate_cmd(
+    project: Option<String>,
+    cwd: Option<PathBuf>,
+    json: bool,
+) -> Result<(), String> {
     let db = Database::open_read_only_default().map_err(|e| e.to_string())?;
     let pid = project.unwrap_or_else(|| detect_project(cwd.as_deref()).id);
     let cfg = load_config();
@@ -1492,7 +1011,11 @@ fn run_consolidate_cmd(project: Option<String>, cwd: Option<PathBuf>, json: bool
         }
         println!("  Near-duplicate clusters (0.40..0.72): {}", packet.near_clusters.len());
         for c in &packet.near_clusters {
-            let ids: Vec<_> = c.items.iter().map(|i| format!("{}({})", i.id, i.kind)).collect();
+            let ids: Vec<_> = c
+                .items
+                .iter()
+                .map(|i| format!("{}({})", i.id, i.kind))
+                .collect();
             println!("    [sim={:.2}] {}", c.similarity, ids.join(", "));
         }
         println!("  Oversized (>700 chars): {}", packet.oversized.len());
@@ -1504,18 +1027,6 @@ fn run_consolidate_cmd(project: Option<String>, cwd: Option<PathBuf>, json: bool
             println!("    [{}#{}] {}", i.kind, i.id, i.snippet);
         }
         println!("  Inactive/superseded items: {}", packet.inactive_items.len());
-        println!(
-            "  Stale code links (deleted/renamed symbols/files): {}",
-            packet.stale_code_links.len()
-        );
-        for l in &packet.stale_code_links {
-            println!(
-                "    [#{}] missing {}:{}",
-                short_id(&l.memory_id),
-                l.target_kind,
-                l.target_key
-            );
-        }
         println!(
             "\nActions: merge duplicates via 'aimem merge <target> <src...>', resolve fixed bugs via 'aimem resolve <id>', replace outdated facts via 'aimem add --supersedes <id>', set summary via 'aimem project-summary --set \"...\"'."
         );
@@ -1533,8 +1044,7 @@ fn run_status_cmd(cwd: Option<PathBuf>) -> Result<(), String> {
         .map(|m| format_bytes(m.len()))
         .unwrap_or_else(|_| "via mirror".into());
     let inbox = InboxSettings::load().ok();
-    let inbox_dir = configured_inbox_dir();
-    let inbox_summary = match inbox_dir {
+    let inbox_summary = match configured_inbox_dir() {
         Some(ref dir) => {
             let pending = count_pending_inbox_files(dir);
             let allow_all = inbox.as_ref().is_some_and(|s| s.allow_all_projects);
@@ -1551,7 +1061,7 @@ fn run_status_cmd(cwd: Option<PathBuf>) -> Result<(), String> {
     println!("Database size:    {db_size}");
     println!("Current project:  {} ({})", detected.name, detected.id);
     println!("Projects:         {}", projects.len());
-    println!("Active memories:  {}", active_memories);
+    println!("Active memories:  {active_memories}");
     println!("Inbox:            {inbox_summary}");
     println!("Google connected: {}", cfg.google_refresh_token.is_some());
     println!(
@@ -1561,69 +1071,88 @@ fn run_status_cmd(cwd: Option<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
+fn run_doctor(fix: bool) {
+    if fix {
+        match install_global_rules_selective(false) {
+            Ok(paths) => println!("[FIX ] updated {} agent rule/hook config(s)", paths.len()),
+            Err(e) => println!("[WARN] install rules failed: {e}"),
+        }
+        match install_mcp_configs_selective(false) {
+            Ok(paths) => println!("[FIX ] updated {} MCP config(s)", paths.len()),
+            Err(e) => println!("[WARN] install MCP configs failed: {e}"),
+        }
+        let updated_path = aimem_core::rules::ensure_aimem_in_path();
+        println!(
+            "[FIX ] aimem PATH {}",
+            if updated_path { "updated" } else { "already ok" }
+        );
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        let exe_str = exe.display().to_string();
+        let in_target = exe_str.contains(r"\target\") || exe_str.contains("/target/");
+        let tag = if in_target { "WARN" } else { "OK  " };
+        println!(
+            "[{tag}] binary: {exe_str}{}",
+            if in_target {
+                " (in target/; copy to stable bin)"
+            } else {
+                ""
+            }
+        );
+    }
+
+    let db_path = data_dir().join("memory.db");
+    match Database::open_read_only(&db_path) {
+        Ok(db) => {
+            let size = std::fs::metadata(&db_path)
+                .map(|m| format_bytes(m.len()))
+                .unwrap_or_default();
+            let count = db.count_memories().unwrap_or(0);
+            println!("[OK  ] db read: {} ({size}, {count} active)", db_path.display());
+        }
+        Err(e) => println!("[FAIL] db read: {} ({e})", db_path.display()),
+    }
+    match Database::open_default() {
+        Ok(_) => println!("[OK  ] db write: accessible"),
+        Err(e) => println!("[WARN] db write: {e}"),
+    }
+
+    let home = home_dir();
+    let rule_files = [
+        ("Claude", home.join(".claude").join("CLAUDE.md")),
+        ("Antigravity AGENTS", home.join(".gemini").join("antigravity").join("AGENTS.md")),
+        ("Gemini", home.join(".gemini").join("GEMINI.md")),
+        ("Codex", home.join(".codex").join("AGENTS.md")),
+        ("Cursor", home.join(".cursor").join("rules").join("aimem.mdc")),
+    ];
+    for (name, path) in rule_files {
+        let has_block = std::fs::read_to_string(&path)
+            .map(|c| c.contains("<!-- AI-MEMORY-START -->"))
+            .unwrap_or(false);
+        println!("[{}] rule {name}: {}", if has_block { "OK  " } else { "WARN" }, path.display());
+    }
+
+    let mcp_checks = [
+        ("Antigravity MCP", home.join(".gemini").join("config").join("mcp_config.json"), "\"aimem\""),
+        ("Cursor MCP", home.join(".cursor").join("mcp.json"), "\"aimem\""),
+        ("Claude MCP", home.join(".claude.json"), "\"aimem\""),
+        ("Codex MCP", home.join(".codex").join("config.toml"), "[mcp_servers.aimem]"),
+    ];
+    for (name, path, marker) in mcp_checks {
+        if !path.exists() {
+            continue;
+        }
+        let ok = std::fs::read_to_string(&path)
+            .map(|c| c.contains(marker))
+            .unwrap_or(false);
+        println!("[{}] {name}: {}", if ok { "OK  " } else { "WARN" }, path.display());
+    }
+}
+
 fn run(cmd: Commands) -> Result<(), String> {
     match cmd {
         Commands::Mcp => mcp::serve()?,
-        Commands::Handoff { action } => run_handoff_cmd(action)?,
-        Commands::Session { action } => run_session_cmd(action)?,
-        Commands::Daemon { action } => daemon::run(action)?,
-        Commands::Stats(args) => stats::run(args)?,
-        Commands::Benchmark(args) => benchmark::run(*args)?,
-        Commands::Checks { action } => checks::run(action)?,
-        Commands::Release { action } => checks::readiness(action)?,
-        Commands::Memory { action } => assistant::memory(action)?,
-        Commands::Tokens { text } => {
-            let input = match text {
-                Some(value) => value,
-                None => {
-                    let mut value = String::new();
-                    std::io::stdin()
-                        .read_to_string(&mut value)
-                        .map_err(|e| e.to_string())?;
-                    value
-                }
-            };
-            println!("{}", tokens::count(&input));
-        }
-        Commands::Task {
-            session, trial, omit_memory,
-            code_only,
-            full,
-            query,
-            budget,
-            base,
-            tokens,
-            json,
-            cwd,
-        } => {
-            let abs_cwd = cwd.or_else(|| std::env::current_dir().ok());
-            let req = daemon::TaskRequest {
-                session: session.or_else(|| std::env::var("AIMEM_SESSION_ID").ok()),
-                trial, omit_memory,
-                track: !aimem_core::telemetry::is_disabled(),
-                code_only,
-                full,
-                query,
-                budget,
-                base,
-                tokens,
-                json,
-                cwd: abs_cwd,
-            };
-            if let Some(res) = daemon::try_call(daemon::DaemonOp::Task(req.clone())) {
-                return res;
-            }
-            assistant::task(&req)?
-        }
-        Commands::Code { cwd, action } => {
-            let abs_cwd = cwd.or_else(|| std::env::current_dir().ok());
-            if let Some(op) = action.daemon_op(abs_cwd.clone()) {
-                if let Some(res) = daemon::try_call(op) {
-                    return res;
-                }
-            }
-            code::run(action, abs_cwd.as_deref()).map_err(|e| e.to_string())?
-        }
         Commands::Context {
             mode,
             full,
@@ -1632,47 +1161,34 @@ fn run(cmd: Commands) -> Result<(), String> {
             no_git_hints,
             kind,
             tag,
-            code,
-            repo,
             project,
             cwd,
             limit,
             max_chars,
-            token_budget,
-            tokens,
             smart,
-            delta,
-            session,
-            reset_session,
             json,
         } => {
-            let abs_cwd = cwd.or_else(|| std::env::current_dir().ok());
-            let req = daemon::ContextRequest {
-                mode: context_mode_str(mode).to_string(),
-                full,
-                smart,
-                delta,
-                session,
-                reset_session,
+            let eff_mode = if full {
+                "full"
+            } else if smart {
+                "smart"
+            } else {
+                context_mode_str(mode)
+            };
+            let out = render_context_text(ContextParams {
                 query,
-                strict,
-                no_git_hints,
+                mode: eff_mode.to_string(),
                 kind,
                 tag,
-                code,
-                repo,
-                project,
-                cwd: abs_cwd,
-                limit,
                 max_chars,
-                token_budget,
-                tokens,
+                limit,
+                project,
+                cwd,
+                strict,
+                no_git_hints,
                 json,
-            };
-            if let Some(res) = daemon::try_call(daemon::DaemonOp::Context(req.clone())) {
-                return res;
-            }
-            render_context(req)?.emit();
+            })?;
+            print!("{out}");
         }
         Commands::Add(args) => add::run(args).map_err(|err| err.to_string())?,
         Commands::Search {
@@ -1689,62 +1205,29 @@ fn run(cmd: Commands) -> Result<(), String> {
             limit,
             json,
         } => {
-            let abs_cwd = cwd.or_else(|| std::env::current_dir().ok());
-            let req = daemon::SearchRequest {
+            let mode_s = mode.map(context_mode_str);
+            let out = render_search_text(SearchParams {
                 query,
-                mode: mode.map(|m| context_mode_str(m).to_string()),
                 project_only,
                 project,
-                cwd: abs_cwd,
+                cwd,
                 kind,
                 tag,
                 include_inactive,
-                brief,
-                full,
+                brief: brief || mode_s == Some("index"),
+                full: full || mode_s == Some("full"),
                 limit,
                 json,
-            };
-            if let Some(res) = daemon::try_call(daemon::DaemonOp::Search(req.clone())) {
-                return res;
-            }
-            render_search(req)?.emit();
+            })?;
+            print!("{out}");
         }
-        Commands::Show { id, json } => {
-            let db = Database::open_read_only_default().map_err(|e| e.to_string())?;
-            let Some(m) = db.get_memory_by_prefix(&id).map_err(|e| e.to_string())? else {
-                return Err(format!("Not found: {id}"));
-            };
-            if json {
-                println!("{}", serde_json::to_string(&m).unwrap());
-            } else {
-                println!("ID:      {}", m.id);
-                println!("Project: {}", m.project_id);
-                println!("Kind:    {}", m.kind);
-                println!("Tags:    {}", if m.tags.is_empty() { "-" } else { &m.tags });
-                println!("Agent:   {}", m.source_agent);
-                println!("Updated: {}", m.updated_at);
-                println!("\n{}", m.content);
-            }
-        }
+        Commands::Show { id, json } => print!("{}", render_show_text(&id, json)?),
         Commands::List {
             projects,
             project,
             cwd,
             limit,
-        } => {
-            let store = open_read_store()?;
-            if projects {
-                for (p, count) in store.list_projects_with_counts()? {
-                    println!("{} — {} ({count} memories)", p.id, p.name);
-                }
-                return Ok(());
-            }
-            let pid = project.unwrap_or_else(|| detect_project(cwd.as_deref()).id);
-            let items = store.list_memories(Some(&pid), limit)?;
-            for m in items {
-                println!("[{}#{}] — {}", m.kind, short_id(&m.id), m.content);
-            }
-        }
+        } => print!("{}", render_list_text(projects, project, cwd, limit)?),
         Commands::Edit {
             id,
             content,
@@ -1758,48 +1241,23 @@ fn run(cmd: Commands) -> Result<(), String> {
                 Some(s.trim().to_string())
             } else if stdin {
                 let mut buf = String::new();
-                std::io::stdin().read_to_string(&mut buf).map_err(|e| e.to_string())?;
+                std::io::stdin()
+                    .read_to_string(&mut buf)
+                    .map_err(|e| e.to_string())?;
                 Some(buf.trim().to_string())
             } else {
                 content
             };
-            if resolved_content.is_none() && kind.is_none() && tags.is_none() {
-                return Err(
-                    "Provide at least one of --content, --stdin, --content-file, --kind, or --tags."
-                        .to_string(),
-                );
-            }
-            let db = Database::open_default().map_err(|e| e.to_string())?;
-            match db
-                .update_memory_by_prefix(
-                    &id,
-                    kind.as_deref(),
-                    resolved_content.as_deref(),
-                    tags.as_deref(),
-                )
-                .map_err(|e| e.to_string())?
-            {
-                Some(m) => {
-                    refresh_mirror_if_configured(&db);
-                    println!("Updated [{}] {} — {}", m.kind, short_id(&m.id), m.content);
-                }
-                None => println!("Not found: {id}"),
-            }
+            println!(
+                "{}",
+                run_edit_direct(&id, resolved_content.as_deref(), kind.as_deref(), tags.as_deref())?
+            );
         }
-        cmd @ (Commands::Resolve { .. } | Commands::Archive { .. }) => {
-            let (id, tag, verb) = match cmd {
-                Commands::Resolve { id } => (id, "status:resolved", "Resolved"),
-                Commands::Archive { id } => (id, "status:archived", "Archived"),
-                _ => unreachable!(),
-            };
-            let db = Database::open_default().map_err(|e| e.to_string())?;
-            match db.append_tag_by_prefix(&id, tag).map_err(|e| e.to_string())? {
-                Some(m) => {
-                    refresh_mirror_if_configured(&db);
-                    println!("{verb} [{}#{}] (tags: {})", m.kind, short_id(&m.id), m.tags);
-                }
-                None => println!("Not found: {id}"),
-            }
+        Commands::Resolve { id } => {
+            println!("{}", run_resolve_direct(&id, "status:resolved", "Resolved")?);
+        }
+        Commands::Archive { id } => {
+            println!("{}", run_resolve_direct(&id, "status:archived", "Archived")?);
         }
         Commands::Merge {
             target_id,
@@ -1833,7 +1291,6 @@ fn run(cmd: Commands) -> Result<(), String> {
         Commands::ProjectSummary { set, project, cwd } => {
             let detected = detect_project(cwd.as_deref());
             let pid = project.unwrap_or_else(|| detected.id.clone());
-            stats::set_project(&pid);
             if let Some(summary) = set {
                 let db = Database::open_default().map_err(|e| e.to_string())?;
                 if pid != "global" {
@@ -1852,22 +1309,8 @@ fn run(cmd: Commands) -> Result<(), String> {
                 }
             }
         }
-        Commands::Hook { platform, cwd } => {
-            hook::run(platform, cwd.as_deref());
-        }
-        Commands::Rm { id } => {
-            let db = Database::open_default().map_err(|e| e.to_string())?;
-            match db
-                .soft_delete_memory_by_prefix(&id)
-                .map_err(|e| e.to_string())?
-            {
-                Some(full_id) => {
-                    refresh_mirror_if_configured(&db);
-                    println!("Deleted {full_id}");
-                }
-                None => println!("Not found: {id}"),
-            }
-        }
+        Commands::Hook { platform, cwd } => hook::run(platform, cwd.as_deref()),
+        Commands::Rm { id } => println!("{}", run_rm_direct(&id)?),
         Commands::Auth {
             client_id,
             client_secret,
@@ -1883,18 +1326,7 @@ fn run(cmd: Commands) -> Result<(), String> {
             authenticate_google(&mut cfg).map_err(|e| e.to_string())?;
             println!("Google Drive authenticated successfully.");
         }
-        Commands::Sync => {
-            let mut db = Database::open_default().map_err(|e| e.to_string())?;
-            let mut cfg = load_config();
-            let report = sync_with_drive(&mut db, &mut cfg).map_err(|e| e.to_string())?;
-            println!(
-                "Synced at {}: +{} added, ~{} updated, {} total memories uploaded.",
-                report.synced_at,
-                report.merged.memories_added,
-                report.merged.memories_updated,
-                report.uploaded_memories
-            );
-        }
+        Commands::Sync => println!("{}", run_sync_text()?),
         Commands::Alias { set, rm } => {
             let mut cfg = load_config();
             if let Some(pair) = set {
@@ -1977,9 +1409,7 @@ fn run(cmd: Commands) -> Result<(), String> {
             );
         }
         Commands::Inbox { action } => run_inbox_cmd(action)?,
-        Commands::Doctor { fix } => {
-            run_doctor(fix);
-        }
+        Commands::Doctor { fix } => run_doctor(fix),
         Commands::Health => {
             let db = Database::open_read_only_default().map_err(|e| e.to_string())?;
             println!(
@@ -1989,10 +1419,7 @@ fn run(cmd: Commands) -> Result<(), String> {
         }
         Commands::Backup => {
             let db = Database::open_read_only_default().map_err(|e| e.to_string())?;
-            println!(
-                "{}",
-                db.backup("manual").map_err(|e| e.to_string())?.display()
-            );
+            println!("{}", db.backup("manual").map_err(|e| e.to_string())?.display());
         }
         Commands::Link {
             source,
@@ -2033,207 +1460,22 @@ fn run(cmd: Commands) -> Result<(), String> {
     Ok(())
 }
 
-fn run_doctor(fix: bool) {
-    if fix {
-        match install_global_rules_selective(false) {
-            Ok(paths) => println!("[FIX ] updated {} agent rule/hook config(s)", paths.len()),
-            Err(e) => println!("[WARN] install rules failed: {e}"),
-        }
-        let updated_path = aimem_core::rules::ensure_aimem_in_path();
-        println!(
-            "[FIX ] aimem PATH {}",
-            if updated_path { "updated" } else { "already ok" }
-        );
+fn run_cli() {
+    let cli = Cli::parse();
+    if let Err(err) = run(cli.command) {
+        eprintln!("Error: {err}");
+        std::process::exit(1);
     }
+}
 
-    if let Ok(exe) = std::env::current_exe() {
-        let exe_str = exe.display().to_string();
-        let in_target = exe_str.contains(r"\target\") || exe_str.contains("/target/");
-        let tag = if in_target { "WARN" } else { "OK  " };
-        println!(
-            "[{tag}] binary: {exe_str}{}",
-            if in_target {
-                " (in target/; copy to stable bin)"
-            } else {
-                ""
-            }
-        );
-    }
-
-    let db_path = data_dir().join("memory.db");
-    match Database::open_read_only(&db_path) {
-        Ok(db) => {
-            let size = std::fs::metadata(&db_path)
-                .map(|m| format_bytes(m.len()))
-                .unwrap_or_default();
-            let count = db.count_memories().unwrap_or(0);
-            println!(
-                "[OK  ] db read: {} ({size}, {count} active)",
-                db_path.display()
-            );
-        }
-        Err(e) => println!("[FAIL] db read: {} ({e})", db_path.display()),
-    }
-    match Database::open_default() {
-        Ok(_) => println!("[OK  ] db write: accessible"),
-        Err(e) => println!("[WARN] db write: {e}"),
-    }
-
-    let env_inbox = std::env::var("AIMEM_INBOX_DIR")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    let settings = InboxSettings::load().ok();
-    let inbox_dir = env_inbox
-        .as_ref()
-        .map(std::path::PathBuf::from)
-        .or_else(|| settings.as_ref().and_then(|s| s.directory.clone()));
-    match inbox_dir {
-        Some(dir) => {
-            let exists = dir.is_dir();
-            let pending = count_pending_inbox_files(&dir);
-            let allow_all = settings.as_ref().is_some_and(|s| s.allow_all_projects);
-            let proj_cnt = settings.as_ref().map(|s| s.projects.len()).unwrap_or(0);
-            let mirror_ok = dir.join(MIRROR_FILENAME).is_file();
-            let tag = if exists && env_inbox.is_some() && mirror_ok {
-                "OK  "
-            } else {
-                "WARN"
-            };
-            println!(
-                "[{tag}] inbox: {} (exists={exists}, env_set={}, allow_all={allow_all}, projects={proj_cnt}, mirror={mirror_ok}, pending={pending})",
-                dir.display(),
-                env_inbox.is_some()
-            );
-        }
-        None => println!("[WARN] inbox: not configured (no AIMEM_INBOX_DIR or inbox.json)"),
-    }
-
-    let home = home_dir();
-    let rule_files = [
-        ("Claude", home.join(".claude").join("CLAUDE.md")),
-        (
-            "Antigravity AGENTS",
-            home.join(".gemini").join("antigravity").join("AGENTS.md"),
-        ),
-        ("Gemini", home.join(".gemini").join("GEMINI.md")),
-        ("Codex", home.join(".codex").join("AGENTS.md")),
-        (
-            "Cursor",
-            home.join(".cursor").join("rules").join("aimem.mdc"),
-        ),
-    ];
-    for (name, path) in rule_files {
-        let has_block = std::fs::read_to_string(&path)
-            .map(|c| c.contains("<!-- AI-MEMORY-START -->"))
-            .unwrap_or(false);
-        let tag = if has_block { "OK  " } else { "WARN" };
-        println!("[{tag}] rule {name}: {}", path.display());
-    }
-
-    let claude_settings = home.join(".claude").join("settings.json");
-    let (has_perm, has_deprecated_perm, has_hook) = std::fs::read_to_string(&claude_settings)
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .map(|v| {
-            let arr = v["permissions"]["allow"].as_array();
-            let modern = arr.is_some_and(|a| a.iter().any(|x| x.as_str() == Some("Bash(aimem *)")));
-            let legacy = arr.is_some_and(|a| a.iter().any(|x| x.as_str() == Some("Bash(aimem:*)")));
-            let hook = v["hooks"]["SessionStart"].as_array().is_some_and(|a| {
-                serde_json::to_string(a)
-                    .is_ok_and(|s| s.contains("aimem hook claude") || s.contains("aimem context"))
-            });
-            (modern, legacy, hook)
-        })
-        .unwrap_or((false, false, false));
-    let tag = if has_perm && has_hook { "OK  " } else { "WARN" };
-    println!(
-        "[{tag}] claude settings: allow_aimem={has_perm}{} session_start_hook={has_hook}",
-        if has_deprecated_perm {
-            " (deprecated Bash(aimem:*) found; run aimem install-rules)"
-        } else {
-            ""
-        }
-    );
-
-    let gemini_settings = home.join(".gemini").join("settings.json");
-    let gemini_ok = std::fs::read_to_string(&gemini_settings)
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .is_some_and(|v| {
-            v["hooksConfig"]["enabled"] == true
-                && serde_json::to_string(&v["hooks"]).is_ok_and(|s| s.contains("aimem hook gemini"))
-        });
-    println!(
-        "[{}] gemini hooks: {}",
-        if gemini_ok { "OK  " } else { "WARN" },
-        gemini_settings.display()
-    );
-
-    let cursor_hooks = home.join(".cursor").join("hooks.json");
-    let cursor_ok = std::fs::read_to_string(&cursor_hooks)
-        .ok()
-        .is_some_and(|s| s.contains("aimem hook cursor"));
-    println!(
-        "[{}] cursor hooks: {}",
-        if cursor_ok { "OK  " } else { "WARN" },
-        cursor_hooks.display()
-    );
-
-    let codex_rules = home.join(".codex").join("rules").join("default.rules");
-    let codex_ok = std::fs::read_to_string(&codex_rules)
-        .ok()
-        .is_some_and(|s| s.contains(r#"prefix_rule(pattern=["aimem"]"#));
-    println!(
-        "[{}] codex rules: {}",
-        if codex_ok { "OK  " } else { "WARN" },
-        codex_rules.display()
-    );
-
-    let detected = detect_project(None);
-    if detected.id != "global" && detected.root_path.is_dir() {
-        match graph::status(&detected.id) {
-            Ok(Some(st)) => {
-                let st = match graph::verify(&detected.root_path, &detected.id) {
-                    Ok(state) if state.fresh => st,
-                    Ok(state) if !fix => {
-                        println!(
-                            "[WARN] code graph stale ({} changed, {} skipped)",
-                            state.changed.len(),
-                            state.skipped
-                        );
-                        return;
-                    }
-                    Ok(_) => match graph::index(&detected.root_path, &detected.id, false) {
-                        Ok(report) if report.stats.skipped == 0 => report.stats,
-                        Ok(report) => {
-                            println!("[WARN] incomplete graph: {} skipped", report.stats.skipped);
-                            return;
-                        }
-                        Err(error) => {
-                            println!("[WARN] index failed: {error}");
-                            return;
-                        }
-                    },
-                    Err(error) => {
-                        println!("[WARN] verification failed: {error}");
-                        return;
-                    }
-                };
-                println!(
-                    "[OK  ] code graph: {} ({} files, {} symbols, {} calls)",
-                    detected.id, st.files, st.symbols, st.calls
-                );
-            }
-            Ok(None) => match graph::index(&detected.root_path, &detected.id, false) {
-                Ok(report) => println!(
-                    "[OK  ] code graph: auto-built {} ({} files, {} symbols, {} calls)",
-                    detected.id, report.stats.files, report.stats.symbols, report.stats.calls
-                ),
-                Err(e) => println!("[WARN] code graph auto-build failed: {e}"),
-            },
-            Err(e) => println!("[WARN] code graph: {e}"),
-        }
-    } else {
-        println!("[INFO] code graph: not in a local project folder");
-    }
+fn main() {
+    #[cfg(all(windows, debug_assertions))]
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(run_cli)
+        .unwrap()
+        .join()
+        .unwrap();
+    #[cfg(not(all(windows, debug_assertions)))]
+    run_cli();
 }

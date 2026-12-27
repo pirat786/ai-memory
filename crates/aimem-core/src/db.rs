@@ -84,30 +84,6 @@ pub struct CompactReport {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct CategoryStat {
-    pub key: String,
-    pub count: usize,
-    pub chars: usize,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct MemoryAnalytics {
-    pub active_count: usize,
-    pub deleted_count: usize,
-    pub total_chars: usize,
-    pub db_size_bytes: u64,
-    pub context_limit_chars: usize,
-    pub used_chars: usize,
-    pub saved_chars: usize,
-    pub global_context_chars: usize,
-    pub project_context_chars: usize,
-    pub context_omitted: usize,
-    pub by_kind: Vec<CategoryStat>,
-    pub by_agent: Vec<CategoryStat>,
-    pub top_projects: Vec<CategoryStat>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ContextPreviewEntry {
     pub id: String,
     pub project_id: String,
@@ -157,14 +133,11 @@ pub struct DuplicateGroup {
 
 mod config;
 pub use config::*;
-mod analytics;
-mod links;
 mod maintenance;
 pub(crate) mod search;
 mod snapshot;
-pub use links::{extract_code_refs, LinkSyncReport, MemoryLink};
 pub use maintenance::{ConsolidationPacket, Health};
-pub use search::{content_tokens, jaccard_similarity, SearchOptions, SearchResult};
+pub use search::{content_tokens, extract_code_refs, jaccard_similarity, SearchOptions, SearchResult};
 
 pub struct Database {
     conn: Connection,
@@ -614,23 +587,6 @@ impl Database {
         Ok(out)
     }
 
-    pub fn drifted_memory_ids(&self, project_id: &str) -> Result<std::collections::HashSet<String>> {
-        let mut out = std::collections::HashSet::new();
-        if project_id == "global" || !Self::has_table(&self.conn, "memory_links") {
-            return Ok(out);
-        }
-        let mut stmt = self.conn.prepare(
-            "SELECT DISTINCT l.memory_id
-             FROM memory_links l
-             JOIN memories m ON m.id = l.memory_id
-             WHERE l.project_id = ?1 AND m.deleted_at IS NULL AND l.status = 'drifted'",
-        )?;
-        for row in stmt.query_map([project_id], |r| r.get::<_, String>(0))? {
-            out.insert(row?);
-        }
-        Ok(out)
-    }
-
     pub(crate) fn has_table(conn: &Connection, name: &str) -> bool {
         conn.query_row(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1",
@@ -643,24 +599,45 @@ impl Database {
         .is_some()
     }
 
-    pub(crate) fn upsert_memory_vec(&self, memory_id: &str, content: &str, tags: &str) {
-        if !Self::has_table(&self.conn, "memory_vecs") {
-            return;
-        }
-        let Some(mut enc) = crate::semantic::Encoder::new() else {
-            return;
-        };
-        let text = if tags.trim().is_empty() {
-            content.to_string()
+    pub fn build_context_preview(
+        &self,
+        project_id: &str,
+        max_chars: usize,
+    ) -> Result<ContextPreview> {
+        self.context_for_query(project_id, max_chars, "")
+    }
+
+    pub fn context_for_query(
+        &self,
+        project_id: &str,
+        max_chars: usize,
+        query: &str,
+    ) -> Result<ContextPreview> {
+        let proj = self.get_project(project_id)?.unwrap_or(Project {
+            id: project_id.into(),
+            name: project_id.into(),
+            git_remote: None,
+            summary: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        });
+        let global = self.list_memories(Some("global"), i64::MAX as usize)?;
+        let mut local = if project_id == "global" || project_id == "all" {
+            Vec::new()
         } else {
-            format!("{content} {tags}")
+            self.list_memories(Some(project_id), i64::MAX as usize)?
         };
-        if let Some(blob) = enc.encode_quantized(&text) {
-            let _ = self.conn.execute(
-                "INSERT OR REPLACE INTO memory_vecs (memory_id, model_fp, vec) VALUES (?1, ?2, ?3)",
-                params![memory_id, enc.fingerprint(), blob],
-            );
+        for source in load_config().sources_for(project_id) {
+            local.extend(self.list_memories(Some(&source), i64::MAX as usize)?);
         }
+        local.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        let opts = crate::context::RenderOptions {
+            conflict_ids: self.conflicting_memory_ids(project_id).unwrap_or_default(),
+            ..Default::default()
+        };
+        Ok(crate::context::render_with_options(
+            &proj, global, local, query, 30, max_chars, &opts,
+        ))
     }
 
     pub fn add_entry_dedup(&self, entry: &InboxEntry) -> Result<(Memory, bool)> {
@@ -678,9 +655,6 @@ impl Database {
             row_to_memory,
         )?;
         tx.commit()?;
-        if inserted {
-            self.upsert_memory_vec(&memory.id, &memory.content, &memory.tags);
-        }
         Ok((memory, inserted))
     }
 
@@ -735,9 +709,6 @@ impl Database {
             }
         }
         tx.commit()?;
-        if created {
-            self.upsert_memory_vec(&memory.id, &memory.content, &memory.tags);
-        }
         Ok((memory, created, superseded_ids))
     }
 
@@ -831,11 +802,7 @@ impl Database {
         if affected == 0 {
             return Ok(None);
         }
-        let updated = self.get_memory(id)?;
-        if let Some(ref mem) = updated {
-            self.upsert_memory_vec(&mem.id, &mem.content, &mem.tags);
-        }
-        Ok(updated)
+        self.get_memory(id)
     }
 
     pub fn soft_delete_memory(&self, id: &str) -> Result<bool> {

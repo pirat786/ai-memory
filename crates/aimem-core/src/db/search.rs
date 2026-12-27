@@ -71,27 +71,135 @@ pub(crate) fn matches_filters(m: &Memory, opts: &SearchOptions) -> bool {
     true
 }
 
-impl Database {
-    fn load_memory_vecs(&self, model_fp: &str) -> HashMap<String, Vec<u8>> {
-        let mut out = HashMap::new();
-        if !Self::has_table(&self.conn, "memory_vecs") {
-            return out;
+const CODE_EXTS: &[&str] = &[
+    ".rs", ".ts", ".tsx", ".js", ".jsx", ".py", ".go", ".vue", ".cs", ".java", ".cpp", ".c",
+    ".h", ".sql", ".svelte", ".rb", ".php", ".kt", ".swift",
+];
+
+fn is_code_file_token(tok: &str) -> bool {
+    let lower = tok.to_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("github.com/")
+        || lower.starts_with("gitlab.com/")
+    {
+        return false;
+    }
+    let has_ext = CODE_EXTS.iter().any(|ext| lower.ends_with(ext));
+    let has_slash = (tok.contains('/') || tok.contains('\\')) && tok.len() >= 4;
+    has_ext || (has_slash && tok.contains('.'))
+}
+
+fn is_symbol_ident(tok: &str) -> bool {
+    if tok.len() < 4 || tok.len() > 80 {
+        return false;
+    }
+    if tok.chars().all(|c| c.is_ascii_digit() || c == '_') {
+        return false;
+    }
+    let valid_chars = tok.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !valid_chars {
+        return false;
+    }
+    let has_underscore = tok.contains('_');
+    let has_camel = tok.chars().any(|c| c.is_ascii_lowercase())
+        && tok.chars().any(|c| c.is_ascii_uppercase());
+    has_underscore || has_camel
+}
+
+pub fn extract_code_refs(content: &str, tags: &str) -> Vec<(String, String)> {
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut refs: Vec<(String, String)> = Vec::new();
+    let mut push = |kind: &str, key: &str| {
+        let k = key.trim();
+        if k.is_empty() || refs.len() >= 24 {
+            return;
         }
-        if let Ok(mut stmt) = self
-            .conn
-            .prepare("SELECT memory_id, vec FROM memory_vecs WHERE model_fp = ?1")
+        let pair = (kind.to_string(), k.to_string());
+        if seen.insert(pair.clone()) {
+            refs.push(pair);
+        }
+    };
+
+    for tag in tags
+        .split([',', ' '])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(scope) = tag
+            .strip_prefix("scope:")
+            .or_else(|| tag.strip_prefix("regression:"))
         {
-            if let Ok(rows) = stmt.query_map([model_fp], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
-            }) {
-                for row in rows.flatten() {
-                    out.insert(row.0, row.1);
+            let clean = scope.trim().replace('\\', "/");
+            if !clean.is_empty() {
+                push("file", &clean);
+            }
+        }
+    }
+
+    let mut rest = content;
+    while let Some(start) = rest.find('`') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('`') else {
+            break;
+        };
+        let span = after[..end].trim();
+        if !span.contains(' ') && !span.is_empty() {
+            if is_code_file_token(span) {
+                push("file", &span.replace('\\', "/"));
+            } else {
+                let sym = span
+                    .trim_end_matches("()")
+                    .rsplit([':', '.'])
+                    .next()
+                    .unwrap_or(span);
+                if sym.len() >= 4 && sym.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    push("symbol", sym);
                 }
             }
         }
-        out
+        rest = &after[end + 1..];
     }
 
+    for raw_tok in content.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                ',' | ';' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '`'
+            )
+    }) {
+        let tok = raw_tok.trim_matches(|c: char| matches!(c, '.' | ':' | '!' | '?'));
+        if tok.is_empty() {
+            continue;
+        }
+        if is_code_file_token(tok) {
+            push("file", &tok.replace('\\', "/"));
+            continue;
+        }
+        if let Some((_, sym)) = tok.rsplit_once("::") {
+            if sym.len() >= 4 && sym.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                push("symbol", sym);
+                continue;
+            }
+        }
+        if let Some((left, sym)) = tok.rsplit_once('.') {
+            if !left.is_empty()
+                && left.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && is_symbol_ident(sym)
+            {
+                push("symbol", sym);
+                continue;
+            }
+        }
+        if is_symbol_ident(tok) {
+            push("symbol", tok);
+        }
+    }
+
+    refs
+}
+
+impl Database {
     /// Detect opposing statements against active memories in the same project and record `contradicts` edges.
     pub fn detect_write_contradictions(
         &self,
@@ -103,14 +211,9 @@ impl Database {
             return Ok(Vec::new());
         }
         let target_refs: HashSet<(String, String)> =
-            crate::db::extract_code_refs(&memory.content, &memory.tags)
+            extract_code_refs(&memory.content, &memory.tags)
                 .into_iter()
                 .collect();
-
-        let vec_map = crate::semantic::model_fingerprint()
-            .map(|fp| self.load_memory_vecs(&fp))
-            .unwrap_or_default();
-        let target_vec = vec_map.get(&memory.id);
 
         let items = self.list_memories(Some(&memory.project_id), i64::MAX as usize)?;
         let mut found: Vec<(Memory, f64, String)> = Vec::new();
@@ -122,24 +225,19 @@ impl Database {
                 continue;
             }
             let other_tokens = content_tokens(&other.content);
-            let lex_sim = jaccard_similarity(&target_tokens, &other_tokens);
-            let cos_sim = match (target_vec, vec_map.get(&other.id)) {
-                (Some(a), Some(b)) => crate::semantic::cosine_quantized(a, b) as f64,
-                _ => 0.0,
-            };
+            let sim = jaccard_similarity(&target_tokens, &other_tokens);
             let shared_ref = !target_refs.is_empty()
-                && crate::db::extract_code_refs(&other.content, &other.tags)
+                && extract_code_refs(&other.content, &other.tags)
                     .iter()
                     .any(|r| target_refs.contains(r));
             let has_new_diff = target_tokens.iter().any(|t| !other_tokens.contains(t));
             let has_old_diff = other_tokens.iter().any(|t| !target_tokens.contains(t));
-            let prescriptive =
-                matches!(memory.kind.as_str(), "decision" | "arch" | "pref") && other.kind == memory.kind;
-            let sim = lex_sim.max(cos_sim);
+            let prescriptive = matches!(memory.kind.as_str(), "decision" | "arch" | "pref")
+                && other.kind == memory.kind;
 
             let is_conflict = has_new_diff
                 && has_old_diff
-                && lex_sim < 0.95
+                && sim < 0.95
                 && ((shared_ref && sim >= 0.35) || (prescriptive && sim >= 0.45));
             if is_conflict {
                 let reason = if shared_ref {
@@ -300,95 +398,6 @@ impl Database {
         let mut result = self.lexical_search(query, project_id, limit, opts)?;
         if briefing {
             result.filter_briefing(query);
-        }
-        let trimmed = query.trim();
-        if trimmed.is_empty() || limit == 0 || (!result.relaxed && result.memories.len() >= limit) {
-            return Ok(result);
-        }
-        if let Some(mut semantic) = crate::semantic::Query::new(trimmed) {
-            if semantic.confidence >= 0.35 {
-                let mut candidates = self.list_memories(project_id, 500)?;
-                if project_id.is_some_and(|id| id != "global") {
-                    candidates.extend(self.list_memories(Some("global"), 500)?);
-                }
-                let mut seen_cand = HashSet::new();
-                candidates.retain(|m| matches_filters(m, opts) && seen_cand.insert(m.id.clone()));
-
-                let cached_vecs = self.load_memory_vecs(semantic.fingerprint());
-
-                let qvec = semantic.query_vector().to_vec();
-                let mut cached_cands: Vec<(f32, Memory)> = Vec::new();
-                let mut uncached_cands: Vec<Memory> = Vec::new();
-                for m in candidates {
-                    if let Some(blob) = cached_vecs.get(&m.id) {
-                        let dot = crate::semantic::dot_quantized(&qvec, blob);
-                        cached_cands.push((dot, m));
-                    } else {
-                        uncached_cands.push(m);
-                    }
-                }
-                cached_cands.sort_by(|a, b| b.0.total_cmp(&a.0));
-                cached_cands.truncate(40);
-
-                let mut sem_hits: Vec<(f32, usize, Memory)> = Vec::new();
-                for m in cached_cands
-                    .into_iter()
-                    .map(|(_, m)| m)
-                    .chain(uncached_cands)
-                {
-                    let (eff, strong) = semantic.memory_similarity(&m);
-                    let accepted = if briefing { eff >= 0.55 } else { eff > 0.0 };
-                    if accepted {
-                        sem_hits.push((eff, strong, m));
-                    }
-                }
-                sem_hits.sort_by(|a, b| {
-                    b.0.total_cmp(&a.0).then_with(|| b.1.cmp(&a.1))
-                });
-                sem_hits.truncate((limit.saturating_mul(2)).min(20));
-
-                if result.memories.is_empty() {
-                    if !sem_hits.is_empty() {
-                        result.relaxed = true;
-                        result.memories = sem_hits
-                            .into_iter()
-                            .take(limit.min(8))
-                            .map(|(_, _, m)| m)
-                            .collect();
-                    }
-                } else if !result.relaxed {
-                    // Keep strict lexical hits first, append strong semantic extras up to limit.
-                    let mut existing: HashSet<String> =
-                        result.memories.iter().map(|m| m.id.clone()).collect();
-                    for (_, _, m) in sem_hits.into_iter().take(5) {
-                        if result.memories.len() >= limit {
-                            break;
-                        }
-                        if existing.insert(m.id.clone()) {
-                            result.memories.push(m);
-                        }
-                    }
-                } else if !sem_hits.is_empty() {
-                    // Fuse relaxed lexical and semantic hits with weighted Reciprocal Rank Fusion.
-                    let mut by_id: HashMap<String, Memory> = HashMap::new();
-                    let mut rrf: HashMap<String, f64> = HashMap::new();
-                    for (rank, m) in result.memories.into_iter().enumerate() {
-                        *rrf.entry(m.id.clone()).or_default() += 1.0 / (40.0 + rank as f64);
-                        by_id.insert(m.id.clone(), m);
-                    }
-                    for (rank, (_, _, m)) in sem_hits.into_iter().enumerate() {
-                        *rrf.entry(m.id.clone()).or_default() += 0.9 / (40.0 + rank as f64);
-                        by_id.entry(m.id.clone()).or_insert(m);
-                    }
-                    let mut fused: Vec<(f64, Memory)> = by_id
-                        .into_iter()
-                        .map(|(id, m)| (rrf.get(&id).copied().unwrap_or(0.0), m))
-                        .collect();
-                    fused.sort_by(|a, b| b.0.total_cmp(&a.0));
-                    fused.truncate(limit);
-                    result.memories = fused.into_iter().map(|(_, m)| m).collect();
-                }
-            }
         }
         Ok(result)
     }
