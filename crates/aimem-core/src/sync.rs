@@ -25,9 +25,9 @@ fn http_agent() -> ureq::Agent {
 
 #[derive(Error, Debug)]
 pub enum SyncError {
-    #[error("Google Client ID is not configured. Set it in Web UI -> Sync or AIMEM_GOOGLE_CLIENT_ID env var.")]
+    #[error("Google OAuth client is not configured in this build. Use a GitHub Release binary (preconfigured for `aimem auth`), or pass `aimem auth --credentials <client_secret.json>` / `--client-id`.")]
     MissingClientId,
-    #[error("Not authenticated with Google Drive. Run `aimem auth google` or connect via Web UI.")]
+    #[error("Not authenticated with Google Drive. Run `aimem auth` to sign in via browser.")]
     NotAuthenticated,
     #[error("OAuth error: {0}")]
     OAuth(String),
@@ -68,6 +68,42 @@ struct DriveFile {
     id: String,
     #[serde(rename = "md5Checksum")]
     md5_checksum: Option<String>,
+}
+
+pub fn parse_oauth_credentials_json(raw: &str) -> Result<(String, Option<String>)> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| SyncError::OAuth(format!("Invalid OAuth JSON: {e}")))?;
+    let node = val
+        .get("installed")
+        .or_else(|| val.get("web"))
+        .unwrap_or(&val);
+    let client_id = node
+        .get("client_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| SyncError::OAuth("OAuth JSON is missing a non-empty `client_id`".into()))?;
+    let client_secret = node
+        .get("client_secret")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Ok((client_id, client_secret))
+}
+
+pub fn disconnect_google(cfg: &mut AppConfig) -> Result<()> {
+    cfg.google_refresh_token = None;
+    cfg.google_access_token = None;
+    cfg.google_token_expires_at = None;
+    cfg.drive_file_id = None;
+    cfg.last_sync_at = None;
+    cfg.last_remote_md5 = None;
+    cfg.last_snapshot_hash = None;
+    cfg.last_synced_local_ts = None;
+    save_config(cfg)?;
+    Ok(())
 }
 
 pub fn resolve_client_creds(cfg: &AppConfig) -> Result<(String, Option<String>)> {
@@ -127,13 +163,28 @@ pub fn authenticate_google(cfg: &mut AppConfig) -> Result<()> {
         );
     }
 
-    let request = server
-        .recv_timeout(std::time::Duration::from_secs(180))
-        .map_err(|e| SyncError::OAuth(format!("Callback receive failed: {e}")))?
-        .ok_or_else(|| SyncError::OAuth("Authorization timed out (3 minutes)".into()))?;
-
-    let req_url = format!("http://127.0.0.1:{port}{}", request.url());
-    let parsed = Url::parse(&req_url).map_err(|e| SyncError::OAuth(e.to_string()))?;
+    let deadline = std::time::Instant::now() + StdDuration::from_secs(180);
+    let (request, parsed) = loop {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Err(SyncError::OAuth("Authorization timed out (3 minutes)".into()));
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let req = server
+            .recv_timeout(remaining)
+            .map_err(|e| SyncError::OAuth(format!("Callback receive failed: {e}")))?
+            .ok_or_else(|| SyncError::OAuth("Authorization timed out (3 minutes)".into()))?;
+        let req_url = format!("http://127.0.0.1:{port}{}", req.url());
+        let Ok(parsed_url) = Url::parse(&req_url) else {
+            let _ = req.respond(Response::from_string("").with_status_code(400));
+            continue;
+        };
+        if parsed_url.path() != "/callback" {
+            let _ = req.respond(Response::from_string("").with_status_code(204));
+            continue;
+        }
+        break (req, parsed_url);
+    };
 
     let mut code = None;
     let mut got_state = None;
@@ -160,7 +211,7 @@ pub fn authenticate_google(cfg: &mut AppConfig) -> Result<()> {
     }
 
     let code = code.ok_or_else(|| SyncError::OAuth("Missing authorization code".into()))?;
-    let html = "<html><body style='font-family:sans-serif;background:#111;color:#eee;padding:40px'><h2>ai-memory connected to Google Drive</h2><p>You can close this tab and return to the app.</p></body></html>";
+    let html = "<html><body style='font-family:sans-serif;background:#111;color:#eee;padding:40px'><h2>ai-memory connected to Google Drive</h2><p>You can close this tab and return to your terminal.</p></body></html>";
     let resp = Response::from_string(html).with_header(
         tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..])
             .unwrap(),
@@ -504,5 +555,70 @@ pub fn open_browser(url: &str) -> std::io::Result<()> {
     {
         std::process::Command::new("xdg-open").arg(url).spawn()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_oauth_credentials_supports_installed_and_flat_json() {
+        let installed = r#"{"installed":{"client_id":"123.apps.googleusercontent.com","client_secret":"sec-a"}}"#;
+        assert_eq!(
+            parse_oauth_credentials_json(installed).unwrap(),
+            ("123.apps.googleusercontent.com".into(), Some("sec-a".into()))
+        );
+
+        let web = r#"{"web":{"client_id":"456.apps.googleusercontent.com"}}"#;
+        assert_eq!(
+            parse_oauth_credentials_json(web).unwrap(),
+            ("456.apps.googleusercontent.com".into(), None)
+        );
+
+        let flat = r#"{"client_id":"789.apps.googleusercontent.com","client_secret":"sec-b"}"#;
+        assert_eq!(
+            parse_oauth_credentials_json(flat).unwrap(),
+            ("789.apps.googleusercontent.com".into(), Some("sec-b".into()))
+        );
+
+        assert!(parse_oauth_credentials_json(r#"{"installed":{}}"#).is_err());
+        assert!(parse_oauth_credentials_json("not json").is_err());
+    }
+
+    #[test]
+    fn disconnect_google_clears_all_sync_tokens() {
+        let dir = std::env::temp_dir().join(format!("aimem_sync_disc_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let prev = std::env::var_os("AIMEM_DATA_DIR");
+        std::env::set_var("AIMEM_DATA_DIR", &dir);
+
+        let mut cfg = AppConfig {
+            google_refresh_token: Some("rt".into()),
+            google_access_token: Some("at".into()),
+            google_token_expires_at: Some("exp".into()),
+            drive_file_id: Some("fid".into()),
+            last_sync_at: Some("now".into()),
+            last_remote_md5: Some("md5".into()),
+            last_snapshot_hash: Some("hash".into()),
+            last_synced_local_ts: Some("ts".into()),
+            ..Default::default()
+        };
+        disconnect_google(&mut cfg).unwrap();
+        assert!(cfg.google_refresh_token.is_none());
+        assert!(cfg.google_access_token.is_none());
+        assert!(cfg.google_token_expires_at.is_none());
+        assert!(cfg.drive_file_id.is_none());
+        assert!(cfg.last_sync_at.is_none());
+        assert!(cfg.last_remote_md5.is_none());
+        assert!(cfg.last_snapshot_hash.is_none());
+        assert!(cfg.last_synced_local_ts.is_none());
+
+        if let Some(p) = prev {
+            std::env::set_var("AIMEM_DATA_DIR", p);
+        } else {
+            std::env::remove_var("AIMEM_DATA_DIR");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

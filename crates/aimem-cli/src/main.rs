@@ -13,7 +13,9 @@ use aimem_core::rules::{
     ensure_dir_in_path, home_dir, install_global_rules_selective, install_local_rules,
     install_mcp_configs_selective,
 };
-use aimem_core::sync::{authenticate_google, sync_with_drive};
+use aimem_core::sync::{
+    authenticate_google, disconnect_google, parse_oauth_credentials_json, sync_with_drive,
+};
 use aimem_core::text::short_id;
 use clap::{Parser, Subcommand, ValueEnum};
 use std::io::Read;
@@ -189,12 +191,23 @@ enum Commands {
     },
     /// Delete a memory entry by ID (supports ID prefix)
     Rm { id: String },
-    /// Authenticate with Google Drive (drive.appdata)
+    /// Sign in to Google Drive in your browser and run initial sync
     Auth {
+        /// Path to a Google OAuth Desktop JSON file (only needed for custom self-hosted builds)
+        #[arg(long)]
+        credentials: Option<PathBuf>,
+        /// Custom OAuth Client ID (optional; preconfigured in release binaries)
         #[arg(long)]
         client_id: Option<String>,
+        /// Custom OAuth Client Secret (optional)
         #[arg(long)]
         client_secret: Option<String>,
+        /// Skip automatic initial sync after browser sign-in
+        #[arg(long)]
+        no_sync: bool,
+        /// Sign out and clear saved Google Drive tokens
+        #[arg(long)]
+        logout: bool,
     },
     /// Sync local database with Google Drive
     Sync,
@@ -1312,19 +1325,42 @@ fn run(cmd: Commands) -> Result<(), String> {
         Commands::Hook { platform, cwd } => hook::run(platform, cwd.as_deref()),
         Commands::Rm { id } => println!("{}", run_rm_direct(&id)?),
         Commands::Auth {
+            credentials,
             client_id,
             client_secret,
+            no_sync,
+            logout,
         } => {
             let mut cfg = load_config();
+            if logout {
+                disconnect_google(&mut cfg).map_err(|e| e.to_string())?;
+                println!("Signed out of Google Drive.");
+                return Ok(());
+            }
+            let mut modified = false;
+            if let Some(path) = credentials {
+                let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+                let (id, secret) = parse_oauth_credentials_json(&raw).map_err(|e| e.to_string())?;
+                cfg.google_client_id = Some(id);
+                cfg.google_client_secret = secret;
+                modified = true;
+            }
             if let Some(id) = client_id {
                 cfg.google_client_id = Some(id);
+                modified = true;
             }
             if let Some(sec) = client_secret {
                 cfg.google_client_secret = Some(sec);
+                modified = true;
             }
-            save_config(&mut cfg).map_err(|e| e.to_string())?;
+            if modified {
+                save_config(&mut cfg).map_err(|e| e.to_string())?;
+            }
             authenticate_google(&mut cfg).map_err(|e| e.to_string())?;
             println!("Google Drive authenticated successfully.");
+            if !no_sync {
+                println!("{}", run_sync_text()?);
+            }
         }
         Commands::Sync => println!("{}", run_sync_text()?),
         Commands::Alias { set, rm } => {
