@@ -195,50 +195,57 @@ pub(super) fn prepare(root: &Path, id: &str, label: Option<&str>) -> Result<Vec<
     Ok(result)
 }
 
-fn cargo_failure_detail<'a>(lines: impl Iterator<Item = &'a str>) -> String {
-    let collected: Vec<&str> = lines.collect();
-    let panic_detail: String = collected
-        .iter()
-        .skip_while(|s| !s.contains("panicked at"))
-        .skip(1)
-        .map(|s| s.trim())
-        .take_while(|s| {
-            !s.is_empty() && !s.starts_with("note:") && !s.starts_with("stack backtrace:")
-        })
+fn is_detail_line(s: &str) -> bool {
+    !s.is_empty() && !s.starts_with("note:") && !s.starts_with("stack backtrace:")
+}
+
+fn collect_detail_lines<'a>(iter: impl Iterator<Item = &'a str>) -> String {
+    iter.map(str::trim)
+        .take_while(|s| is_detail_line(s))
         .take(4)
         .collect::<Vec<_>>()
-        .join("\n");
+        .join("\n")
+}
+
+fn cargo_failure_detail<'a>(lines: impl Iterator<Item = &'a str>) -> String {
+    let collected: Vec<&str> = lines.collect();
+    let panic_detail = collect_detail_lines(
+        collected
+            .iter()
+            .copied()
+            .skip_while(|s| !s.contains("panicked at"))
+            .skip(1),
+    );
     if !panic_detail.is_empty() {
         return panic_detail;
     }
     // Support Rust Result-returning tests (`Error: ...`) without a panic line.
-    let err_detail: String = collected
-        .iter()
-        .map(|s| s.trim())
-        .skip_while(|s| !s.starts_with("Error:"))
-        .take_while(|s| {
-            !s.is_empty() && !s.starts_with("note:") && !s.starts_with("stack backtrace:")
-        })
-        .take(4)
-        .collect::<Vec<_>>()
-        .join("\n");
+    let err_detail = collect_detail_lines(
+        collected
+            .iter()
+            .copied()
+            .skip_while(|s| !s.trim().starts_with("Error:")),
+    );
     if !err_detail.is_empty() {
         return err_detail;
     }
     collected
         .iter()
         .map(|s| s.trim())
-        .filter(|s| {
-            !s.is_empty() && !s.starts_with("note:") && !s.starts_with("stack backtrace:")
-        })
+        .filter(|s| is_detail_line(s))
         .take(4)
         .collect::<Vec<_>>()
         .join("\n")
 }
 
+enum TestOutcome {
+    Passed,
+    Failed(String),
+}
+
 // A passing process alone does not establish that this test ran. Require
 // exactly one result, and a diagnostic fingerprint for any failure.
-fn test_result(text: &str, test: &str, ok: bool) -> Option<Option<String>> {
+fn test_result(text: &str, test: &str, ok: bool) -> Option<TestOutcome> {
     let pass = format!("test {test} ... ok");
     let fail = format!("test {test} ... FAILED");
     let header = format!("---- {test} stdout ----");
@@ -257,7 +264,7 @@ fn test_result(text: &str, test: &str, ok: bool) -> Option<Option<String>> {
                 .is_some_and(|s| s.starts_with(' '))
             || line.starts_with(&go_pass)
         {
-            matches.push(None);
+            matches.push(TestOutcome::Passed);
         } else if line == fail {
             let block = all_lines
                 .iter()
@@ -269,9 +276,9 @@ fn test_result(text: &str, test: &str, ok: bool) -> Option<Option<String>> {
             if detail.is_empty() {
                 return None;
             }
-            matches.push(Some(hash(detail)));
+            matches.push(TestOutcome::Failed(hash(detail)));
         } else if let Some(message) = line.strip_prefix(&pytest_failed).filter(|s| !s.is_empty()) {
-            matches.push(Some(hash(message)));
+            matches.push(TestOutcome::Failed(hash(message)));
         } else if line.starts_with(&go_fail) {
             let detail = all_lines[..idx]
                 .iter()
@@ -291,17 +298,17 @@ fn test_result(text: &str, test: &str, ok: bool) -> Option<Option<String>> {
             if detail.is_empty() {
                 return None;
             }
-            matches.push(Some(hash(detail)));
+            matches.push(TestOutcome::Failed(hash(detail)));
         }
     }
     if matches.len() != 1 {
         return None;
     }
-    let value = matches.pop()?;
-    if ok && value.is_some() {
+    let outcome = matches.pop()?;
+    if ok && matches!(outcome, TestOutcome::Failed(_)) {
         return None;
     }
-    Some(value)
+    Some(outcome)
 }
 
 pub(super) fn observe(watches: &[Watch], suite: &str, text: &str, ok: bool) -> Vec<Observation> {
@@ -309,12 +316,16 @@ pub(super) fn observe(watches: &[Watch], suite: &str, text: &str, ok: bool) -> V
         .iter()
         .filter(|w| w.spec.suite.as_deref().is_none_or(|s| s == suite))
         .filter_map(|w| {
+            let failure = match test_result(text, &w.spec.test, ok)? {
+                TestOutcome::Passed => None,
+                TestOutcome::Failed(sig) => Some(sig),
+            };
             Some(Observation {
                 key: w.spec.key.clone(),
                 environment: w.environment.clone(),
                 source: w.source.clone(),
                 test_hash: w.test_hash.clone(),
-                failure: test_result(text, &w.spec.test, ok)?,
+                failure,
             })
         })
         .collect()
@@ -413,12 +424,7 @@ fn diagnosis(root: &Path, spec: &Spec, runs: &[Run]) -> Value {
                 &spec.file,
             ],
         ) {
-            result["fix_diff"] = json!(diff
-                .lines()
-                .filter_map(redact_and_clip_line)
-                .take(40)
-                .collect::<Vec<_>>()
-                .join("\n"));
+            result["fix_diff"] = json!(clean_fix_diff(&diff));
         }
     }
     result
@@ -457,82 +463,100 @@ pub(super) fn reports(root: &Path, id: &str) -> Result<Vec<Value>, String> {
         .collect())
 }
 
-pub(super) fn command_value(root: &Path, id: &str, options: Options) -> Result<Value, String> {
-    if let Some(prefix) = options.remove {
-        let prefix = prefix.trim();
-        if prefix.is_empty() {
-            return Err("Empty watch key prefix".into());
+fn clean_fix_diff(diff: &str) -> String {
+    diff.lines()
+        .filter_map(redact_and_clip_line)
+        .take(40)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn remove_watch(root: &Path, id: &str, prefix: &str) -> Result<(), String> {
+    let prefix = prefix.trim();
+    if prefix.is_empty() {
+        return Err("Empty watch key prefix".into());
+    }
+    let mut records = specs(root, id)?;
+    let matches: Vec<String> = records
+        .keys()
+        .filter(|k| k.starts_with(prefix))
+        .cloned()
+        .collect();
+    if matches.len() != 1 {
+        return Err(format!(
+            "Expected one regression watch matching {prefix}, found {}",
+            matches.len()
+        ));
+    }
+    records.remove(&matches[0]);
+    let file = path(root, id);
+    if records.is_empty() {
+        if file.exists() {
+            fs::remove_file(&file).map_err(|e| e.to_string())?;
         }
-        let mut records = specs(root, id)?;
-        let matches: Vec<String> = records
-            .keys()
-            .filter(|k| k.starts_with(prefix))
-            .cloned()
-            .collect();
-        if matches.len() != 1 {
-            return Err(format!("Expected one regression watch matching {prefix}, found {}", matches.len()));
-        }
-        let key = &matches[0];
-        records.remove(key);
-        let file = path(root, id);
-        if records.is_empty() {
-            if file.exists() {
-                fs::remove_file(&file).map_err(|e| e.to_string())?;
-            }
-        } else {
-            let mut body = String::new();
-            for spec in records.values() {
-                body.push_str(&serde_json::to_string(spec).map_err(|e| e.to_string())?);
-                body.push('\n');
-            }
-            aimem_core::inbox::write_atomic(&file, body.as_bytes()).map_err(|e| e.to_string())?;
-        }
-    } else if let Some(test) = options.test {
-        if test.trim().is_empty() {
-            return Err("Empty test ID".into());
-        }
-        let file = options
-            .file
-            .ok_or("Missing source file")?
-            .replace('\\', "/");
-        let symbol = options.symbol.ok_or("Missing symbol")?;
-        let test_file = options.test_file.map(|s| s.replace('\\', "/"));
-        let key = hash(
-            serde_json::to_vec(&(
-                scope(root),
-                &test,
-                &file,
-                &symbol,
-                &test_file,
-                &options.suite,
-            ))
-            .map_err(|e| e.to_string())?,
-        );
-        let mut spec = Spec {
-            key,
-            test,
-            file,
-            symbol,
-            test_file,
-            suite: options.suite,
-            bug: options.bug,
-            cause: options.cause,
-            fix: options.fix,
-        };
-        if let Some(bug) = &spec.bug {
-            let memory = aimem_core::db::Database::open_read_only_default()
-                .and_then(|db| db.get_memory_by_prefix(bug))
-                .map_err(|e| e.to_string())?
-                .filter(|m| m.project_id == id && m.kind == "bug")
-                .ok_or("Expected a bug in the current project")?;
-            spec.bug = Some(memory.id);
-            spec.cause
-                .get_or_insert_with(|| aimem_core::text::truncate_chars(&memory.content, 240));
-        }
-        snapshot(root, spec.clone(), environment(root, None))?;
-        let file = path(root, id);
-        fs::create_dir_all(file.parent().unwrap()).map_err(|e| e.to_string())?;
-        append_event(&file, &spec)?;
+        return Ok(());
+    }
+    let mut body = String::new();
+    for spec in records.values() {
+        body.push_str(&serde_json::to_string(spec).map_err(|e| e.to_string())?);
+        body.push('\n');
+    }
+    aimem_core::inbox::write_atomic(&file, body.as_bytes()).map_err(|e| e.to_string())
+}
+
+fn add_watch(root: &Path, id: &str, test: String, options: Options) -> Result<(), String> {
+    if test.trim().is_empty() {
+        return Err("Empty test ID".into());
+    }
+    let file = options
+        .file
+        .ok_or("Missing source file")?
+        .replace('\\', "/");
+    let symbol = options.symbol.ok_or("Missing symbol")?;
+    let test_file = options.test_file.map(|s| s.replace('\\', "/"));
+    let key = hash(
+        serde_json::to_vec(&(
+            scope(root),
+            &test,
+            &file,
+            &symbol,
+            &test_file,
+            &options.suite,
+        ))
+        .map_err(|e| e.to_string())?,
+    );
+    let mut spec = Spec {
+        key,
+        test,
+        file,
+        symbol,
+        test_file,
+        suite: options.suite,
+        bug: options.bug,
+        cause: options.cause,
+        fix: options.fix,
+    };
+    if let Some(bug) = &spec.bug {
+        let memory = aimem_core::db::Database::open_read_only_default()
+            .and_then(|db| db.get_memory_by_prefix(bug))
+            .map_err(|e| e.to_string())?
+            .filter(|m| m.project_id == id && m.kind == "bug")
+            .ok_or("Expected a bug in the current project")?;
+        spec.bug = Some(memory.id);
+        spec.cause
+            .get_or_insert_with(|| aimem_core::text::truncate_chars(&memory.content, 240));
+    }
+    snapshot(root, spec.clone(), environment(root, None))?;
+    let file = path(root, id);
+    fs::create_dir_all(file.parent().unwrap()).map_err(|e| e.to_string())?;
+    append_event(&file, &spec)
+}
+
+pub(super) fn command_value(root: &Path, id: &str, mut options: Options) -> Result<Value, String> {
+    if let Some(prefix) = options.remove.take() {
+        remove_watch(root, id, &prefix)?;
+    } else if let Some(test) = options.test.take() {
+        add_watch(root, id, test, options)?;
     }
     Ok(json!(reports(root, id)?))
 }

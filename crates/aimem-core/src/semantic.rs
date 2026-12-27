@@ -257,6 +257,28 @@ pub(crate) fn dot_quantized(query: &[f32], blob: &[u8]) -> f32 {
     (sum * scale).clamp(0.0, 1.0)
 }
 
+/// Compute clamped cosine similarity between two quantized `[scale: f32 LE][i8; dim]` blobs.
+pub(crate) fn cosine_quantized(a: &[u8], b: &[u8]) -> f32 {
+    if a.len() != b.len() || a.len() <= 4 {
+        return 0.0;
+    }
+    let mut dot = 0i64;
+    let mut na = 0i64;
+    let mut nb = 0i64;
+    for (&x, &y) in a[4..].iter().zip(&b[4..]) {
+        let xi = x as i8 as i64;
+        let yi = y as i8 as i64;
+        dot += xi * yi;
+        na += xi * xi;
+        nb += yi * yi;
+    }
+    if na == 0 || nb == 0 {
+        0.0
+    } else {
+        (dot as f32 / ((na as f32).sqrt() * (nb as f32).sqrt())).clamp(0.0, 1.0)
+    }
+}
+
 fn words(text: &str) -> impl Iterator<Item = String> + '_ {
     text.split(|ch: char| !ch.is_alphanumeric())
         .filter(|s| !s.is_empty() && s.len() <= 256)
@@ -579,9 +601,14 @@ mod tests {
     fn quantized_vectors_preserve_cosine_similarity() {
         let a = normalize((0..256).map(|i| (i as f32 * 0.13).sin()).collect()).unwrap();
         let b = normalize((0..256).map(|i| (i as f32 * 0.13).sin() + 0.05).collect()).unwrap();
+        let qa = quantize(&a);
+        let qb = quantize(&b);
         let exact = dot(&a, &b).clamp(0.0, 1.0);
-        let approx = dot_quantized(&a, &quantize(&b));
+        let approx = dot_quantized(&a, &qb);
+        let pair = cosine_quantized(&qa, &qb);
         assert!((exact - approx).abs() < 0.005, "exact={exact} approx={approx}");
+        assert!((exact - pair).abs() < 0.01, "exact={exact} pair={pair}");
+        assert_eq!(cosine_quantized(&[1, 2, 3, 4], &[1, 2, 3, 4]), 0.0);
     }
 
     #[test]

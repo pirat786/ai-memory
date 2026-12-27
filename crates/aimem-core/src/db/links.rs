@@ -1,5 +1,4 @@
 use super::*;
-use rusqlite::OptionalExtension;
 use std::collections::HashSet;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -149,21 +148,41 @@ pub fn extract_code_refs(content: &str, tags: &str) -> Vec<(String, String)> {
     refs
 }
 
-fn has_links_table(conn: &Connection) -> bool {
-    conn.query_row(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_links'",
-        [],
-        |_| Ok(()),
-    )
-    .optional()
-    .ok()
-    .flatten()
-    .is_some()
+struct StoredLink {
+    memory_id: String,
+    target_kind: String,
+    target_key: String,
+    anchor_norm_hash: Option<Vec<u8>>,
+    anchor_shingles: Option<Vec<u8>>,
+}
+
+fn evaluate_symbol_drift(
+    project_id: &str,
+    file: &str,
+    symbol: &str,
+    norm_opt: &mut Option<Vec<u8>>,
+    sh_opt: &mut Option<Vec<u8>>,
+) -> (&'static str, f64) {
+    let Some((cur_norm, cur_sh)) = crate::graph::fn_body_anchor(project_id, file, symbol) else {
+        return ("ok", 0.0);
+    };
+    if let (Some(ref an), Some(ref ash)) = (&*norm_opt, &*sh_opt) {
+        if an != &cur_norm && !ash.is_empty() && !cur_sh.is_empty() {
+            let j = crate::graph::fn_body_shingle_jaccard(ash, &cur_sh);
+            if j < 0.45 {
+                return ("drifted", (1.0 - j).clamp(0.0, 1.0));
+            }
+        }
+    } else {
+        *norm_opt = Some(cur_norm);
+        *sh_opt = Some(cur_sh);
+    }
+    ("ok", 0.0)
 }
 
 impl Database {
     pub fn sync_memory_links(&self, memory: &Memory) -> Result<usize> {
-        if memory.project_id == "global" || !has_links_table(&self.conn) {
+        if memory.project_id == "global" || !Self::has_table(&self.conn, "memory_links") {
             return Ok(0);
         }
         let refs = extract_code_refs(&memory.content, &memory.tags);
@@ -207,7 +226,7 @@ impl Database {
         project_id: &str,
         changed_files: &[String],
     ) -> Result<LinkSyncReport> {
-        if project_id == "global" || changed_files.is_empty() || !has_links_table(&self.conn) {
+        if project_id == "global" || changed_files.is_empty() || !Self::has_table(&self.conn, "memory_links") {
             return Ok(LinkSyncReport::default());
         }
         let changed_norm: HashSet<String> = changed_files
@@ -237,7 +256,7 @@ impl Database {
     }
 
     pub fn verify_project_links(&self, project_id: &str) -> Result<LinkSyncReport> {
-        if project_id == "global" || !has_links_table(&self.conn) {
+        if project_id == "global" || !Self::has_table(&self.conn, "memory_links") {
             return Ok(LinkSyncReport::default());
         }
         let memories = self.list_memories(Some(project_id), i64::MAX as usize)?;
@@ -340,26 +359,13 @@ impl Database {
                     let (mut norm_opt, mut sh_opt) = prev_anchor
                         .map(|(n, s, _, _)| (n.clone(), s.clone()))
                         .unwrap_or((None, None));
-                    let mut status = "ok";
-                    let mut drift_score = 0.0f64;
-                    if pair.0 == "symbol" {
-                        if let Some((cur_norm, cur_sh)) =
-                            crate::graph::fn_body_anchor(project_id, file, &pair.1)
-                        {
-                            if let (Some(ref an), Some(ref ash)) = (&norm_opt, &sh_opt) {
-                                if an != &cur_norm && !ash.is_empty() && !cur_sh.is_empty() {
-                                    let j = crate::graph::fn_body_shingle_jaccard(ash, &cur_sh);
-                                    if j < 0.45 {
-                                        status = "drifted";
-                                        drift_score = (1.0 - j).clamp(0.0, 1.0);
-                                        drifted_count += 1;
-                                    }
-                                }
-                            } else {
-                                norm_opt = Some(cur_norm);
-                                sh_opt = Some(cur_sh);
-                            }
-                        }
+                    let (status, drift_score) = if pair.0 == "symbol" {
+                        evaluate_symbol_drift(project_id, file, &pair.1, &mut norm_opt, &mut sh_opt)
+                    } else {
+                        ("ok", 0.0)
+                    };
+                    if status == "drifted" {
+                        drifted_count += 1;
                     }
                     ins_stmt.execute(params![
                         mem_id,
@@ -384,14 +390,19 @@ impl Database {
         drop(ins_stmt);
 
         // Re-verify persisted links that were not just processed as fresh rows above.
-        type LinkCheckRow = (String, String, String, Option<Vec<u8>>, Option<Vec<u8>>);
         let mut check_stmt = tx.prepare(
             "SELECT memory_id, target_kind, target_key, anchor_norm_hash, anchor_shingles
              FROM memory_links WHERE project_id = ?1",
         )?;
-        let all_links: Vec<LinkCheckRow> = check_stmt
+        let all_links: Vec<StoredLink> = check_stmt
             .query_map([project_id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                Ok(StoredLink {
+                    memory_id: r.get(0)?,
+                    target_kind: r.get(1)?,
+                    target_key: r.get(2)?,
+                    anchor_norm_hash: r.get(3)?,
+                    anchor_shingles: r.get(4)?,
+                })
             })?
             .collect::<rusqlite::Result<_>>()?;
         drop(check_stmt);
@@ -400,29 +411,26 @@ impl Database {
             "UPDATE memory_links SET resolved_file = ?1, resolved_line = ?2, status = ?3, verified_at = ?4, drift_score = ?5
              WHERE memory_id = ?6 AND target_kind = ?7 AND target_key = ?8",
         )?;
-        for (mem_id, kind, key, norm_opt, sh_opt) in all_links {
+        for link in all_links {
+            let StoredLink {
+                memory_id: mem_id,
+                target_kind: kind,
+                target_key: key,
+                anchor_norm_hash: mut norm_opt,
+                anchor_shingles: mut sh_opt,
+            } = link;
             if fresh_keys.contains(&(mem_id.clone(), kind.clone(), key.clone())) {
                 continue;
             }
             match resolved_map.get(&(kind.clone(), key.clone())).and_then(|v| v.as_ref()) {
                 Some((file, line)) => {
-                    let mut status = "ok";
-                    let mut drift_score = 0.0f64;
-                    if kind == "symbol" {
-                        if let (Some(ref an), Some(ref ash)) = (&norm_opt, &sh_opt) {
-                            if let Some((cur_norm, cur_sh)) =
-                                crate::graph::fn_body_anchor(project_id, file, &key)
-                            {
-                                if an != &cur_norm && !ash.is_empty() && !cur_sh.is_empty() {
-                                    let j = crate::graph::fn_body_shingle_jaccard(ash, &cur_sh);
-                                    if j < 0.45 {
-                                        status = "drifted";
-                                        drift_score = (1.0 - j).clamp(0.0, 1.0);
-                                        drifted_count += 1;
-                                    }
-                                }
-                            }
-                        }
+                    let (status, drift_score) = if kind == "symbol" {
+                        evaluate_symbol_drift(project_id, file, &key, &mut norm_opt, &mut sh_opt)
+                    } else {
+                        ("ok", 0.0)
+                    };
+                    if status == "drifted" {
+                        drifted_count += 1;
                     }
                     upd_status.execute(params![file, line, status, now, drift_score, mem_id, kind, key])?;
                     if status == "ok" {
@@ -490,7 +498,7 @@ impl Database {
         files: &[String],
         limit: usize,
     ) -> Result<Vec<(Memory, String)>> {
-        if project_id == "global" || !has_links_table(&self.conn) {
+        if project_id == "global" || !Self::has_table(&self.conn, "memory_links") {
             return Ok(Vec::new());
         }
         let mut stmt = self.conn.prepare(
@@ -553,7 +561,7 @@ impl Database {
     }
 
     pub fn stale_links(&self, project_id: Option<&str>) -> Result<Vec<MemoryLink>> {
-        if !has_links_table(&self.conn) {
+        if !Self::has_table(&self.conn, "memory_links") {
             return Ok(Vec::new());
         }
         let mut stmt = self.conn.prepare(

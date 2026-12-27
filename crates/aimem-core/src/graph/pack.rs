@@ -72,6 +72,57 @@ fn slice_lines(source: &str, start: u32, end: u32) -> String {
     out
 }
 
+fn row_to_resolved_target(r: &rusqlite::Row<'_>) -> rusqlite::Result<ResolvedTarget> {
+    Ok(ResolvedTarget {
+        file: r.get(0)?,
+        name: r.get(1)?,
+        label: r.get(2)?,
+        line: r.get(3)?,
+        end_line: r.get(4)?,
+    })
+}
+
+fn append_contract_skeletons(
+    rows: impl Iterator<Item = rusqlite::Result<(String, String, u32, u32, String, String)>>,
+    seen: &mut HashSet<(String, String)>,
+    out: &mut Vec<PackSection>,
+) {
+    for (fpath, lbl, ln, eln, sig, doc) in rows.flatten() {
+        if !seen.insert((fpath.clone(), lbl.clone())) {
+            continue;
+        }
+        let span = eln.saturating_sub(ln).saturating_add(1);
+        let text = if doc.is_empty() {
+            format!("{sig} {{ /* {span}L */ }}")
+        } else {
+            format!("{sig} {{ /* {span}L */ }} // {doc}")
+        };
+        out.push(PackSection {
+            lod: 2,
+            label: lbl,
+            path: fpath,
+            line: ln,
+            end_line: eln,
+            est_tokens: est_tokens(&text),
+            content: text,
+            stubbed: false,
+        });
+    }
+}
+
+fn row_to_skeleton(
+    r: &rusqlite::Row<'_>,
+) -> rusqlite::Result<(String, String, u32, u32, String, String)> {
+    Ok((
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        r.get(3)?,
+        r.get(4)?,
+        r.get(5)?,
+    ))
+}
+
 fn session_has_range(
     stamps: Option<&HashMap<String, String>>,
     path: &str,
@@ -79,37 +130,10 @@ fn session_has_range(
     start: u32,
     end: u32,
 ) -> bool {
-    let Some(map) = stamps else {
+    let Some(stored) = stamps.and_then(|m| m.get(&path.replace('\\', "/"))) else {
         return false;
     };
-    let norm = path.replace('\\', "/");
-    let Some(stored) = map.get(&norm) else {
-        return false;
-    };
-    let Some(rest) = stored.strip_prefix(&format!("{stamp}:")) else {
-        return false;
-    };
-    if rest == "*" {
-        return true;
-    }
-    let mut covered = start;
-    let mut ranges: Vec<(u32, u32)> = rest
-        .split(',')
-        .filter_map(|seg| {
-            let (a, b) = seg.split_once('-')?;
-            Some((a.parse().ok()?, b.parse().ok()?))
-        })
-        .collect();
-    ranges.sort_unstable();
-    for (a, b) in ranges {
-        if a <= covered && b >= covered {
-            covered = b.saturating_add(1);
-            if covered > end {
-                return true;
-            }
-        }
-    }
-    false
+    inspect::stamp_covers_range(stored, stamp, start as usize, end as usize)
 }
 
 #[derive(Clone)]
@@ -138,15 +162,7 @@ fn resolve_target_defs(
                  ORDER BY (lower(n.label) = lower(?2)) DESC, (n.end_line - n.line) DESC
                  LIMIT 2",
             )?;
-            for row in stmt.query_map(params![rel, sh], |r| {
-                Ok(ResolvedTarget {
-                    file: r.get(0)?,
-                    name: r.get(1)?,
-                    label: r.get(2)?,
-                    line: r.get(3)?,
-                    end_line: r.get(4)?,
-                })
-            })? {
+            for row in stmt.query_map(params![rel, sh], row_to_resolved_target)? {
                 defs.push(row?);
             }
         }
@@ -161,15 +177,7 @@ fn resolve_target_defs(
              ORDER BY (n.end_line - n.line) DESC, n.line ASC
              LIMIT 2",
         )?;
-        for row in stmt.query_map([rel], |r| {
-            Ok(ResolvedTarget {
-                file: r.get(0)?,
-                name: r.get(1)?,
-                label: r.get(2)?,
-                line: r.get(3)?,
-                end_line: r.get(4)?,
-            })
-        })? {
+        for row in stmt.query_map([rel], row_to_resolved_target)? {
             defs.push(row?);
         }
         return Ok(defs);
@@ -183,15 +191,7 @@ fn resolve_target_defs(
              WHERE lower(n.label) = lower(?1) OR lower(n.name) = lower(?1)
              LIMIT 8",
         )?;
-        for row in stmt.query_map([trimmed], |r| {
-            Ok(ResolvedTarget {
-                file: r.get(0)?,
-                name: r.get(1)?,
-                label: r.get(2)?,
-                line: r.get(3)?,
-                end_line: r.get(4)?,
-            })
-        })? {
+        for row in stmt.query_map([trimmed], row_to_resolved_target)? {
             defs.push(row?);
         }
         defs.sort_by_key(|t| {
@@ -225,15 +225,7 @@ fn resolve_target_defs(
                  WHERE f.path = ?1 AND n.line = ?2
                  LIMIT 1",
                 params![path_part, ln],
-                |r| {
-                    Ok(ResolvedTarget {
-                        file: r.get(0)?,
-                        name: r.get(1)?,
-                        label: r.get(2)?,
-                        line: r.get(3)?,
-                        end_line: r.get(4)?,
-                    })
-                },
+                row_to_resolved_target,
             )
             .ok();
         if let Some(t) = row {
@@ -495,37 +487,8 @@ pub fn pack(
              ORDER BY (f.path = ?1) DESC, f.path, nc.line
              LIMIT 10",
         ) {
-            if let Ok(rows) = stmt.query_map(params![&primary.file, &primary.name], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, u32>(2)?,
-                    r.get::<_, u32>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                ))
-            }) {
-                for (fpath, lbl, ln, eln, sig, doc) in rows.flatten() {
-                    if !seen_skel.insert((fpath.clone(), lbl.clone())) {
-                        continue;
-                    }
-                    let span = eln.saturating_sub(ln).saturating_add(1);
-                    let text = if doc.is_empty() {
-                        format!("{sig} {{ /* {span}L */ }}")
-                    } else {
-                        format!("{sig} {{ /* {span}L */ }} // {doc}")
-                    };
-                    lod2.push(PackSection {
-                        lod: 2,
-                        label: lbl,
-                        path: fpath,
-                        line: ln,
-                        end_line: eln,
-                        est_tokens: est_tokens(&text),
-                        content: text,
-                        stubbed: false,
-                    });
-                }
+            if let Ok(rows) = stmt.query_map(params![&primary.file, &primary.name], row_to_skeleton) {
+                append_contract_skeletons(rows, &mut seen_skel, &mut lod2);
             }
         }
         if let Ok(mut stmt) = c.prepare(
@@ -535,37 +498,8 @@ pub fn pack(
              ORDER BY nc.line ASC
              LIMIT 12",
         ) {
-            if let Ok(rows) = stmt.query_map([&primary.file], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, u32>(2)?,
-                    r.get::<_, u32>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                ))
-            }) {
-                for (fpath, lbl, ln, eln, sig, doc) in rows.flatten() {
-                    if !seen_skel.insert((fpath.clone(), lbl.clone())) {
-                        continue;
-                    }
-                    let span = eln.saturating_sub(ln).saturating_add(1);
-                    let text = if doc.is_empty() {
-                        format!("{sig} {{ /* {span}L */ }}")
-                    } else {
-                        format!("{sig} {{ /* {span}L */ }} // {doc}")
-                    };
-                    lod2.push(PackSection {
-                        lod: 2,
-                        label: lbl,
-                        path: fpath,
-                        line: ln,
-                        end_line: eln,
-                        est_tokens: est_tokens(&text),
-                        content: text,
-                        stubbed: false,
-                    });
-                }
+            if let Ok(rows) = stmt.query_map([&primary.file], row_to_skeleton) {
+                append_contract_skeletons(rows, &mut seen_skel, &mut lod2);
             }
         }
     }

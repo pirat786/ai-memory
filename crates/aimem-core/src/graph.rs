@@ -249,20 +249,20 @@ pub fn resolve_refs(
     Ok(Some(out))
 }
 
-pub(crate) fn decode_shingles_blob(blob: &[u8]) -> Vec<u64> {
-    let mut out = Vec::with_capacity(blob.len() / 8);
-    for chunk in blob.as_chunks::<8>().0 {
-        out.push(u64::from_le_bytes(*chunk));
-    }
-    out
+pub(super) fn meta_kv_get(c: &Connection, key: &str) -> Option<String> {
+    c.query_row("SELECT value FROM meta_kv WHERE key=?1", [key], |r| r.get(0))
+        .ok()
 }
 
-pub(crate) fn fn_body_shingle_jaccard(a_blob: &[u8], b_blob: &[u8]) -> f64 {
-    let a = decode_shingles_blob(a_blob);
-    let b = decode_shingles_blob(b_blob);
-    if a.is_empty() || b.is_empty() {
-        return 0.0;
-    }
+pub(super) fn meta_kv_set(c: &Connection, key: &str, value: &str) -> Result<()> {
+    c.execute(
+        "INSERT OR REPLACE INTO meta_kv VALUES(?1,?2)",
+        params![key, value],
+    )?;
+    Ok(())
+}
+
+pub(super) fn shingle_intersection(a: &[u64], b: &[u64]) -> usize {
     let (mut i, mut j, mut common) = (0usize, 0usize, 0usize);
     while i < a.len() && j < b.len() {
         match a[i].cmp(&b[j]) {
@@ -275,12 +275,26 @@ pub(crate) fn fn_body_shingle_jaccard(a_blob: &[u8], b_blob: &[u8]) -> f64 {
             }
         }
     }
+    common
+}
+
+pub(super) fn shingle_jaccard(a: &[u64], b: &[u64]) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let common = shingle_intersection(a, b);
     let union = a.len() + b.len() - common;
     if union == 0 {
         0.0
     } else {
         common as f64 / union as f64
     }
+}
+
+pub(crate) fn fn_body_shingle_jaccard(a_blob: &[u8], b_blob: &[u8]) -> f64 {
+    let a = decode_shingles(a_blob);
+    let b = decode_shingles(b_blob);
+    shingle_jaccard(&a, &b)
 }
 
 pub(crate) fn fn_body_anchor(
@@ -864,14 +878,11 @@ fn refresh(c: &mut Connection, root: &Path, id: &str, force: bool) -> Result<(us
     if parsed > 0 || !old.is_empty() || vocab_empty || force {
         rebuild_vocab(&tx)?;
     }
-    tx.execute("INSERT OR REPLACE INTO meta_kv VALUES('search_schema','3')", [])?;
-    tx.execute("INSERT OR REPLACE INTO meta_kv VALUES('arch_schema','1')", [])?;
-    tx.execute("INSERT OR REPLACE INTO meta_kv VALUES('body_schema','1')", [])?;
-    tx.execute("INSERT OR REPLACE INTO meta_kv VALUES('contract_schema','1')", [])?;
-    tx.execute(
-        "INSERT OR REPLACE INTO meta_kv VALUES('vec_model',?1)",
-        [&encoder_fp],
-    )?;
+    meta_kv_set(&tx, "search_schema", "3")?;
+    meta_kv_set(&tx, "arch_schema", "1")?;
+    meta_kv_set(&tx, "body_schema", "1")?;
+    meta_kv_set(&tx, "contract_schema", "1")?;
+    meta_kv_set(&tx, "vec_model", &encoder_fp)?;
     let updated = chrono::Utc::now().to_rfc3339();
     tx.execute("DELETE FROM meta", [])?;
     tx.execute(
@@ -884,7 +895,7 @@ fn refresh(c: &mut Connection, root: &Path, id: &str, force: bool) -> Result<(us
     tx.execute("DELETE FROM meta_kv WHERE key='head'", [])?;
     if skipped == 0 {
         if let Some(head) = head {
-            tx.execute("INSERT INTO meta_kv VALUES('head',?1)", [head])?;
+            meta_kv_set(&tx, "head", &head)?;
         }
     }
     let tree_empty: bool = tx
@@ -917,43 +928,14 @@ fn needs_search_backfill(id: &str) -> bool {
     let Ok(c) = read(&path) else {
         return false;
     };
-    let schema_ver: Option<String> = c
-        .query_row(
-            "SELECT value FROM meta_kv WHERE key='search_schema'",
-            [],
-            |r| r.get(0),
-        )
-        .ok();
-    if schema_ver.as_deref() != Some("3") {
-        return true;
-    }
-    let arch_ver: Option<String> = c
-        .query_row(
-            "SELECT value FROM meta_kv WHERE key='arch_schema'",
-            [],
-            |r| r.get(0),
-        )
-        .ok();
-    if arch_ver.as_deref() != Some("1") {
-        return true;
-    }
-    let contract_ver: Option<String> = c
-        .query_row(
-            "SELECT value FROM meta_kv WHERE key='contract_schema'",
-            [],
-            |r| r.get(0),
-        )
-        .ok();
-    if contract_ver.as_deref() != Some("1") {
+    if meta_kv_get(&c, "search_schema").as_deref() != Some("3")
+        || meta_kv_get(&c, "arch_schema").as_deref() != Some("1")
+        || meta_kv_get(&c, "contract_schema").as_deref() != Some("1")
+    {
         return true;
     }
     if let Some(fp) = crate::semantic::model_fingerprint() {
-        let cur: Option<String> = c
-            .query_row("SELECT value FROM meta_kv WHERE key='vec_model'", [], |r| {
-                r.get(0)
-            })
-            .ok();
-        if cur.as_deref() != Some(fp.as_str()) {
+        if meta_kv_get(&c, "vec_model").as_deref() != Some(fp.as_str()) {
             return true;
         }
     }
@@ -969,40 +951,15 @@ fn backfill_search_index(root: &Path, id: &str) -> Result<()> {
     let mut c = Connection::open(&path)?;
     c.busy_timeout(std::time::Duration::from_secs(5))?;
     schema(&c)?;
-    let schema_ver: Option<String> = c
-        .query_row(
-            "SELECT value FROM meta_kv WHERE key='search_schema'",
-            [],
-            |r| r.get(0),
-        )
-        .ok();
-    let need_docs = schema_ver.as_deref() != Some("3");
-    let arch_ver: Option<String> = c
-        .query_row(
-            "SELECT value FROM meta_kv WHERE key='arch_schema'",
-            [],
-            |r| r.get(0),
-        )
-        .ok();
-    let need_arch = arch_ver.as_deref() != Some("1");
-    let contract_ver: Option<String> = c
-        .query_row(
-            "SELECT value FROM meta_kv WHERE key='contract_schema'",
-            [],
-            |r| r.get(0),
-        )
-        .ok();
-    let need_contracts = contract_ver.as_deref() != Some("1");
+    let need_docs = meta_kv_get(&c, "search_schema").as_deref() != Some("3");
+    let need_arch = meta_kv_get(&c, "arch_schema").as_deref() != Some("1");
+    let need_contracts = meta_kv_get(&c, "contract_schema").as_deref() != Some("1");
     let mut encoder = crate::semantic::Encoder::new();
     let encoder_fp = encoder
         .as_ref()
         .map(|e| e.fingerprint().to_string())
         .unwrap_or_default();
-    let prev_fp: Option<String> = c
-        .query_row("SELECT value FROM meta_kv WHERE key='vec_model'", [], |r| {
-            r.get(0)
-        })
-        .ok();
+    let prev_fp = meta_kv_get(&c, "vec_model");
     let need_vecs = encoder.is_some() && prev_fp.as_deref() != Some(encoder_fp.as_str());
     if !need_docs && !need_arch && !need_contracts && !need_vecs {
         return Ok(());
@@ -1049,6 +1006,7 @@ fn backfill_search_index(root: &Path, id: &str) -> Result<()> {
         let mut nv_ins = tx.prepare_cached(
             "INSERT OR REPLACE INTO node_vecs(node_rowid, file, vec) VALUES(?1, ?2, ?3)",
         )?;
+        let mut pcache = HashMap::new();
         for (fid, rel) in files {
             let nodes: Vec<(i64, String, u32)> = sym_stmt
                 .query_map([fid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -1083,7 +1041,6 @@ fn backfill_search_index(root: &Path, id: &str) -> Result<()> {
             }
             if need_contracts {
                 if let Some(src) = src_opt.as_deref() {
-                    let mut pcache = HashMap::new();
                     if let Some(parsed) = parser::parse_with_cache(&mut pcache, &rel, src) {
                         let _ = tx.execute("DELETE FROM calls WHERE file = ?1", [fid]);
                         if let Ok(mut edge_stmt) = tx.prepare_cached(
@@ -1115,19 +1072,16 @@ fn backfill_search_index(root: &Path, id: &str) -> Result<()> {
     }
     if need_docs {
         rebuild_vocab(&tx)?;
-        tx.execute("INSERT OR REPLACE INTO meta_kv VALUES('search_schema','3')", [])?;
+        meta_kv_set(&tx, "search_schema", "3")?;
     }
     if need_arch {
-        tx.execute("INSERT OR REPLACE INTO meta_kv VALUES('arch_schema','1')", [])?;
+        meta_kv_set(&tx, "arch_schema", "1")?;
     }
     if need_contracts {
-        tx.execute("INSERT OR REPLACE INTO meta_kv VALUES('contract_schema','1')", [])?;
+        meta_kv_set(&tx, "contract_schema", "1")?;
     }
     if need_vecs || prev_fp.is_none() {
-        tx.execute(
-            "INSERT OR REPLACE INTO meta_kv VALUES('vec_model',?1)",
-            [&encoder_fp],
-        )?;
+        meta_kv_set(&tx, "vec_model", &encoder_fp)?;
     }
     tx.commit()?;
     memcache::invalidate(id);
@@ -1320,7 +1274,7 @@ pub fn index_files(root: &Path, id: &str, rel_paths: &[String]) -> Result<usize>
     let updated = chrono::Utc::now().to_rfc3339();
     tx.execute("UPDATE meta SET updated=?1", [&updated])?;
     if let Some(head) = crate::project::git_head_rev(&root) {
-        tx.execute("INSERT OR REPLACE INTO meta_kv VALUES('head',?1)", [head])?;
+        meta_kv_set(&tx, "head", &head)?;
     }
     update_tree_cache(&tx, &updated)?;
     tx.commit()?;

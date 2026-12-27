@@ -85,6 +85,8 @@ aimem code outline --min-lines 120 --limit 15
 aimem code search "batch_search" "read_slices" --mode count
 aimem code search "TODO" --glob "*.rs,*.py" --exclude "*test*"
 aimem code slice "crates/aimem-core/src/text.rs:1-40,80-100" --session s1
+aimem code pack render_task --budget 1200
+aimem code check-diff
 aimem code duplicates --tier all --limit 25
 aimem code duplicates --tier ast --limit 20
 aimem code duplicates --tier near --threshold 0.72
@@ -131,9 +133,23 @@ The desktop app imports approved projects every five seconds while running, incl
 
 CLI-only usage requires no MCP server. Agents that prefer stdio JSON-RPC 2.0 MCP tools can run `aimem mcp`, which shares the same core, SQLite caches, daemon path, and session read deduplication:
 
-- **Memory & handoffs:** `aimem_context`, `aimem_task`, `aimem_search`, `aimem_add`, `aimem_handoff`, `aimem_session_read`.
-- **Code inspection & graph:** `aimem_code_outline`, `aimem_code_search` (up to 20 queries in one pass with `glob`/`exclude`), `aimem_code_slice` (range-scoped session dedup), `aimem_code_duplicates` (`tier`: `all|exact|ast|near|drift`, `threshold`), `aimem_code_brief`, `aimem_code_architecture`, `aimem_code_trace`, `aimem_code_impact`, `aimem_code_explain`.
-- **Checks & release:** `aimem_checks_diagnose`, `aimem_release_readiness`.
+- **Memory & handoffs:** `aimem_context`, `aimem_task`, `aimem_search`, `aimem_add`, `aimem_handoff`, `aimem_memory_utility`, `aimem_session_read`.
+- **Code inspection & graph:** `aimem_code_outline`, `aimem_code_search` (up to 20 queries in one pass with `glob`/`exclude`), `aimem_code_slice` (range-scoped session dedup), `aimem_code_pack` (Multi-LOD edit capsule), `aimem_code_check_diff` (zero-LSP broken refs, arity mismatches, and clone drift), `aimem_code_duplicates` (`tier`: `all|exact|ast|near|drift`, `threshold`), `aimem_code_brief`, `aimem_code_architecture`, `aimem_code_trace`, `aimem_code_impact`, `aimem_code_explain`.
+- **Checks & release:** `aimem_checks_diagnose`, `aimem_checks_regressions`, `aimem_release_readiness`.
+
+## Optional Background Daemon (`aimem daemon`)
+
+The background daemon does **not** auto-start and is **not** required for everyday single-agent CLI or MCP usage: standalone CLI commands run directly against SQLite caches (single-digit ms for `slice`/`outline`, ~200–350 ms for cold `search`/`pack`/`task`), and `aimem mcp` already stays warm for the duration of a session.
+
+Start it manually when working on large repositories (500+ files), running multiple concurrent agents sharing one warm RAM cache (`o200k_base` tokenizer, embeddings, 256-entry LRU), or wanting automatic 2-second background reindexing and `memory_links` verification:
+
+```sh
+aimem daemon start
+aimem daemon status
+aimem daemon stop
+```
+
+The daemon automatically exits after an idle timeout. Set `AIMEM_NO_DAEMON=1` to bypass a running daemon for any CLI command.
 
 ## Automated Releases (GitHub Actions)
 

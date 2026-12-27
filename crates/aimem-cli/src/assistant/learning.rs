@@ -73,38 +73,46 @@ fn adjustment(wins: i64, losses: i64) -> i64 {
     }
 }
 
+fn load_comparison_scores(pid: &str, memories: &[Memory]) -> HashMap<String, i64> {
+    let mut scores = HashMap::new();
+    if !local_dir(pid).join("utility.sqlite").is_file() {
+        return scores;
+    }
+    let Ok(conn) = open(pid) else {
+        return scores;
+    };
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT coalesce(sum(outcome=1),0), coalesce(sum(outcome=-1),0)
+         FROM comparisons WHERE memory=?1 AND revision=?2",
+    ) else {
+        return scores;
+    };
+    for memory in memories {
+        let key = Candidate::new(memory);
+        if let Ok((wins, losses)) =
+            stmt.query_row(params![key.id, key.revision], |row| Ok((row.get(0)?, row.get(1)?)))
+        {
+            scores.insert(memory.id.clone(), adjustment(wins, losses));
+        }
+    }
+    scores
+}
+
 pub(super) fn rank(pid: &str, memories: &mut [Memory]) {
     if memories.len() < 2 || aimem_core::telemetry::is_disabled() {
         return;
     }
     let votes = super::load_feedback_totals(pid);
-    let mut scores = HashMap::new();
-    if local_dir(pid).join("utility.sqlite").is_file() {
-        if let Ok(c) = open(pid) {
-            if let Ok(mut stmt) = c.prepare(
-                "SELECT coalesce(sum(outcome=1),0),coalesce(sum(outcome=-1),0)
-                    FROM comparisons WHERE memory=?1 AND revision=?2",
-            ) {
-                for m in memories.iter() {
-                    let key = Candidate::new(m);
-                    if let Ok((wins, losses)) = stmt.query_row(params![key.id, key.revision], |r| {
-                        Ok((r.get(0)?, r.get(1)?))
-                    }) {
-                        scores.insert(m.id.clone(), adjustment(wins, losses));
-                    }
-                }
-            }
-        }
-    }
+    let scores = load_comparison_scores(pid, memories);
     // A small bounded shift preserves retrieval relevance. No facts are deleted.
     let mut order = HashMap::new();
-    for (i, m) in memories.iter().enumerate() {
-        let (yes, no) = votes.get(&m.id).copied().unwrap_or_default();
-        let delta = scores.get(&m.id).copied().unwrap_or(0)
+    for (i, memory) in memories.iter().enumerate() {
+        let (yes, no) = votes.get(&memory.id).copied().unwrap_or_default();
+        let delta = scores.get(&memory.id).copied().unwrap_or(0)
             + adjustment(yes as i64, no as i64).clamp(-1, 1);
-        order.insert(m.id.clone(), i as i64 * 2 - delta * 3);
+        order.insert(memory.id.clone(), i as i64 * 2 - delta * 3);
     }
-    memories.sort_by_key(|m| order[&m.id]);
+    memories.sort_by_key(|memory| order[&memory.id]);
 }
 
 fn strip_empty_sections(output: &str, headings: &[&str]) -> String {
@@ -138,6 +146,95 @@ fn strip_empty_sections(output: &str, headings: &[&str]) -> String {
         .collect()
 }
 
+fn apply_trial_omission(
+    prefix: &str,
+    exposed: &[(&Candidate, usize)],
+    sections: &mut [(&str, Vec<String>)],
+    output: String,
+) -> Result<(String, String)> {
+    let matching: Vec<_> = exposed
+        .iter()
+        .filter(|(cand, _)| cand.id.starts_with(prefix))
+        .collect();
+    if prefix.trim().is_empty() || matching.len() != 1 {
+        return Err("Expected one visible memory matching --omit-memory".into());
+    }
+    let target = matching[0].0;
+    for (heading, rows) in sections.iter_mut() {
+        if matches!(*heading, "Memory" | "Bugs") {
+            rows.retain(|row| !row.starts_with(&target.marker));
+        }
+    }
+    // Remove exactly one rendered row, without refilling its budget with unrelated facts.
+    let filtered: String = output
+        .split_inclusive('\n')
+        .filter(|row| !row.starts_with(&target.marker))
+        .collect();
+    Ok((target.id.clone(), strip_empty_sections(&filtered, &["Memory", "Bugs"])))
+}
+
+struct BriefingRecord<'a> {
+    pid: &'a str,
+    root: &'a Path,
+    session: Option<&'a str>,
+    trial: Option<&'a str>,
+    baseline: Option<&'a str>,
+    omitted: &'a str,
+    output: &'a str,
+    exposed: &'a [(&'a Candidate, usize)],
+}
+
+fn persist_briefing(record: BriefingRecord<'_>) -> Result<()> {
+    let mut conn = open(record.pid)?;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(err)?;
+    let experiment = record.trial.map(hash);
+    if experiment.is_some() {
+        let conflict: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM briefings WHERE experiment=?1
+                 AND (baseline<>?2 OR session=?3 OR omitted=?4 OR (omitted<>'' AND ?4<>'')))",
+                params![experiment, record.baseline, record.session, record.omitted],
+                |row| row.get(0),
+            )
+            .map_err(err)?;
+        if conflict {
+            return Err("Unmatched baseline, duplicate arm or reused trial session".into());
+        }
+    }
+    tx.execute(
+        "INSERT INTO briefings(workspace,session,experiment,baseline,omitted,tokens) VALUES(?,?,?,?,?,?)",
+        params![
+            workspace(record.root),
+            record.session,
+            experiment,
+            record.baseline,
+            record.omitted,
+            tokens::count(record.output)
+        ],
+    )
+    .map_err(err)?;
+    let briefing_id = tx.last_insert_rowid();
+    for (cand, cost) in record.exposed {
+        if cand.id != record.omitted {
+            tx.execute(
+                "INSERT OR IGNORE INTO shown VALUES(?,?,?,?)",
+                params![briefing_id, cand.id, cand.revision, cost],
+            )
+            .map_err(err)?;
+        }
+    }
+    if briefing_id % 100 == 0 {
+        tx.execute_batch(
+            "DELETE FROM shown WHERE briefing IN (SELECT id FROM briefings WHERE experiment IS NULL AND created<unixepoch()-7776000);
+             DELETE FROM briefings WHERE experiment IS NULL AND created<unixepoch()-7776000;",
+        )
+        .map_err(err)?;
+    }
+    tx.commit().map_err(err)
+}
+
 pub(super) fn prepare(
     req: &TaskRequest,
     pid: &str,
@@ -164,8 +261,8 @@ pub(super) fn prepare(
         .map(hash);
     let mut exposed = Vec::new();
     for row in original.lines() {
-        if let Some(m) = candidates.iter().find(|m| row.starts_with(&m.marker)) {
-            exposed.push((m, tokens::count(row)));
+        if let Some(cand) = candidates.iter().find(|cand| row.starts_with(&cand.marker)) {
+            exposed.push((cand, tokens::count(row)));
         }
     }
     if session.is_none() && trial.is_none() && exposed.is_empty() {
@@ -188,68 +285,21 @@ pub(super) fn prepare(
                 .map_err(err)?,
         ));
         if let Some(prefix) = &req.omit_memory {
-            let matching: Vec<_> = exposed
-                .iter()
-                .filter(|(m, _)| m.id.starts_with(prefix))
-                .collect();
-            if prefix.trim().is_empty() || matching.len() != 1 {
-                return Err("Expected one visible memory matching --omit-memory".into());
-            }
-            let target = matching[0].0;
-            omitted = target.id.clone();
-            for (_, rows) in &mut sections[3..5] {
-                rows.retain(|row| !row.starts_with(&target.marker));
-            }
-            // Remove exactly one rendered row, without refilling its budget with unrelated facts.
-            output = output
-                .split_inclusive('\n')
-                .filter(|row| !row.starts_with(&target.marker))
-                .collect();
-            for (heading, rows) in &sections[3..5] {
-                if rows.is_empty() {
-                    output = output.replace(&format!("## {heading}\n"), "");
-                }
-            }
-            output = strip_empty_sections(&output, &["Memory", "Bugs"]);
+            let (oid, updated) = apply_trial_omission(prefix, &exposed, sections, output)?;
+            omitted = oid;
+            output = updated;
         }
     }
-    let saved = (|| -> Result<()> {
-        let mut c = open(pid)?;
-        let tx = c
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(err)?;
-        let experiment = trial.map(hash);
-        if experiment.is_some() {
-            let conflict: bool = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM briefings WHERE experiment=?1
-                AND (baseline<>?2 OR session=?3 OR omitted=?4 OR (omitted<>'' AND ?4<>'')))",
-                    params![experiment, baseline, session, omitted],
-                    |r| r.get(0),
-                )
-                .map_err(err)?;
-            if conflict {
-                return Err("Unmatched baseline, duplicate arm or reused trial session".into());
-            }
-        }
-        tx.execute("INSERT INTO briefings(workspace,session,experiment,baseline,omitted,tokens) VALUES(?,?,?,?,?,?)",
-            params![workspace(root),session,experiment,baseline,omitted,tokens::count(&output)]).map_err(err)?;
-        let id = tx.last_insert_rowid();
-        for (m, cost) in exposed {
-            if m.id != omitted {
-                tx.execute(
-                    "INSERT OR IGNORE INTO shown VALUES(?,?,?,?)",
-                    params![id, m.id, m.revision, cost],
-                )
-                .map_err(err)?;
-            }
-        }
-        if id % 100 == 0 {
-            tx.execute_batch("DELETE FROM shown WHERE briefing IN (SELECT id FROM briefings WHERE experiment IS NULL AND created<unixepoch()-7776000);
-                DELETE FROM briefings WHERE experiment IS NULL AND created<unixepoch()-7776000;").map_err(err)?;
-        }
-        tx.commit().map_err(err)
-    })();
+    let saved = persist_briefing(BriefingRecord {
+        pid,
+        root,
+        session: session.as_deref(),
+        trial,
+        baseline: baseline.as_deref(),
+        omitted: &omitted,
+        output: &output,
+        exposed: &exposed,
+    });
     if let Err(e) = saved {
         if trial.is_some() {
             return Err(e);
@@ -340,24 +390,51 @@ fn finish(
 
 pub(crate) fn report_value(pid: &str) -> Result<serde_json::Value> {
     if !local_dir(pid).join("utility.sqlite").is_file() {
-        return Ok(serde_json::json!({"memories": []}));
+        return Ok(serde_json::json!({ "memories": [] }));
     }
-    let c = open(pid)?;
-    let mut stmt = c.prepare("WITH usage AS (
-      SELECT memory,revision,count(*) presentations,sum(cost) tokens,count(passed) checked,coalesce(sum(passed),0) passed
-      FROM shown JOIN briefings ON briefing=id GROUP BY memory,revision),
-      pairs AS (SELECT memory,revision,sum(outcome=1) wins,sum(outcome=-1) losses,sum(outcome=0) ties,
-        sum(delta_tokens) extra FROM comparisons GROUP BY memory,revision)
-      SELECT memory,revision,presentations,tokens,checked,passed,coalesce(wins,0),coalesce(losses,0),coalesce(ties,0),coalesce(extra,0)
-      FROM usage LEFT JOIN pairs USING(memory,revision) ORDER BY presentations DESC").map_err(err)?;
-    let rows = stmt.query_map([],|r| {
-        let wins:i64=r.get(6)?;let losses:i64=r.get(7)?;
-        Ok(serde_json::json!({"id":r.get::<_,String>(0)?,"revision":r.get::<_,String>(1)?,
-            "briefings":r.get::<_,i64>(2)?,"memory_tokens":r.get::<_,i64>(3)?,"checked":r.get::<_,i64>(4)?,
-            "passed":r.get::<_,i64>(5)?,"wins":wins,"losses":losses,"ties":r.get::<_,i64>(8)?,
-            "extra_tokens":r.get::<_,i64>(9)?,"paired_adjustment":adjustment(wins,losses)}))
-    }).map_err(err)?.collect::<std::result::Result<Vec<_>,_>>().map_err(err)?;
-    Ok(serde_json::json!({"memories": rows}))
+    let conn = open(pid)?;
+    let mut stmt = conn
+        .prepare(
+            "WITH usage AS (
+               SELECT memory, revision, count(*) presentations, sum(cost) tokens,
+                      count(passed) checked, coalesce(sum(passed), 0) passed
+               FROM shown JOIN briefings ON briefing = id
+               GROUP BY memory, revision
+             ),
+             pairs AS (
+               SELECT memory, revision, sum(outcome = 1) wins, sum(outcome = -1) losses,
+                      sum(outcome = 0) ties, sum(delta_tokens) extra
+               FROM comparisons
+               GROUP BY memory, revision
+             )
+             SELECT memory, revision, presentations, tokens, checked, passed,
+                    coalesce(wins, 0), coalesce(losses, 0), coalesce(ties, 0), coalesce(extra, 0)
+             FROM usage LEFT JOIN pairs USING(memory, revision)
+             ORDER BY presentations DESC",
+        )
+        .map_err(err)?;
+    let rows = stmt
+        .query_map([], |row| {
+            let wins: i64 = row.get(6)?;
+            let losses: i64 = row.get(7)?;
+            Ok(serde_json::json!({
+                "id": row.get::<_, String>(0)?,
+                "revision": row.get::<_, String>(1)?,
+                "briefings": row.get::<_, i64>(2)?,
+                "memory_tokens": row.get::<_, i64>(3)?,
+                "checked": row.get::<_, i64>(4)?,
+                "passed": row.get::<_, i64>(5)?,
+                "wins": wins,
+                "losses": losses,
+                "ties": row.get::<_, i64>(8)?,
+                "extra_tokens": row.get::<_, i64>(9)?,
+                "paired_adjustment": adjustment(wins, losses),
+            }))
+        })
+        .map_err(err)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(err)?;
+    Ok(serde_json::json!({ "memories": rows }))
 }
 
 pub(super) fn report(pid: &str) -> Result<()> {

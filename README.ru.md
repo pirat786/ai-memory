@@ -84,6 +84,8 @@ aimem code outline --min-lines 120 --limit 15
 aimem code search "batch_search" "read_slices" --mode count
 aimem code search "TODO" --glob "*.rs,*.py" --exclude "*test*"
 aimem code slice "crates/aimem-core/src/text.rs:1-40,80-100" --session s1
+aimem code pack render_task --budget 1200
+aimem code check-diff
 aimem code duplicates --tier all --limit 25
 aimem code duplicates --tier ast --limit 20
 aimem code duplicates --tier near --threshold 0.72
@@ -133,9 +135,23 @@ aimem add "Описать итоговый формат файла" --kind arch 
 
 Для работы через CLI сервер MCP не нужен. Агенты, работающие по stdio JSON-RPC 2.0 MCP, могут запускать `aimem mcp` поверх того же ядра, кэшей SQLite, демона и дедупликации чтений:
 
-- **Память и handoff:** `aimem_context`, `aimem_task`, `aimem_search`, `aimem_add`, `aimem_handoff`, `aimem_session_read`.
-- **Инспекция кода и граф:** `aimem_code_outline`, `aimem_code_search` (до 20 запросов за один проход, `glob`/`exclude`), `aimem_code_slice` (дедуп по диапазонам строк), `aimem_code_duplicates` (`tier`: `all|exact|ast|near|drift`, `threshold`), `aimem_code_brief`, `aimem_code_architecture`, `aimem_code_trace`, `aimem_code_impact`, `aimem_code_explain`.
-- **Проверки и релиз:** `aimem_checks_diagnose`, `aimem_release_readiness`.
+- **Память и handoff:** `aimem_context`, `aimem_task`, `aimem_search`, `aimem_add`, `aimem_handoff`, `aimem_memory_utility`, `aimem_session_read`.
+- **Инспекция кода и граф:** `aimem_code_outline`, `aimem_code_search` (до 20 запросов за один проход, `glob`/`exclude`), `aimem_code_slice` (дедуп по диапазонам строк), `aimem_code_pack` (Multi-LOD капсула для правок), `aimem_code_check_diff` (проверка diff без LSP: битые ссылки, арность вызовов и дрейф клонов), `aimem_code_duplicates` (`tier`: `all|exact|ast|near|drift`, `threshold`), `aimem_code_brief`, `aimem_code_architecture`, `aimem_code_trace`, `aimem_code_impact`, `aimem_code_explain`.
+- **Проверки и релиз:** `aimem_checks_diagnose`, `aimem_checks_regressions`, `aimem_release_readiness`.
+
+## Опциональный фоновый демон (`aimem daemon`)
+
+Фоновый демон **не запускается автоматически** и **не обязателен** для обычной работы с одним агентом: команды CLI и так быстро читают кэши SQLite (2–3 мс для `slice`/`outline`, ~200–350 мс для холодных `search`/`pack`/`task`), а `aimem mcp` уже остаётся прогретым всю сессию.
+
+Запускай демон вручную, если работаешь с большим репозиторием (500+ файлов), одновременно запускаешь несколько агентов с общим тёплым RAM-кэшем (токенизатор `o200k_base`, векторы, LRU на 256 записей) или нужна фоновая переиндексация и автопроверка `memory_links` каждые 2 секунды:
+
+```powershell
+aimem daemon start
+aimem daemon status
+aimem daemon stop
+```
+
+При простое демон сам завершается по таймауту. Чтобы разово обойти запущенный демон, задай `AIMEM_NO_DAEMON=1`.
 
 ## Что изменилось в 0.9.0
 

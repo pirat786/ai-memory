@@ -28,10 +28,11 @@ async function openContextPreview() {
     const pct = res.limit_chars ? Math.round((res.used_chars / res.limit_chars) * 100) : 0;
     const entries = Array.isArray(res.entries) ? res.entries : [];
     const itemsHtml = entries.length
-      ? `<div class="preview-entries">${entries.map(e => {
+      ? `<div style="display:flex;flex-direction:column;gap:6px;">${entries.map(e => {
           const state = e.omitted ? 'omitted' : (e.truncated ? 'truncated' : 'included');
-          const reason = e.reason ? ` · ${escapeHtml(e.reason)}` : '';
-          return `<div class="preview-entry" data-state="${state}"><strong>[${escapeHtml(e.kind)}]</strong> ${e.chars} ${escapeHtml(t('charsShort'))} · ${state}${reason}<div class="muted">${escapeHtml(e.snippet)}</div></div>`;
+          const cls = `preview-item-row${e.omitted ? ' omitted' : (e.truncated ? ' truncated' : '')}`;
+          const reason = e.reason ? ` · ${escapeHtml(t(e.reason) || e.reason)}` : '';
+          return `<div class="${cls}"><strong>[${escapeHtml(e.kind)}]</strong> ${e.chars} ${escapeHtml(t('charsShort'))} · ${state}${reason}<div style="color:var(--muted);">${escapeHtml(e.snippet)}</div></div>`;
         }).join('')}</div>`
       : '';
     openToolModal({

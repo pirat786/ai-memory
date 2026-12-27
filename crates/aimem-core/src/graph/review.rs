@@ -601,22 +601,6 @@ fn duplicates_with_opts(root: &Path, c: &Connection, opts: &DuplicateOptions) ->
         }
     }
 
-fn shingle_intersection(a: &[u64], b: &[u64]) -> usize {
-    let (mut i, mut j, mut common) = (0usize, 0usize, 0usize);
-    while i < a.len() && j < b.len() {
-        match a[i].cmp(&b[j]) {
-            std::cmp::Ordering::Less => i += 1,
-            std::cmp::Ordering::Greater => j += 1,
-            std::cmp::Ordering::Equal => {
-                common += 1;
-                i += 1;
-                j += 1;
-            }
-        }
-    }
-    common
-}
-
     // Tier 3: Type-3 near-clones via inverted 5-shingle index
     if matches!(opts.tier, DuplicateTier::All | DuplicateTier::Near) {
         let mut inv: HashMap<u64, Vec<usize>> = HashMap::new();
@@ -671,7 +655,7 @@ fn shingle_intersection(a: &[u64], b: &[u64]) -> usize {
             {
                 continue;
             }
-            let exact_shared = shingle_intersection(&a.body.shingles, &b.body.shingles);
+            let exact_shared = super::shingle_intersection(&a.body.shingles, &b.body.shingles);
             if exact_shared < 10 {
                 continue;
             }
@@ -876,34 +860,20 @@ pub struct DiffCheckReport {
     pub clone_drifts: Vec<String>,
 }
 
-fn baseline_bodies(
+fn read_git_blobs(
     root: &Path,
-    base: Option<&str>,
+    rev: &str,
     selected: &HashSet<String>,
-) -> HashMap<String, Vec<parser::ExtractedBody>> {
-    let mut out = HashMap::new();
-    if selected.is_empty() {
-        return out;
+    mut on_blob: impl FnMut(&str, &str),
+) {
+    if selected.is_empty() || rev.is_empty() || rev.starts_with('-') {
+        return;
     }
-    let rev = base.unwrap_or("HEAD");
-    if rev.starts_with('-') || rev.is_empty() {
-        return out;
-    }
-    let mut cmd = Command::new("git");
-    crate::project::no_window(&mut cmd);
-    let Ok(listing) = cmd
-        .args(["ls-tree", "-r", "-l", "-z", rev, "--"])
-        .current_dir(root)
-        .output()
-    else {
-        return out;
+    let Ok(listing) = git(root, &["ls-tree", "-rlz", rev]) else {
+        return;
     };
-    if !listing.status.success() {
-        return out;
-    }
-    let listing_text = String::from_utf8_lossy(&listing.stdout);
     let mut blobs = Vec::new();
-    for entry in listing_text.split('\0').filter(|s| !s.is_empty()) {
+    for entry in listing.split('\0').filter(|s| !s.is_empty()) {
         let Some((meta, path)) = entry.split_once('\t') else {
             continue;
         };
@@ -916,7 +886,6 @@ fn baseline_bodies(
             blobs.push((norm, parts[2].to_string()));
         }
     }
-    let mut parsers = HashMap::new();
     for chunk in blobs.chunks(128) {
         use std::io::{BufRead, BufReader, Read, Write};
         use std::process::Stdio;
@@ -931,10 +900,7 @@ fn baseline_bodies(
         else {
             break;
         };
-        let Some(mut input) = child.stdin.take() else {
-            continue;
-        };
-        let Some(stdout) = child.stdout.take() else {
+        let (Some(mut input), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             continue;
         };
         let mut output = BufReader::new(stdout);
@@ -959,15 +925,28 @@ fn baseline_bodies(
                 break;
             }
             if let Ok(text) = std::str::from_utf8(&source[..size]) {
-                let bodies = parser::extract_function_bodies_with_cache(&mut parsers, path, text);
-                if !bodies.is_empty() {
-                    out.insert(path.clone(), bodies);
-                }
+                on_blob(path, text);
             }
         }
         drop(input);
         let _ = child.wait();
     }
+}
+
+fn baseline_bodies(
+    root: &Path,
+    base: Option<&str>,
+    selected: &HashSet<String>,
+) -> HashMap<String, Vec<parser::ExtractedBody>> {
+    let mut out = HashMap::new();
+    let rev = base.unwrap_or("HEAD");
+    let mut parsers = HashMap::new();
+    read_git_blobs(root, rev, selected, |path, text| {
+        let bodies = parser::extract_function_bodies_with_cache(&mut parsers, path, text);
+        if !bodies.is_empty() {
+            out.insert(path.to_string(), bodies);
+        }
+    });
     out
 }
 
@@ -1103,37 +1082,14 @@ pub fn check_diff(
     if table_exists(&c, "fn_bodies") {
         let base_map = baseline_bodies(root, base, &changed_set);
         if !base_map.is_empty() {
-            type CurBodyRow = (String, String, u32, Vec<u8>, Vec<u8>, usize, Vec<u64>);
-            let mut cur_bodies: Vec<CurBodyRow> = Vec::new();
+            let cur_records = load_body_records(root, &c).unwrap_or_default();
             let mut cur_exact_by_file_name: HashMap<(String, String), Vec<[u8; 32]>> =
                 HashMap::new();
-            if let Ok(mut stmt) = c.prepare(
-                "SELECT f.path, b.name, b.line, b.exact_hash, b.norm_hash, b.token_count, b.shingles
-                 FROM fn_bodies b JOIN files f ON f.id = b.file",
-            ) {
-                if let Ok(rows) = stmt.query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, u32>(2)?,
-                        r.get::<_, Vec<u8>>(3)?,
-                        r.get::<_, Vec<u8>>(4)?,
-                        r.get::<_, usize>(5)?,
-                        r.get::<_, Vec<u8>>(6)?,
-                    ))
-                }) {
-                    for row in rows.flatten() {
-                        if row.3.len() == 32 {
-                            let eh: [u8; 32] = row.3.clone().try_into().unwrap();
-                            cur_exact_by_file_name
-                                .entry((row.0.replace('\\', "/"), row.1.clone()))
-                                .or_default()
-                                .push(eh);
-                        }
-                        let sh = decode_shingles_blob(&row.6);
-                        cur_bodies.push((row.0.replace('\\', "/"), row.1, row.2, row.3, row.4, row.5, sh));
-                    }
-                }
+            for rec in &cur_records {
+                cur_exact_by_file_name
+                    .entry((rec.file.replace('\\', "/"), rec.body.name.clone()))
+                    .or_default()
+                    .push(rec.body.exact_hash);
             }
 
             let mut modified_keys = HashSet::new();
@@ -1152,37 +1108,18 @@ pub fn check_diff(
 
             let mut seen_alerts = HashSet::new();
             for (mfile, mb) in modified_base {
-                for (ofile, oname, oline, _oexact, onorm, otoks, osh) in &cur_bodies {
-                    if modified_keys.contains(&(ofile.clone(), oname.clone())) {
+                for rec in &cur_records {
+                    let ofile = rec.file.replace('\\', "/");
+                    if modified_keys.contains(&(ofile.clone(), rec.body.name.clone())) {
                         continue;
                     }
-                    let pct = if onorm.as_slice() == mb.norm_hash.as_slice() && *otoks >= 14 {
+                    let pct = if rec.body.norm_hash == mb.norm_hash && rec.body.token_count >= 14 {
                         Some(100u32)
-                    } else if mb.shingles.len() >= 10 && osh.len() >= 10 {
-                        let ratio = mb.token_count.min(*otoks) as f64
-                            / mb.token_count.max(*otoks).max(1) as f64;
+                    } else if mb.shingles.len() >= 10 && rec.body.shingles.len() >= 10 {
+                        let ratio = mb.token_count.min(rec.body.token_count) as f64
+                            / mb.token_count.max(rec.body.token_count).max(1) as f64;
                         if ratio >= 0.60 {
-                            let common = {
-                                let (mut i, mut j, mut cnt) = (0usize, 0usize, 0usize);
-                                while i < mb.shingles.len() && j < osh.len() {
-                                    match mb.shingles[i].cmp(&osh[j]) {
-                                        std::cmp::Ordering::Less => i += 1,
-                                        std::cmp::Ordering::Greater => j += 1,
-                                        std::cmp::Ordering::Equal => {
-                                            cnt += 1;
-                                            i += 1;
-                                            j += 1;
-                                        }
-                                    }
-                                }
-                                cnt
-                            };
-                            let union = mb.shingles.len() + osh.len() - common;
-                            let j = if union == 0 {
-                                0.0
-                            } else {
-                                common as f64 / union as f64
-                            };
+                            let j = super::shingle_jaccard(&mb.shingles, &rec.body.shingles);
                             (j >= 0.72).then_some((j * 100.0).round() as u32)
                         } else {
                             None
@@ -1191,10 +1128,15 @@ pub fn check_diff(
                         None
                     };
                     if let Some(p) = pct {
-                        if seen_alerts.insert((mfile.to_string(), mb.name.clone(), ofile.clone(), oname.clone())) {
+                        if seen_alerts.insert((
+                            mfile.to_string(),
+                            mb.name.clone(),
+                            ofile.clone(),
+                            rec.body.name.clone(),
+                        )) {
                             clone_drifts.push(format!(
-                                "[clone-drift] Modified {mfile}:{}, which matched {ofile}:L{oline} ({oname}) ({p}% AST clone) — verify if it needs the same change",
-                                mb.name
+                                "[clone-drift] Modified {mfile}:{}, which matched {ofile}:L{} ({}) ({p}% AST clone) — verify if it needs the same change",
+                                mb.name, rec.body.line, rec.body.name
                             ));
                             if clone_drifts.len() >= lim {
                                 break;

@@ -565,53 +565,52 @@ fn cache_key(op: &DaemonOp) -> Option<String> {
     }
 }
 
+fn watched_graph_stamp(
+    state: &ServerState,
+    cwd: Option<&Path>,
+) -> (String, String, bool, Vec<String>) {
+    let proj = detect_project(cwd);
+    let (dirty, fresh_hint, dirty_files) = register_watched(state, &proj.id, &proj.root_path);
+    let gs = file_stamp(&graph::graph_db_path(&proj.id));
+    (proj.id, format!("{gs}|{dirty}"), fresh_hint, dirty_files)
+}
+
 fn request_stamp(op: &DaemonOp, state: &ServerState) -> (String, bool, Option<Vec<String>>) {
     let mem = memory_stamp();
     match op {
         DaemonOp::Task(req) => {
-            let proj = detect_project(req.cwd.as_deref());
-            let (dirty, fresh_hint, dirty_files) = register_watched(state, &proj.id, &proj.root_path);
-            let gs = file_stamp(&graph::graph_db_path(&proj.id));
-            if req.code_only { return (format!("{gs}|{dirty}"), fresh_hint, None); }
+            let (proj_id, gs_dirty, fresh_hint, dirty_files) =
+                watched_graph_stamp(state, req.cwd.as_deref());
+            if req.code_only {
+                return (gs_dirty, fresh_hint, None);
+            }
             let prefetched = req.base.is_none().then_some(dirty_files);
-            let ranking = crate::assistant::ranking_stamp(&proj.id);
-            (format!("{mem}|{gs}|{dirty}|{ranking}"), fresh_hint, prefetched)
+            let ranking = crate::assistant::ranking_stamp(&proj_id);
+            (format!("{mem}|{gs_dirty}|{ranking}"), fresh_hint, prefetched)
         }
         DaemonOp::CodeTree { cwd, .. } | DaemonOp::CodeCallers { cwd, .. } => {
-            let proj = detect_project(cwd.as_deref());
-            let (dirty, fresh_hint, _) = register_watched(state, &proj.id, &proj.root_path);
-            let gs = file_stamp(&graph::graph_db_path(&proj.id));
-            (format!("{mem}|{gs}|{dirty}"), fresh_hint, None)
+            let (_, gs_dirty, fresh_hint, _) = watched_graph_stamp(state, cwd.as_deref());
+            (format!("{mem}|{gs_dirty}"), fresh_hint, None)
         }
         DaemonOp::CodeBrief(req) => {
-            let proj = detect_project(req.cwd.as_deref());
-            let (dirty, fresh_hint, _) = register_watched(state, &proj.id, &proj.root_path);
-            let gs = file_stamp(&graph::graph_db_path(&proj.id));
-            (format!("{mem}|{gs}|{dirty}"), fresh_hint, None)
-        }
-        DaemonOp::CodeOutline(req) => {
-            let proj = detect_project(req.cwd.as_deref());
-            let (dirty, fresh_hint, _) = register_watched(state, &proj.id, &proj.root_path);
-            let gs = file_stamp(&graph::graph_db_path(&proj.id));
-            (format!("{gs}|{dirty}"), fresh_hint, None)
-        }
-        DaemonOp::CodeSearch(req) => {
-            let proj = detect_project(req.cwd.as_deref());
-            let (dirty, fresh_hint, _) = register_watched(state, &proj.id, &proj.root_path);
-            let gs = file_stamp(&graph::graph_db_path(&proj.id));
-            (format!("{gs}|{dirty}"), fresh_hint, None)
+            let (_, gs_dirty, fresh_hint, _) = watched_graph_stamp(state, req.cwd.as_deref());
+            (format!("{mem}|{gs_dirty}"), fresh_hint, None)
         }
         DaemonOp::CodePack(req) => {
-            let proj = detect_project(req.cwd.as_deref());
-            let (dirty, fresh_hint, _) = register_watched(state, &proj.id, &proj.root_path);
-            let gs = file_stamp(&graph::graph_db_path(&proj.id));
-            (format!("{mem}|{gs}|{dirty}"), fresh_hint, None)
+            let (_, gs_dirty, fresh_hint, _) = watched_graph_stamp(state, req.cwd.as_deref());
+            (format!("{mem}|{gs_dirty}"), fresh_hint, None)
+        }
+        DaemonOp::CodeOutline(req) => {
+            let (_, gs_dirty, fresh_hint, _) = watched_graph_stamp(state, req.cwd.as_deref());
+            (gs_dirty, fresh_hint, None)
+        }
+        DaemonOp::CodeSearch(req) => {
+            let (_, gs_dirty, fresh_hint, _) = watched_graph_stamp(state, req.cwd.as_deref());
+            (gs_dirty, fresh_hint, None)
         }
         DaemonOp::CodeDuplicates(req) => {
-            let proj = detect_project(req.cwd.as_deref());
-            let (dirty, fresh_hint, _) = register_watched(state, &proj.id, &proj.root_path);
-            let gs = file_stamp(&graph::graph_db_path(&proj.id));
-            (format!("{gs}|{dirty}"), fresh_hint, None)
+            let (_, gs_dirty, fresh_hint, _) = watched_graph_stamp(state, req.cwd.as_deref());
+            (gs_dirty, fresh_hint, None)
         }
         DaemonOp::Context(req) => {
             let proj = detect_project(req.cwd.as_deref());
@@ -627,6 +626,79 @@ fn request_stamp(op: &DaemonOp, state: &ServerState) -> (String, bool, Option<Ve
             (format!("{mem}|{}", proj.id), false, None)
         }
         _ => (mem, false, None),
+    }
+}
+
+fn build_status_response(state: &ServerState) -> DaemonResponse {
+    let (cached_projects, cached_vectors) = graph::memory_cache_stats();
+    let watched_projects = state.watched.read().map(|m| m.len()).unwrap_or(0);
+    let query_cache_entries = state.cache.lock().map(|c| c.len()).unwrap_or(0);
+    let payload = StatusPayload {
+        running: true,
+        pid: std::process::id(),
+        port: state.port,
+        version: env!("CARGO_PKG_VERSION").into(),
+        uptime_secs: state.started_at.elapsed().as_secs(),
+        tokenizer_ready: state.tokenizer_ready.load(Ordering::Relaxed),
+        model_ready: state.model_ready.load(Ordering::Relaxed),
+        model_mode: semantic::model_mode().into(),
+        watched_projects,
+        cached_projects,
+        cached_vectors,
+        query_cache_entries,
+        query_cache_hits: state.query_hits.load(Ordering::Relaxed),
+        query_cache_misses: state.query_misses.load(Ordering::Relaxed),
+        bg_reindexes: state.bg_reindexes.load(Ordering::Relaxed),
+    };
+    DaemonResponse {
+        ok: true,
+        stdout: serde_json::to_string(&payload).unwrap_or_default(),
+        ..Default::default()
+    }
+}
+
+fn dispatch_query(
+    op: DaemonOp,
+    skip_verify: bool,
+    prefetched_changes: Option<Vec<String>>,
+) -> Result<CapturedOutput, String> {
+    match op {
+        DaemonOp::Context(req) => crate::render_context(req),
+        DaemonOp::Search(req) => crate::render_search(req),
+        DaemonOp::Task(req) => crate::assistant::render_task(&req, skip_verify, prefetched_changes),
+        DaemonOp::CodeCallers { cwd, query } => {
+            let project = detect_project(cwd.as_deref());
+            crate::code::render_symbol_query(
+                &project,
+                &crate::code::Action::Callers(query.clone()),
+                &query,
+                skip_verify,
+            )
+            .map_err(|e| e.to_string())
+        }
+        DaemonOp::CodeTree { cwd, json } => {
+            crate::code::render_tree(cwd.as_deref(), json, skip_verify).map_err(|e| e.to_string())
+        }
+        DaemonOp::CodeBrief(req) => {
+            crate::code::render_brief(req.cwd.as_deref(), &req.target, req.limit, req.json, skip_verify)
+                .map_err(|e| e.to_string())
+        }
+        DaemonOp::CodeOutline(req) => crate::code::render_outline(&req).map_err(|e| e.to_string()),
+        DaemonOp::CodeSearch(req) => crate::code::render_search(&req).map_err(|e| e.to_string()),
+        DaemonOp::CodePack(req) => crate::code::render_pack(
+            req.cwd.as_deref(),
+            &req.target,
+            req.budget,
+            None,
+            false,
+            req.json,
+            skip_verify,
+        )
+        .map_err(|e| e.to_string()),
+        DaemonOp::CodeDuplicates(req) => {
+            crate::code::render_duplicates(&req, skip_verify).map_err(|e| e.to_string())
+        }
+        _ => unreachable!(),
     }
 }
 
@@ -651,31 +723,7 @@ fn execute_op(op: DaemonOp, state: &ServerState) -> DaemonResponse {
         };
     }
     if matches!(op, DaemonOp::Status) {
-        let (cached_projects, cached_vectors) = graph::memory_cache_stats();
-        let watched_projects = state.watched.read().map(|m| m.len()).unwrap_or(0);
-        let query_cache_entries = state.cache.lock().map(|c| c.len()).unwrap_or(0);
-        let payload = StatusPayload {
-            running: true,
-            pid: std::process::id(),
-            port: state.port,
-            version: env!("CARGO_PKG_VERSION").into(),
-            uptime_secs: state.started_at.elapsed().as_secs(),
-            tokenizer_ready: state.tokenizer_ready.load(Ordering::Relaxed),
-            model_ready: state.model_ready.load(Ordering::Relaxed),
-            model_mode: semantic::model_mode().into(),
-            watched_projects,
-            cached_projects,
-            cached_vectors,
-            query_cache_entries,
-            query_cache_hits: state.query_hits.load(Ordering::Relaxed),
-            query_cache_misses: state.query_misses.load(Ordering::Relaxed),
-            bg_reindexes: state.bg_reindexes.load(Ordering::Relaxed),
-        };
-        return DaemonResponse {
-            ok: true,
-            stdout: serde_json::to_string(&payload).unwrap_or_default(),
-            ..Default::default()
-        };
+        return build_status_response(state);
     }
     if let DaemonOp::NotifyChange { cwd, files } = op {
         let proj = detect_project(Some(&cwd));
@@ -722,47 +770,7 @@ fn execute_op(op: DaemonOp, state: &ServerState) -> DaemonResponse {
     }
     state.query_misses.fetch_add(1, Ordering::Relaxed);
 
-    let result: Result<CapturedOutput, String> = match op {
-        DaemonOp::Context(req) => crate::render_context(req),
-        DaemonOp::Search(req) => crate::render_search(req),
-        DaemonOp::Task(req) => crate::assistant::render_task(&req, skip_verify, prefetched_changes),
-        DaemonOp::CodeCallers { cwd, query } => {
-            let project = detect_project(cwd.as_deref());
-            crate::code::render_symbol_query(&project, &crate::code::Action::Callers(query.clone()), &query, skip_verify)
-                .map_err(|e| e.to_string())
-        }
-        DaemonOp::CodeTree { cwd, json } => {
-            crate::code::render_tree(cwd.as_deref(), json, skip_verify).map_err(|e| e.to_string())
-        }
-        DaemonOp::CodeBrief(req) => {
-            crate::code::render_brief(req.cwd.as_deref(), &req.target, req.limit, req.json, skip_verify)
-                .map_err(|e| e.to_string())
-        }
-        DaemonOp::CodeOutline(req) => {
-            crate::code::render_outline(&req).map_err(|e| e.to_string())
-        }
-        DaemonOp::CodeSearch(req) => {
-            crate::code::render_search(&req).map_err(|e| e.to_string())
-        }
-        DaemonOp::CodePack(req) => {
-            crate::code::render_pack(
-                req.cwd.as_deref(),
-                &req.target,
-                req.budget,
-                None,
-                false,
-                req.json,
-                skip_verify,
-            )
-            .map_err(|e| e.to_string())
-        }
-        DaemonOp::CodeDuplicates(req) => {
-            crate::code::render_duplicates(&req, skip_verify).map_err(|e| e.to_string())
-        }
-        _ => unreachable!(),
-    };
-
-    match result {
+    match dispatch_query(op, skip_verify, prefetched_changes) {
         Ok(cap) => {
             if let Some(k) = key {
                 if let Ok(mut cache) = state.cache.lock() {
@@ -1122,25 +1130,28 @@ fn spawn_detached_daemon(exe: &Path, idle_minutes: u64) -> Result<(), String> {
         .map_err(|e| format!("Failed to spawn daemon: {e}"))
 }
 
+fn ping_running() -> Option<DaemonInfo> {
+    let info = load_info()?;
+    send_raw(&info, &DaemonOp::Ping)
+        .is_some_and(|r| r.is_ok_and(|x| x.ok))
+        .then_some(info)
+}
+
 pub fn run(action: Action) -> Result<(), String> {
     match action {
         Action::Serve { idle_minutes } => serve(idle_minutes),
         Action::Start { idle_minutes } => {
-            if let Some(info) = load_info() {
-                if send_raw(&info, &DaemonOp::Ping).is_some_and(|r| r.is_ok_and(|x| x.ok)) {
-                    println!("Daemon already running (pid={}, port={})", info.pid, info.port);
-                    return Ok(());
-                }
+            if let Some(info) = ping_running() {
+                println!("Daemon already running (pid={}, port={})", info.pid, info.port);
+                return Ok(());
             }
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             spawn_detached_daemon(&exe, idle_minutes)?;
             let deadline = Instant::now() + Duration::from_secs(5);
             while Instant::now() < deadline {
-                if let Some(info) = load_info() {
-                    if send_raw(&info, &DaemonOp::Ping).is_some_and(|r| r.is_ok_and(|x| x.ok)) {
-                        println!("Daemon started (pid={}, port={})", info.pid, info.port);
-                        return Ok(());
-                    }
+                if let Some(info) = ping_running() {
+                    println!("Daemon started (pid={}, port={})", info.pid, info.port);
+                    return Ok(());
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }

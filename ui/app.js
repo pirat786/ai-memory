@@ -11,6 +11,7 @@ const loadedMemoriesMap = new Map();
 const selectedIds = new Set();
 let breakdownOpen = false;
 let toolModalCopyPayload = '';
+let availableUpdateVersion = null;
 
 const ACCENT_PRESETS = {
   blue: { accent: '#58a6ff', soft: 'rgba(88, 166, 255, 0.14)' },
@@ -306,6 +307,33 @@ async function handleGoogleAction() {
   }
 }
 
+function selectProject(projectId, { reloadProjects = false } = {}) {
+  currentProjectId = projectId;
+  setActiveProjectItem(projectId);
+  refreshDashboard({ projects: reloadProjects, reset: true });
+}
+
+async function withBusyButton(btnOrId, fn, { busyText = null, restoreText = null } = {}) {
+  const btn = typeof btnOrId === 'string' ? document.getElementById(btnOrId) : btnOrId;
+  if (btn) {
+    btn.disabled = true;
+    if (busyText !== null) btn.textContent = busyText;
+  }
+  try {
+    return await fn();
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      if (restoreText !== null) {
+        const next = typeof restoreText === 'function' ? restoreText() : restoreText;
+        if (next !== null && (busyText === null || btn.textContent === busyText)) {
+          btn.textContent = next;
+        }
+      }
+    }
+  }
+}
+
 async function loadProjects() {
   const projects = await invoke('list_projects');
   graphProjectChanged(projects);
@@ -316,11 +344,7 @@ async function loadProjects() {
   allEl.className = 'project-item' + (currentProjectId === 'all' ? ' active' : '');
   allEl.dataset.projectId = 'all';
   allEl.innerHTML = `<div><div class="project-name">${escapeHtml(t('allProjects'))}</div><div class="project-sub">${escapeHtml(t('allProjectsSub'))}</div></div>`;
-  allEl.onclick = () => {
-    currentProjectId = 'all';
-    setActiveProjectItem('all');
-    refreshDashboard({ reset: true });
-  };
+  allEl.onclick = () => selectProject('all');
   list.appendChild(allEl);
 
   for (const p of projects) {
@@ -334,11 +358,7 @@ async function loadProjects() {
       </div>
       <span class="badge">${p.count}</span>
     `;
-    el.onclick = () => {
-      currentProjectId = p.id;
-      setActiveProjectItem(p.id);
-      refreshDashboard({ reset: true });
-    };
+    el.onclick = () => selectProject(p.id);
     list.appendChild(el);
   }
 
@@ -411,17 +431,15 @@ function filterByAgentFromAnalytics(agent) {
 }
 
 async function compactDatabase() {
-  const btn = document.getElementById('compactDbBtn');
-  btn.disabled = true;
-  try {
-    const rep = await invoke('compact_db');
-    toast(`${t('compactDone')}: ${formatBytes(rep.size_before)} -> ${formatBytes(rep.size_after)}`);
-    await loadAnalytics();
-  } catch (e) {
-    toast(String(e));
-  } finally {
-    btn.disabled = false;
-  }
+  await withBusyButton('compactDbBtn', async () => {
+    try {
+      const rep = await invoke('compact_db');
+      toast(`${t('compactDone')}: ${formatBytes(rep.size_before)} -> ${formatBytes(rep.size_after)}`);
+      await loadAnalytics();
+    } catch (e) {
+      toast(String(e));
+    }
+  });
 }
 
 async function loadAnalytics() {
@@ -476,7 +494,7 @@ async function loadAnalytics() {
       .map((item) => {
         const pct = (item.chars / totalChars) * 100;
         const color = KIND_COLORS[item.key] || 'var(--muted)';
-        return `<div class="meter-seg" style="width:${pct}%;background:${color};" title="${escapeHtml(item.key)}: ${item.count} (${pct.toFixed(1)}%)" onclick="filterByKindFromAnalytics('${escapeHtml(item.key)}')"></div>`;
+        return `<div class="meter-seg" style="width:${pct}%;background:${color};" title="${escapeHtml(item.key)}: ${item.count} (${pct.toFixed(1)}%)" data-analytics-kind="${escapeHtml(item.key)}"></div>`;
       })
       .join('');
 
@@ -484,16 +502,16 @@ async function loadAnalytics() {
       .map((item) => {
         const pct = ((item.chars / totalChars) * 100).toFixed(1);
         const color = KIND_COLORS[item.key] || 'var(--muted)';
-        return `<span class="legend-item" onclick="filterByKindFromAnalytics('${escapeHtml(item.key)}')"><span class="dot" style="background:${color};"></span><strong>${escapeHtml(item.key)}</strong> ${item.count} (${pct}%)</span>`;
+        return `<span class="legend-item" data-analytics-kind="${escapeHtml(item.key)}"><span class="dot" style="background:${color};"></span><strong>${escapeHtml(item.key)}</strong> ${item.count} (${pct}%)</span>`;
       })
       .join('');
 
     const bdEl = document.getElementById('analyticsBreakdown');
-    const renderBreakdownCol = (title, items, onclickFor, prefix = '') => `
+    const renderBreakdownCol = (title, items, dataAttr, prefix = '') => `
       <div class="breakdown-col">
         <h4>${escapeHtml(title)}</h4>
         ${items.map((item) => `
-          <div class="breakdown-row" onclick="${onclickFor(escapeHtml(item.key))}">
+          <div class="breakdown-row" ${dataAttr}="${escapeHtml(item.key)}">
             <span>${prefix}${escapeHtml(item.key)}</span>
             <span>${item.count} ${escapeHtml(t('entriesShort'))} · ${item.chars.toLocaleString()}</span>
           </div>
@@ -503,14 +521,14 @@ async function loadAnalytics() {
     let bdHtml = renderBreakdownCol(
       t('agentsBreakdownLabel'),
       a.by_agent,
-      (k) => `filterByAgentFromAnalytics('${k}')`,
+      'data-analytics-agent',
       '@'
     );
     if (isAll && a.top_projects.length) {
       bdHtml += renderBreakdownCol(
         t('topProjectsLabel'),
         a.top_projects,
-        (k) => `currentProjectId='${k}';loadProjects();loadAnalytics();resetAndLoadMemories();`
+        'data-analytics-project'
       );
     }
     bdEl.innerHTML = bdHtml;
@@ -700,7 +718,7 @@ async function openDuplicatesFinder() {
                 <div><span class="pill kind-${escapeHtml(m.kind)}">${escapeHtml(m.kind)}</span> <span class="badge">${escapeHtml(m.project_id)}</span> <span class="memory-time">${new Date(m.updated_at).toLocaleString()}</span></div>
                 <div style="margin-top:4px;white-space:pre-wrap;">${escapeHtml(m.content)}</div>
               </div>
-              <button class="btn-sm danger" onclick="deleteDuplicateItem('${escapeHtml(m.id)}')">${escapeHtml(t('delete'))}</button>
+              <button class="btn-sm danger" data-delete-dup="${escapeHtml(m.id)}">${escapeHtml(t('delete'))}</button>
             </div>
           `).join('')}
         </div>
@@ -902,19 +920,16 @@ async function importMemories() {
 async function syncNow() {
   const btn = document.getElementById('googleActionBtn');
   const prev = btn.textContent;
-  btn.disabled = true;
-  btn.textContent = t('syncing');
-  try {
-    const res = await invoke('sync_now');
-    toast(`+${res.merged.memories_added} / ~${res.merged.memories_updated}`);
-    await refreshDashboard({ status: true, projects: true });
-  } catch (e) {
-    toast(String(e));
-    await loadStatus();
-  } finally {
-    btn.disabled = false;
-    if (btn.textContent === t('syncing')) btn.textContent = prev;
-  }
+  await withBusyButton(btn, async () => {
+    try {
+      const res = await invoke('sync_now');
+      toast(`+${res.merged.memories_added} / ~${res.merged.memories_updated}`);
+      await refreshDashboard({ status: true, projects: true });
+    } catch (e) {
+      toast(String(e));
+      await loadStatus();
+    }
+  }, { busyText: t('syncing'), restoreText: prev });
 }
 
 async function openSettings() {
@@ -938,27 +953,25 @@ async function openSettings() {
 }
 
 async function importInbox() {
-  const button = document.getElementById('importInboxBtn');
-  button.disabled = true;
-  try {
-    const report = await invoke('import_inbox_now');
-    const labels = {
-      imported: 'inboxImported',
-      duplicates: 'inboxDuplicates',
-      skipped: 'inboxSkipped',
-      invalid: 'inboxInvalid',
-      pending: 'inboxPending',
-    };
-    toast(Object.entries(labels).map(([key, label]) => `${t(label)} ${report[key]}`).join(' · '));
-    if (report.imported) {
-      await loadProjects();
-      await loadMemories();
+  await withBusyButton('importInboxBtn', async () => {
+    try {
+      const report = await invoke('import_inbox_now');
+      const labels = {
+        imported: 'inboxImported',
+        duplicates: 'inboxDuplicates',
+        skipped: 'inboxSkipped',
+        invalid: 'inboxInvalid',
+        pending: 'inboxPending',
+      };
+      toast(Object.entries(labels).map(([key, label]) => `${t(label)} ${report[key]}`).join(' · '));
+      if (report.imported) {
+        await loadProjects();
+        await loadMemories();
+      }
+    } catch (err) {
+      toast(String(err));
     }
-  } catch (err) {
-    toast(String(err));
-  } finally {
-    button.disabled = false;
-  }
+  });
 }
 
 function closeSettings() {
@@ -972,70 +985,63 @@ async function disconnectGoogle() {
 }
 
 async function saveSettings() {
-  const button = document.getElementById('saveCfgBtn');
-  button.disabled = true;
-  try {
-    const scanDirs = document.getElementById('cfgScanDirs').value.split(/[\r\n,;]+/)
-      .map((value) => value.trim()).filter(Boolean);
-    const projects = document.getElementById('inboxProjects').value.split(/\r?\n/)
-      .map((value) => value.trim()).filter(Boolean);
+  await withBusyButton('saveCfgBtn', async () => {
+    try {
+      const scanDirs = document.getElementById('cfgScanDirs').value.split(/[\r\n,;]+/)
+        .map((value) => value.trim()).filter(Boolean);
+      const projects = document.getElementById('inboxProjects').value.split(/\r?\n/)
+        .map((value) => value.trim()).filter(Boolean);
 
-    await invoke('save_inbox_settings', {
-      directory: document.getElementById('inboxDirectory').value,
-      projects,
-    });
-    await invoke('save_settings', {
-      deviceName: document.getElementById('cfgDevice').value,
-      googleClientId: null,
-      googleClientSecret: null,
-      autoSync: document.getElementById('cfgAutoSync').checked,
-      scanDirs,
-      contextMaxChars: Number(document.getElementById('cfgContextMaxChars').value) || 12000,
-    });
-    await invoke('set_autostart', {
-      enabled: document.getElementById('cfgAutostart').checked,
-    });
+      await invoke('save_inbox_settings', {
+        directory: document.getElementById('inboxDirectory').value,
+        projects,
+      });
+      await invoke('save_settings', {
+        deviceName: document.getElementById('cfgDevice').value,
+        googleClientId: null,
+        googleClientSecret: null,
+        autoSync: document.getElementById('cfgAutoSync').checked,
+        scanDirs,
+        contextMaxChars: Number(document.getElementById('cfgContextMaxChars').value) || 12000,
+      });
+      await invoke('set_autostart', {
+        enabled: document.getElementById('cfgAutostart').checked,
+      });
 
-    uiPrefs.showAnalytics = document.getElementById('optShowAnalytics').checked;
-    uiPrefs.compactCards = document.getElementById('optCompactCards').checked;
-    const mdChanged = uiPrefs.renderMarkdown !== document.getElementById('optRenderMarkdown').checked;
-    uiPrefs.renderMarkdown = document.getElementById('optRenderMarkdown').checked;
-    uiPrefs.budgetWarnPct = Number(document.getElementById('optBudgetWarn').value) || 80;
-    uiPrefs.density = document.getElementById('optDensity').value || 'normal';
-    saveUiPrefs();
-    applyUiPrefs();
+      uiPrefs.showAnalytics = document.getElementById('optShowAnalytics').checked;
+      uiPrefs.compactCards = document.getElementById('optCompactCards').checked;
+      const mdChanged = uiPrefs.renderMarkdown !== document.getElementById('optRenderMarkdown').checked;
+      uiPrefs.renderMarkdown = document.getElementById('optRenderMarkdown').checked;
+      uiPrefs.budgetWarnPct = Number(document.getElementById('optBudgetWarn').value) || 80;
+      uiPrefs.density = document.getElementById('optDensity').value || 'normal';
+      saveUiPrefs();
+      applyUiPrefs();
 
-    toast(t('settingsSaved'));
-    closeSettings();
-    await loadStatus();
-    await loadAnalytics();
-    if (mdChanged) await loadMemories();
-  } catch (err) {
-    toast(String(err));
-  } finally {
-    button.disabled = false;
-  }
+      toast(t('settingsSaved'));
+      closeSettings();
+      await loadStatus();
+      await loadAnalytics();
+      if (mdChanged) await loadMemories();
+    } catch (err) {
+      toast(String(err));
+    }
+  });
 }
 
 async function authGoogle() {
-  const btn = document.getElementById('googleActionBtn');
-  btn.disabled = true;
-  btn.textContent = t('waitingBrowser');
-  try {
-    await invoke('auth_google');
-    toast(t('googleOk'));
-    closeSettings();
-    await loadStatus();
-    await syncNow();
-  } catch (e) {
-    toast(String(e));
-    await loadStatus();
-  } finally {
-    btn.disabled = false;
-  }
+  await withBusyButton('googleActionBtn', async () => {
+    try {
+      await invoke('auth_google');
+      toast(t('googleOk'));
+      closeSettings();
+      await loadStatus();
+      await syncNow();
+    } catch (e) {
+      toast(String(e));
+      await loadStatus();
+    }
+  }, { busyText: t('waitingBrowser') });
 }
-
-let availableUpdateVersion = null;
 
 function showUpdateButton(version) {
   if (!version) return;
@@ -1046,40 +1052,32 @@ function showUpdateButton(version) {
 }
 
 async function checkForUpdates() {
-  const btn = document.getElementById('checkUpdateBtn');
-  if (btn) {
-    btn.disabled = true;
-    btn.textContent = t('checkingUpdates');
-  }
-  try {
-    const version = await invoke('check_update');
-    if (version) {
-      showUpdateButton(version);
-      toast(t('updateAvailable') + version);
-    } else {
-      toast(t('upToDate'));
+  await withBusyButton('checkUpdateBtn', async () => {
+    try {
+      const version = await invoke('check_update');
+      if (version) {
+        showUpdateButton(version);
+        toast(t('updateAvailable') + version);
+      } else {
+        toast(t('upToDate'));
+      }
+    } catch (e) {
+      toast(t('updateErr') + e);
     }
-  } catch (e) {
-    toast(t('updateErr') + e);
-  } finally {
-    if (btn) {
-      btn.disabled = false;
-      btn.textContent = t('checkUpdateBtn');
-    }
-  }
+  }, { busyText: t('checkingUpdates'), restoreText: () => t('checkUpdateBtn') });
 }
 
 async function installUpdate() {
-  const btn = document.getElementById('updateBtn');
-  btn.disabled = true;
-  btn.textContent = t('updating');
-  try {
-    await invoke('install_update');
-  } catch (e) {
-    toast(t('updateErr') + e);
-    btn.disabled = false;
-    btn.textContent = availableUpdateVersion ? t('updateTo') + availableUpdateVersion : t('updateTo');
-  }
+  await withBusyButton('updateBtn', async () => {
+    try {
+      await invoke('install_update');
+    } catch (e) {
+      toast(t('updateErr') + e);
+    }
+  }, {
+    busyText: t('updating'),
+    restoreText: () => (availableUpdateVersion ? t('updateTo') + availableUpdateVersion : t('updateTo')),
+  });
 }
 
 function escapeHtml(str) {
@@ -1087,6 +1085,18 @@ function escapeHtml(str) {
 }
 
 (async () => {
+  document.getElementById('analyticsPanel').addEventListener('click', (e) => {
+    const kindEl = e.target.closest('[data-analytics-kind]');
+    if (kindEl) return filterByKindFromAnalytics(kindEl.dataset.analyticsKind);
+    const agentEl = e.target.closest('[data-analytics-agent]');
+    if (agentEl) return filterByAgentFromAnalytics(agentEl.dataset.analyticsAgent);
+    const projEl = e.target.closest('[data-analytics-project]');
+    if (projEl) return selectProject(projEl.dataset.analyticsProject, { reloadProjects: true });
+  });
+  document.getElementById('toolModalBody').addEventListener('click', (e) => {
+    const dupBtn = e.target.closest('[data-delete-dup]');
+    if (dupBtn) return deleteDuplicateItem(dupBtn.dataset.deleteDup);
+  });
   document.getElementById('memoriesList').addEventListener('change', (e) => {
     const cb = e.target.closest('[data-select-id]');
     if (cb) toggleSelectMemory(cb.dataset.selectId, cb.checked);

@@ -71,28 +71,27 @@ pub(crate) fn matches_filters(m: &Memory, opts: &SearchOptions) -> bool {
     true
 }
 
-fn vec_cosine_quantized(a: &[u8], b: &[u8]) -> f32 {
-    if a.len() != b.len() || a.is_empty() {
-        return 0.0;
-    }
-    let mut dot = 0i64;
-    let mut na = 0i64;
-    let mut nb = 0i64;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        let xi = x as i8 as i64;
-        let yi = y as i8 as i64;
-        dot += xi * yi;
-        na += xi * xi;
-        nb += yi * yi;
-    }
-    if na == 0 || nb == 0 {
-        0.0
-    } else {
-        (dot as f32 / ((na as f32).sqrt() * (nb as f32).sqrt())).clamp(0.0, 1.0)
-    }
-}
-
 impl Database {
+    fn load_memory_vecs(&self, model_fp: &str) -> HashMap<String, Vec<u8>> {
+        let mut out = HashMap::new();
+        if !Self::has_table(&self.conn, "memory_vecs") {
+            return out;
+        }
+        if let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT memory_id, vec FROM memory_vecs WHERE model_fp = ?1")
+        {
+            if let Ok(rows) = stmt.query_map([model_fp], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+            }) {
+                for row in rows.flatten() {
+                    out.insert(row.0, row.1);
+                }
+            }
+        }
+        out
+    }
+
     /// Detect opposing statements against active memories in the same project and record `contradicts` edges.
     pub fn detect_write_contradictions(
         &self,
@@ -108,20 +107,9 @@ impl Database {
                 .into_iter()
                 .collect();
 
-        let vec_map: HashMap<String, Vec<u8>> = if Self::has_table(&self.conn, "memory_vecs") {
-            let fp = crate::semantic::model_fingerprint();
-            if let Some(fp) = fp {
-                let mut stmt = self.conn.prepare(
-                    "SELECT memory_id, vec FROM memory_vecs WHERE model_fp = ?1",
-                )?;
-                let rows = stmt.query_map([fp], |r| Ok((r.get(0)?, r.get(1)?)))?;
-                rows.filter_map(|r| r.ok()).collect()
-            } else {
-                HashMap::new()
-            }
-        } else {
-            HashMap::new()
-        };
+        let vec_map = crate::semantic::model_fingerprint()
+            .map(|fp| self.load_memory_vecs(&fp))
+            .unwrap_or_default();
         let target_vec = vec_map.get(&memory.id);
 
         let items = self.list_memories(Some(&memory.project_id), i64::MAX as usize)?;
@@ -136,7 +124,7 @@ impl Database {
             let other_tokens = content_tokens(&other.content);
             let lex_sim = jaccard_similarity(&target_tokens, &other_tokens);
             let cos_sim = match (target_vec, vec_map.get(&other.id)) {
-                (Some(a), Some(b)) => vec_cosine_quantized(a, b) as f64,
+                (Some(a), Some(b)) => crate::semantic::cosine_quantized(a, b) as f64,
                 _ => 0.0,
             };
             let shared_ref = !target_refs.is_empty()
@@ -326,26 +314,7 @@ impl Database {
                 let mut seen_cand = HashSet::new();
                 candidates.retain(|m| matches_filters(m, opts) && seen_cand.insert(m.id.clone()));
 
-                let has_vecs = Self::has_table(&self.conn, "memory_vecs");
-                let cached_vecs: HashMap<String, Vec<u8>> = if has_vecs {
-                    let mut out = HashMap::new();
-                    if let Ok(mut stmt) = self.conn.prepare(
-                        "SELECT memory_id, vec FROM memory_vecs WHERE model_fp = ?1",
-                    ) {
-                        if let Ok(rows) =
-                            stmt.query_map([semantic.fingerprint()], |r| {
-                                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
-                            })
-                        {
-                            for row in rows.flatten() {
-                                out.insert(row.0, row.1);
-                            }
-                        }
-                    }
-                    out
-                } else {
-                    HashMap::new()
-                };
+                let cached_vecs = self.load_memory_vecs(semantic.fingerprint());
 
                 let qvec = semantic.query_vector().to_vec();
                 let mut cached_cands: Vec<(f32, Memory)> = Vec::new();
@@ -362,14 +331,11 @@ impl Database {
                 cached_cands.truncate(40);
 
                 let mut sem_hits: Vec<(f32, usize, Memory)> = Vec::new();
-                for (_, m) in cached_cands {
-                    let (eff, strong) = semantic.memory_similarity(&m);
-                    let accepted = if briefing { eff >= 0.55 } else { eff > 0.0 };
-                    if accepted {
-                        sem_hits.push((eff, strong, m));
-                    }
-                }
-                for m in uncached_cands {
+                for m in cached_cands
+                    .into_iter()
+                    .map(|(_, m)| m)
+                    .chain(uncached_cands)
+                {
                     let (eff, strong) = semantic.memory_similarity(&m);
                     let accepted = if briefing { eff >= 0.55 } else { eff > 0.0 };
                     if accepted {

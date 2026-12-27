@@ -658,72 +658,19 @@ fn run_inspect_action(
     cwd: Option<&std::path::Path>,
 ) -> aimem_core::db::Result<bool> {
     let cwd_buf = cwd.map(std::path::PathBuf::from);
+    if let Some(req) = action.to_duplicates_request(cwd_buf.clone()) {
+        render_duplicates(&req, false)?.emit();
+        return Ok(true);
+    }
+    if let Some(req) = action.to_outline_request(cwd_buf.clone()) {
+        render_outline(&req)?.emit();
+        return Ok(true);
+    }
+    if let Some(req) = action.to_search_request(cwd_buf)? {
+        render_search(&req)?.emit();
+        return Ok(true);
+    }
     match action {
-        Action::Duplicates(opts) => {
-            let req = crate::daemon::CodeDuplicatesRequest {
-                cwd: cwd_buf,
-                tier: opts.tier.clone(),
-                threshold: opts.threshold,
-                limit: opts.limit,
-                json: opts.json,
-            };
-            render_duplicates(&req, false)?.emit();
-        }
-        Action::Outline {
-            files,
-            min_lines,
-            limit,
-            max_chars,
-            json,
-        } => {
-            let req = crate::daemon::CodeOutlineRequest {
-                cwd: cwd_buf,
-                files: files.clone(),
-                min_lines: *min_lines,
-                limit: *limit,
-                max_chars: *max_chars,
-                json: *json,
-            };
-            render_outline(&req)?.emit();
-        }
-        Action::Search {
-            patterns,
-            regex,
-            ignore_case,
-            path,
-            ext,
-            glob,
-            exclude,
-            mode,
-            context,
-            max_results,
-            max_chars,
-            json,
-        } => {
-            let search_mode = parse_search_mode(mode)?;
-            let queries: Vec<graph::CodeSearchQuery> = patterns
-                .iter()
-                .map(|pattern| graph::CodeSearchQuery {
-                    pattern: pattern.clone(),
-                    regex: *regex,
-                    ignore_case: *ignore_case,
-                    path: path.clone(),
-                    ext: ext.clone(),
-                    glob: glob.clone(),
-                    exclude: exclude.clone(),
-                    mode: search_mode,
-                    context: *context,
-                    max_results: *max_results,
-                })
-                .collect();
-            let req = crate::daemon::CodeSearchRequest {
-                cwd: cwd_buf,
-                queries,
-                max_chars: *max_chars,
-                json: *json,
-            };
-            render_search(&req)?.emit();
-        }
         Action::Slice {
             specs,
             max_chars,
@@ -754,7 +701,101 @@ fn run_inspect_action(
 }
 
 impl Action {
+    fn to_outline_request(
+        &self,
+        cwd: Option<std::path::PathBuf>,
+    ) -> Option<crate::daemon::CodeOutlineRequest> {
+        match self {
+            Action::Outline {
+                files,
+                min_lines,
+                limit,
+                max_chars,
+                json,
+            } => Some(crate::daemon::CodeOutlineRequest {
+                cwd,
+                files: files.clone(),
+                min_lines: *min_lines,
+                limit: *limit,
+                max_chars: *max_chars,
+                json: *json,
+            }),
+            _ => None,
+        }
+    }
+
+    fn to_search_request(
+        &self,
+        cwd: Option<std::path::PathBuf>,
+    ) -> aimem_core::db::Result<Option<crate::daemon::CodeSearchRequest>> {
+        match self {
+            Action::Search {
+                patterns,
+                regex,
+                ignore_case,
+                path,
+                ext,
+                glob,
+                exclude,
+                mode,
+                context,
+                max_results,
+                max_chars,
+                json,
+            } => {
+                let search_mode = parse_search_mode(mode)?;
+                let queries = patterns
+                    .iter()
+                    .map(|pattern| graph::CodeSearchQuery {
+                        pattern: pattern.clone(),
+                        regex: *regex,
+                        ignore_case: *ignore_case,
+                        path: path.clone(),
+                        ext: ext.clone(),
+                        glob: glob.clone(),
+                        exclude: exclude.clone(),
+                        mode: search_mode,
+                        context: *context,
+                        max_results: *max_results,
+                    })
+                    .collect();
+                Ok(Some(crate::daemon::CodeSearchRequest {
+                    cwd,
+                    queries,
+                    max_chars: *max_chars,
+                    json: *json,
+                }))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn to_duplicates_request(
+        &self,
+        cwd: Option<std::path::PathBuf>,
+    ) -> Option<crate::daemon::CodeDuplicatesRequest> {
+        match self {
+            Action::Duplicates(opts) => Some(crate::daemon::CodeDuplicatesRequest {
+                cwd,
+                tier: opts.tier.clone(),
+                threshold: opts.threshold,
+                limit: opts.limit,
+                json: opts.json,
+            }),
+            _ => None,
+        }
+    }
+
     pub(crate) fn daemon_op(&self, cwd: Option<std::path::PathBuf>) -> Option<crate::daemon::DaemonOp> {
+        if let Some(req) = self.to_outline_request(cwd.clone()) {
+            return Some(crate::daemon::DaemonOp::CodeOutline(req));
+        }
+        if let Ok(Some(req)) = self.to_search_request(cwd.clone()) {
+            return Some(crate::daemon::DaemonOp::CodeSearch(req));
+        }
+        if let Some(req) = self.to_duplicates_request(cwd.clone()) {
+            return Some(crate::daemon::DaemonOp::CodeDuplicates(req));
+        }
         match self {
             Action::Callers(query) => Some(crate::daemon::DaemonOp::CodeCallers {
                 cwd, query: query.clone(),
@@ -772,61 +813,6 @@ impl Action {
                     json: *json,
                 },
             )),
-            Action::Outline {
-                files,
-                min_lines,
-                limit,
-                max_chars,
-                json,
-            } => Some(crate::daemon::DaemonOp::CodeOutline(
-                crate::daemon::CodeOutlineRequest {
-                    cwd,
-                    files: files.clone(),
-                    min_lines: *min_lines,
-                    limit: *limit,
-                    max_chars: *max_chars,
-                    json: *json,
-                },
-            )),
-            Action::Search {
-                patterns,
-                regex,
-                ignore_case,
-                path,
-                ext,
-                glob,
-                exclude,
-                mode,
-                context,
-                max_results,
-                max_chars,
-                json,
-            } => {
-                let search_mode = parse_search_mode(mode).ok()?;
-                let queries = patterns
-                    .iter()
-                    .map(|pattern| graph::CodeSearchQuery {
-                        pattern: pattern.clone(),
-                        regex: *regex,
-                        ignore_case: *ignore_case,
-                        path: path.clone(),
-                        ext: ext.clone(),
-                        glob: glob.clone(),
-                        exclude: exclude.clone(),
-                        mode: search_mode,
-                        context: *context,
-                        max_results: *max_results,
-                    })
-                    .collect();
-                Some(crate::daemon::DaemonOp::CodeSearch(
-                    crate::daemon::CodeSearchRequest {
-                        cwd,
-                        queries,
-                        max_chars: *max_chars,
-                        json: *json,
-                    },
-                ))
-            }
             Action::Pack {
                 target,
                 budget,
@@ -841,18 +827,17 @@ impl Action {
                     json: *json,
                 },
             )),
-            Action::Duplicates(opts) => Some(crate::daemon::DaemonOp::CodeDuplicates(
-                crate::daemon::CodeDuplicatesRequest {
-                    cwd,
-                    tier: opts.tier.clone(),
-                    threshold: opts.threshold,
-                    limit: opts.limit,
-                    json: opts.json,
-                },
-            )),
             _ => None,
         }
     }
+}
+
+fn ensure_indexed_and_notify(root: &std::path::Path, id: &str) -> aimem_core::db::Result<()> {
+    let note = ensure_indexed_if_needed(root, id, false)?;
+    if !note.is_empty() {
+        eprint!("{note}");
+    }
+    Ok(())
 }
 
 pub fn run(action: Action, cwd: Option<&std::path::Path>) -> aimem_core::db::Result<()> {
@@ -978,10 +963,7 @@ pub fn run(action: Action, cwd: Option<&std::path::Path>) -> aimem_core::db::Res
             }
         }
         Action::DiffImpact { limit, json, base } => {
-            let note = ensure_indexed_if_needed(&project.root_path, id, false)?;
-            if !note.is_empty() {
-                eprint!("{note}");
-            }
+            ensure_indexed_and_notify(&project.root_path, id)?;
             let db = aimem_core::db::Database::open_read_only_default().ok();
             let d = graph::diff_from(&project.root_path, id, db.as_ref(), *limit, base.as_deref())?;
             crate::stats::record_results(d.changed_files.len());
@@ -1000,10 +982,7 @@ pub fn run(action: Action, cwd: Option<&std::path::Path>) -> aimem_core::db::Res
             offset: _,
             json,
         } => {
-            let note = ensure_indexed_if_needed(&project.root_path, id, false)?;
-            if !note.is_empty() {
-                eprint!("{note}");
-            }
+            ensure_indexed_and_notify(&project.root_path, id)?;
             let report = graph::impact_analysis(id, symbol, *depth, *limit)?;
             crate::stats::record_results(report.callers.len());
             emit_output(*json, &report, || graph::format_impact(&report));
@@ -1015,28 +994,19 @@ pub fn run(action: Action, cwd: Option<&std::path::Path>) -> aimem_core::db::Res
             limit,
             json,
         } => {
-            let note = ensure_indexed_if_needed(&project.root_path, id, false)?;
-            if !note.is_empty() {
-                eprint!("{note}");
-            }
+            ensure_indexed_and_notify(&project.root_path, id)?;
             let report = graph::trace(id, symbol, direction, *depth, *limit)?;
             crate::stats::record_results(report.upstream.len() + report.downstream.len());
             emit_output(*json, &report, || graph::format_trace(&report));
         }
         Action::Architecture { limit, json } => {
-            let note = ensure_indexed_if_needed(&project.root_path, id, false)?;
-            if !note.is_empty() {
-                eprint!("{note}");
-            }
+            ensure_indexed_and_notify(&project.root_path, id)?;
             let report = graph::architecture(&project.root_path, id, *limit)?;
             crate::stats::record_results(report.modules.len() + report.api_links.len());
             emit_output(*json, &report, || graph::format_architecture(&report));
         }
         Action::Explain { file, json } => {
-            let note = ensure_indexed_if_needed(&project.root_path, id, false)?;
-            if !note.is_empty() {
-                eprint!("{note}");
-            }
+            ensure_indexed_and_notify(&project.root_path, id)?;
             let db = aimem_core::db::Database::open_read_only_default().ok();
             let report = graph::explain_file(&project.root_path, id, file, db.as_ref())?;
             crate::stats::record_results(report.symbols.len());
@@ -1048,10 +1018,7 @@ pub fn run(action: Action, cwd: Option<&std::path::Path>) -> aimem_core::db::Res
             limit,
             json,
         } => {
-            let note = ensure_indexed_if_needed(&project.root_path, id, false)?;
-            if !note.is_empty() {
-                eprint!("{note}");
-            }
+            ensure_indexed_and_notify(&project.root_path, id)?;
             let report = graph::dependencies(id, target, *depth, *limit)?;
             crate::stats::record_results(
                 report.incoming.len() + report.outgoing_internal.len() + report.callees.len(),

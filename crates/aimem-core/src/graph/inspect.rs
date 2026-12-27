@@ -829,6 +829,27 @@ pub(super) fn source_stamp(source: &str) -> String {
     format!("{:x}", Sha256::digest(source.as_bytes()))
 }
 
+pub(super) fn stamp_covers_range(stored: &str, stamp: &str, start: usize, end: usize) -> bool {
+    if stored == stamp {
+        return true;
+    }
+    let Some(rest) = stored
+        .strip_prefix(stamp)
+        .and_then(|s| s.strip_prefix(':'))
+    else {
+        return false;
+    };
+    if rest == "*" {
+        return true;
+    }
+    let max_line = end.max(start);
+    let Some(seen) = parse_range_list(rest).map(|r| merge_ranges(r, max_line)) else {
+        return false;
+    };
+    let req = merge_ranges(vec![(start.max(1), max_line)], max_line);
+    !req.is_empty() && subtract_ranges(&req, &seen).is_empty()
+}
+
 fn slice_header(path: &str, start: usize, end: usize, total: usize) -> String {
     format!("## {path}:{start}-{end} (of {total} lines)\n")
 }

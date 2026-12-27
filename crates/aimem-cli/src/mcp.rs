@@ -709,16 +709,7 @@ fn call_code_tool(
             Ok(graph::format_explain(&rep))
         }
         "aimem_code_outline" => {
-            let files: Vec<String> = args
-                .get("files")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
+            let files = arg_str_list(args, "files");
             let min_lines = args.get("min_lines").and_then(Value::as_u64).unwrap_or(0) as usize;
             let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(40) as usize;
             let max_chars = args.get("max_chars").and_then(Value::as_u64).unwrap_or(8000) as usize;
@@ -733,16 +724,10 @@ fn call_code_tool(
             Ok(graph::format_batch_search(&report, max_chars))
         }
         "aimem_code_slice" => {
-            let specs: Vec<String> = args
-                .get("specs")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect()
-                })
-                .ok_or("Missing required argument: specs")?;
+            let specs = arg_str_list(args, "specs");
+            if specs.is_empty() {
+                return Err("Missing required argument: specs".into());
+            }
             let max_chars = args.get("max_chars").and_then(Value::as_u64).unwrap_or(8500) as usize;
             let sess = default_session_key(args);
             let page = crate::code::read_slices_with_session(&proj, &specs, max_chars, Some(&sess), force)
@@ -808,6 +793,22 @@ fn arg_str_list(args: &Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn run_self_cli(cwd: Option<&Path>, cli_args: &[&str]) -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut cmd = std::process::Command::new(exe);
+    aimem_core::project::no_window(&mut cmd);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    cmd.args(cli_args);
+    let out = cmd.output().map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
 fn call_ops_tool(
     name: &str,
     args: &Value,
@@ -816,40 +817,18 @@ fn call_ops_tool(
 ) -> Result<String, String> {
     match name {
         "aimem_checks_diagnose" => {
-            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            let mut cmd = std::process::Command::new(exe);
-            aimem_core::project::no_window(&mut cmd);
-            if let Some(d) = cwd {
-                cmd.current_dir(d);
-            }
-            cmd.args(["checks", "diagnose", "--json"]);
+            let mut cli_args = vec!["checks", "diagnose", "--json"];
             if let Some(lp) = args.get("log").and_then(Value::as_str) {
-                cmd.args(["--log", lp]);
+                cli_args.extend(["--log", lp]);
             }
-            let out = cmd.output().map_err(|e| e.to_string())?;
-            if out.status.success() {
-                Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-            } else {
-                Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
-            }
+            run_self_cli(cwd, &cli_args)
         }
         "aimem_release_readiness" => {
-            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            let mut cmd = std::process::Command::new(exe);
-            aimem_core::project::no_window(&mut cmd);
-            if let Some(d) = cwd {
-                cmd.current_dir(d);
-            }
-            cmd.args(["release", "readiness", "--advisory"]);
+            let mut cli_args = vec!["release", "readiness", "--advisory"];
             if let Some(b) = args.get("base").and_then(Value::as_str) {
-                cmd.args(["--base", b]);
+                cli_args.extend(["--base", b]);
             }
-            let out = cmd.output().map_err(|e| e.to_string())?;
-            if out.status.success() {
-                Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-            } else {
-                Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
-            }
+            run_self_cli(cwd, &cli_args)
         }
         "aimem_checks_regressions" => crate::checks::mcp_regressions(cwd, args),
         "aimem_memory_utility" => crate::assistant::utility_report_json(cwd),
