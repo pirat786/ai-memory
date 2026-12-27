@@ -1,4 +1,4 @@
-name: Release (Windows, Linux, macOS)
+name: Release (Windows, Linux)
 
 on:
   push:
@@ -74,10 +74,6 @@ jobs:
           - os: ubuntu-latest
             platform_key: linux-x86_64
             asset: aimem-linux-x64
-            bin: target/release/aimem
-          - os: macos-latest
-            platform_key: macos-arm64
-            asset: aimem-macos-arm64
             bin: target/release/aimem
     runs-on: ${{ matrix.os }}
     steps:

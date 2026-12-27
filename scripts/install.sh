@@ -23,7 +23,7 @@ else
   OS="$(uname -s)"
   case "$OS" in
     Linux)  ASSET="aimem-linux-x64" ;;
-    Darwin) ASSET="aimem-macos-arm64" ;;
+    Darwin) echo "Prebuilt macOS binary is not published; run with --from-source" >&2; exit 1 ;;
     *) echo "Unsupported OS: $OS (use --from-source)" >&2; exit 1 ;;
   esac
   URL="https://github.com/$REPO/releases/latest/download/$ASSET"
