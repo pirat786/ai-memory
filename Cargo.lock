@@ -32,7 +32,7 @@ dependencies = [
 
 [[package]]
 name = "aimem-cli"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "aimem-core",
  "chrono",
@@ -43,7 +43,7 @@ dependencies = [
 
 [[package]]
 name = "aimem-core"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "base64",
  "chrono",
