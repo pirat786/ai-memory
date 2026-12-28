@@ -22,12 +22,24 @@ Lean, local-first cross-agent memory for AI coding tools (**Antigravity, Claude 
 
 ### Windows (PowerShell)
 
-Install using the helper script:
+**One-command automatic install** (run from any folder, no `git clone` needed):
 ```powershell
-# From source (recommended on current main)
+# Download latest GitHub Release binary and run setup automatically (recommended)
+irm https://raw.githubusercontent.com/pirat786/ai-memory/main/scripts/install.ps1 | iex
+
+# Or automatically clone, build from source, and run setup
+$env:AIMEM_FROM_SOURCE = "1"; irm https://raw.githubusercontent.com/pirat786/ai-memory/main/scripts/install.ps1 | iex
+```
+
+**From a cloned repository:**
+```powershell
+git clone https://github.com/pirat786/ai-memory.git
+cd ai-memory
+
+# Build from source and run setup
 .\scripts\install.ps1 -FromSource
 
-# Or download the latest GitHub Release binary
+# Or download the latest GitHub Release binary and run setup
 .\scripts\install.ps1
 ```
 
@@ -39,12 +51,24 @@ cargo build --release --workspace
 
 ### macOS / Linux
 
-Install using the helper script:
+**One-command automatic install** (run from any folder, no `git clone` needed):
 ```bash
-# From source (recommended on current main)
+# Download latest GitHub Release binary and run setup automatically (Linux; macOS builds from source)
+curl -fsSL https://raw.githubusercontent.com/pirat786/ai-memory/main/scripts/install.sh | bash
+
+# Or automatically clone, build from source, and run setup
+curl -fsSL https://raw.githubusercontent.com/pirat786/ai-memory/main/scripts/install.sh | AIMEM_FROM_SOURCE=1 bash
+```
+
+**From a cloned repository:**
+```bash
+git clone https://github.com/pirat786/ai-memory.git
+cd ai-memory
+
+# Build from source and run setup
 ./scripts/install.sh --from-source
 
-# Or download the latest GitHub Release binary
+# Or download the latest GitHub Release binary and run setup
 ./scripts/install.sh
 ```
 

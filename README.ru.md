@@ -22,12 +22,24 @@
 
 ### Windows (PowerShell)
 
-Через готовый скрипт:
+**Автоматическая установка одной командой** (из любой папки, без `git clone`):
 ```powershell
-# Сборка из исходников (рекомендуется для текущего main)
+# Скачать последний релиз из GitHub Releases и автоматически выполнить setup (рекомендуется)
+irm https://raw.githubusercontent.com/pirat786/ai-memory/main/scripts/install.ps1 | iex
+
+# Или автоматически склонировать, собрать из исходников и выполнить setup
+$env:AIMEM_FROM_SOURCE = "1"; irm https://raw.githubusercontent.com/pirat786/ai-memory/main/scripts/install.ps1 | iex
+```
+
+**Из клонированного репозитория:**
+```powershell
+git clone https://github.com/pirat786/ai-memory.git
+cd ai-memory
+
+# Сборка из исходников и setup
 .\scripts\install.ps1 -FromSource
 
-# Или загрузка последнего бинарника из GitHub Releases
+# Или загрузка последнего бинарника из GitHub Releases и setup
 .\scripts\install.ps1
 ```
 
@@ -39,12 +51,24 @@ cargo build --release --workspace
 
 ### macOS / Linux
 
-Через готовый скрипт:
+**Автоматическая установка одной командой** (из любой папки, без `git clone`):
 ```bash
-# Сборка из исходников (рекомендуется для текущего main)
+# Скачать последний релиз из GitHub Releases и выполнить setup (Linux; macOS соберёт из исходников)
+curl -fsSL https://raw.githubusercontent.com/pirat786/ai-memory/main/scripts/install.sh | bash
+
+# Или автоматически склонировать, собрать из исходников и выполнить setup
+curl -fsSL https://raw.githubusercontent.com/pirat786/ai-memory/main/scripts/install.sh | AIMEM_FROM_SOURCE=1 bash
+```
+
+**Из клонированного репозитория:**
+```bash
+git clone https://github.com/pirat786/ai-memory.git
+cd ai-memory
+
+# Сборка из исходников и setup
 ./scripts/install.sh --from-source
 
-# Или загрузка последнего бинарника из GitHub Releases
+# Или загрузка последнего бинарника из GitHub Releases и setup
 ./scripts/install.sh
 ```
 
